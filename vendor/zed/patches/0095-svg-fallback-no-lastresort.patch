@@ -1,0 +1,22 @@
+gpui: SVG text never falls back to macOS's LastResort font
+
+diff --git a/crates/gpui/src/svg_renderer.rs b/crates/gpui/src/svg_renderer.rs
+index ce0e2b076de085e93975f3c78edf6f6d80adef4d..093d685bb35e485599815c2c9009bf7106fd781b 100644
+--- a/crates/gpui/src/svg_renderer.rs
++++ b/crates/gpui/src/svg_renderer.rs
+@@ -194,7 +194,14 @@ impl SvgRenderer {
+                         }
+                     }
+ 
+-                    default_fallback_selection(ch, fonts, db)
++                    // quiet.md: never macOS's LastResort, which has a box for every
++                    // code point. By face order it came before Apple Color Emoji for
++                    // pictographs such as 🖥, and once in the text's font list it
++                    // drew every later character (CJK included) as a box too. With
++                    // it skipped, a character no font has is one box from the base font.
++                    let mut skip = fonts.to_vec();
++                    skip.extend(db.faces().filter(|f| f.families.iter().any(|(n, _)| n == ".LastResort")).map(|f| f.id));
++                    default_fallback_selection(ch, &skip, db)
+                 };
+                 let Some(fontdb) = enriched_fontdb.get() else {
+                     return select(fonts);

@@ -1,0 +1,48 @@
+# Rust & release build outputs
+/target
+/dist
+/dist-preview
+/dist-release.*
+/tools/vendor-sync/target
+*.pdb
+*.dmp
+
+# Local archives & generated mock libraries (keep curated guides and seeded libraries)
+/archive/
+/shared-mock/*
+!/shared-mock/library/
+!/shared-mock/library-zh/
+!/shared-mock/guides/
+
+# Web demo (web/build.sh, web/bundle.py): build output deployed with the site
+/site/public/demo/
+
+# Cloud sync service (cloud/): dependencies and wrangler local state
+/cloud/node_modules/
+.wrangler/
+
+# iOS Xcode project generated from packaging/ios/project.yml by archive.sh
+packaging/ios/Quiet.xcodeproj/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local environment, logs & agent scratch directories
+.env
+.env.*
+!.env.example
+*.log
+.oil-ui/
+.cooper/

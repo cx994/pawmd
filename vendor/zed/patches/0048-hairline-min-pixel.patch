@@ -1,0 +1,248 @@
+A width or height that is positive keeps at least one device pixel: GPUI rounded a 0.5pt rule (a menu separator, h(px(0.5))) to nothing at 1x, in the pre-layout size, the post-layout box and the painted quad (#500). util::round_extent_to_device_pixel and util::snap_device_span give such a span the pixel its middle is nearer to; a span plain edge rounding kept is unchanged, so 2x renders as before.
+
+diff --git a/crates/gpui/src/taffy.rs b/crates/gpui/src/taffy.rs
+index 82b9bbecd59630002833047325de95ec796bba60..7ce7589caacd3c18c0f4ff45ad35b2f05a6b0901 100644
+--- a/crates/gpui/src/taffy.rs
++++ b/crates/gpui/src/taffy.rs
+@@ -1,9 +1,9 @@
+ use crate::{
+     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
+-    Style, Window, size,
++    Style, Window, point, size,
+     util::{
+-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
+-        round_to_device_pixel,
++        ceil_to_device_pixel, round_extent_to_device_pixel, round_stroke_to_device_pixel,
++        round_to_device_pixel, snap_device_span,
+     },
+ };
+ use collections::{FxHashMap, FxHashSet};
+@@ -379,10 +379,10 @@ impl TaffyLayoutEngine {
+             .insert(id, absolute_outer_origin);
+ 
+         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+-        let snapped_bounds = Bounds::from_corners(
+-            absolute_outer_origin.map(round_half_toward_zero),
+-            absolute_far.map(round_half_toward_zero),
+-        );
++        // quiet.md: a box with some size keeps at least one device pixel on each side (#500)
++        let (left, right) = snap_device_span(absolute_outer_origin.x, absolute_far.x);
++        let (top, bottom) = snap_device_span(absolute_outer_origin.y, absolute_far.y);
++        let snapped_bounds = Bounds::from_corners(point(left, top), point(right, bottom));
+ 
+         let bounds = (snapped_bounds / scale_factor).map(Pixels);
+         self.absolute_layout_bounds.insert(id, bounds);
+@@ -497,9 +497,10 @@ impl ToTaffy<taffy::style::Style> for Style {
+             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
+             position: self.position.into(),
+             inset: self.inset.to_taffy(rem_size, scale_factor),
+-            size: self.size.to_taffy(rem_size, scale_factor),
+-            min_size: self.min_size.to_taffy(rem_size, scale_factor),
+-            max_size: self.max_size.to_taffy(rem_size, scale_factor),
++            // quiet.md: a positive width or height stays at least one device pixel (#500)
++            size: extent_to_taffy(&self.size, rem_size, scale_factor),
++            min_size: extent_to_taffy(&self.min_size, rem_size, scale_factor),
++            max_size: extent_to_taffy(&self.max_size, rem_size, scale_factor),
+             aspect_ratio: self.aspect_ratio,
+             margin: self.margin.to_taffy(rem_size, scale_factor),
+             padding: self.padding.to_taffy(rem_size, scale_factor),
+@@ -537,6 +538,26 @@ impl ToTaffy<taffy::style::Style> for Style {
+     }
+ }
+ 
++/// quiet.md: a box's width and height, rounded like other lengths but never from a positive
++/// length to nothing: `h(px(0.5))` at 1x is one device pixel, not zero (#500).
++fn extent_to_taffy<U>(size: &Size<Length>, rem_size: Pixels, scale_factor: f32) -> TaffySize<U>
++where
++    Length: ToTaffy<U>,
++    AbsoluteLength: ToTaffy<U>,
++{
++    let one = |length: &Length| match length {
++        Length::Definite(DefiniteLength::Absolute(length)) => {
++            let snapped = round_extent_to_device_pixel(length.to_pixels(rem_size).0, scale_factor);
++            AbsoluteLength::Pixels(Pixels(snapped / scale_factor)).to_taffy(rem_size, scale_factor)
++        }
++        length => length.to_taffy(rem_size, scale_factor),
++    };
++    TaffySize {
++        width: one(&size.width),
++        height: one(&size.height),
++    }
++}
++
+ impl ToTaffy<f32> for AbsoluteLength {
+     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
+         round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+diff --git a/crates/gpui/src/util.rs b/crates/gpui/src/util.rs
+index 13ee752dadf00ac0f4f2e450bb908ba544550943..fc6eaad0de5147581acefa5a629bdc87d3a69e15 100644
+--- a/crates/gpui/src/util.rs
++++ b/crates/gpui/src/util.rs
+@@ -150,6 +150,29 @@ pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f
+     }
+ }
+ 
++/// quiet.md: a length (a width or height) on whole device pixels, at least one when it is positive,
++/// as browsers keep a 0.5px box and Apple a hairline: 0.5pt at 1x rounded to nothing (#500).
++#[inline]
++pub(crate) fn round_extent_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
++    let snapped = round_to_device_pixel(logical, scale_factor);
++    if logical > 0.0 { snapped.max(1.0) } else { snapped }
++}
++
++/// quiet.md: a span `near..far` already in device pixels, its edges rounded to the nearest pixel.
++/// A span that covers some of a pixel but rounds to nothing keeps one: the pixel its middle is
++/// nearer to, so it moves less than half a pixel (#500). Widths that round to one or more pixels
++/// are left as plain edge rounding gives them.
++#[inline]
++pub(crate) fn snap_device_span(near: f32, far: f32) -> (f32, f32) {
++    let a = round_half_toward_zero(near);
++    let b = round_half_toward_zero(far).max(a);
++    if b == a && far - near > 1e-3 {
++        if (near + far) * 0.5 >= a { (a, a + 1.0) } else { (a - 1.0, a) }
++    } else {
++        (a, b)
++    }
++}
++
+ #[inline]
+ pub(crate) fn floor_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
+     (logical * scale_factor).floor()
+@@ -216,6 +239,51 @@ mod tests {
+         assert_eq!(ceil_to_device_pixel(2.0, 2.0), 4.0);
+     }
+ 
++    /// quiet.md (#500): a 0.5pt rule keeps a device pixel at every scale and offset, and any span
++    /// that plain edge rounding kept is unchanged (so 2x, where 0.5pt is already one pixel, is too).
++    #[test]
++    fn test_snap_device_span_keeps_hairlines() {
++        let old = |near: f32, far: f32| {
++            let a = round_half_toward_zero(near);
++            (a, round_half_toward_zero(far).max(a))
++        };
++        for scale in [1., 1.25, 1.5, 2., 3.] {
++            for i in -400..400 {
++                let at = 30. + i as f32 / 97.;
++                for len in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0, 7.4] {
++                    let (near, far) = (at * scale, (at + len) * scale);
++                    let (a, b) = snap_device_span(near, far);
++                    assert_eq!((a.fract(), b.fract()), (0., 0.), "{at}+{len} at {scale}x");
++                    let (oa, ob) = old(near, far);
++                    if len == 0. {
++                        assert_eq!((a, b), (oa, ob));
++                    } else if ob > oa {
++                        assert_eq!((a, b), (oa, ob), "{at}+{len} at {scale}x changed");
++                    } else {
++                        assert_eq!(b - a, 1., "{at}+{len} at {scale}x vanished");
++                        // the kept pixel holds the span's middle, or is next to it
++                        let mid = (near + far) / 2.;
++                        assert!(mid >= a - 0.5 && mid <= b + 0.5, "{at}+{len} at {scale}x");
++                    }
++                }
++            }
++        }
++        // across zero, where rounding toward zero sends both edges of a 1dp span to 0
++        assert_eq!(snap_device_span(-0.5, 0.5), (0., 1.));
++        assert_eq!(snap_device_span(-0.4, 0.0), (-1., 0.));
++        // 0.5pt at 2x is the one pixel it always was
++        for i in 0..200 {
++            let at = i as f32 / 37.;
++            assert_eq!(snap_device_span(at * 2., (at + 0.5) * 2.), old(at * 2., (at + 0.5) * 2.));
++        }
++        assert_eq!(round_extent_to_device_pixel(0.5, 1.), 1.);
++        assert_eq!(round_extent_to_device_pixel(0.5, 2.), 1.);
++        assert_eq!(round_extent_to_device_pixel(0.2, 1.25), 1.);
++        assert_eq!(round_extent_to_device_pixel(0., 1.), 0.);
++        assert_eq!(round_extent_to_device_pixel(-0.5, 1.), 0.);
++        assert_eq!(round_extent_to_device_pixel(8.5, 1.), 8.);
++    }
++
+     #[test]
+     fn test_round_half_toward_zero_f64() {
+         assert_eq!(round_half_toward_zero_f64(0.5), 0.0);
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 5c6dda6cb46abbf79152ff135d6dfdabb8d9733b..f24801883319a1349eca0fbc587d446152f5aece 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -77,7 +77,7 @@ use self::a11y::A11y;
+ use self::a11y::ROOT_NODE_ID;
+ use crate::util::{
+     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
+-    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
++    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel, snap_device_span,
+ };
+ pub use prompts::*;
+ 
+@@ -3695,10 +3695,11 @@ impl Window {
+     #[inline]
+     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+         let scale_factor = self.scale_factor();
+-        let left = round_to_device_pixel(bounds.left().0, scale_factor);
+-        let top = round_to_device_pixel(bounds.top().0, scale_factor);
+-        let right = round_to_device_pixel(bounds.right().0, scale_factor).max(left);
+-        let bottom = round_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
++        // quiet.md: a non-empty side keeps at least one device pixel (#500)
++        let (left, right) =
++            snap_device_span(bounds.left().0 * scale_factor, bounds.right().0 * scale_factor);
++        let (top, bottom) =
++            snap_device_span(bounds.top().0 * scale_factor, bounds.bottom().0 * scale_factor);
+         Bounds::from_corners(
+             point(ScaledPixels(left), ScaledPixels(top)),
+             point(ScaledPixels(right), ScaledPixels(bottom)),
+@@ -10313,6 +10314,57 @@ mod tests {
+         });
+     }
+ 
++    /// quiet.md (#500): a 0.5pt rule, laid out (`h(px(0.5))` like a menu separator) or painted as a
++    /// quad, is at least one device pixel at 1x, 1.25x, 1.5x, 2x and 3x, wherever it falls.
++    #[gpui::test]
++    fn test_half_point_rules_keep_a_device_pixel(cx: &mut TestAppContext) {
++        struct Rules;
++        impl Render for Rules {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                let rule = || div().flex_none().h(px(0.5)).w(px(40.)).bg(hsla(0., 0., 0., 1.));
++                let mut col = div().flex().flex_col().size_full();
++                for i in 0..12 {
++                    col = col.child(div().flex_none().h(px(4. + i as f32 * 0.37))).child(rule());
++                }
++                col
++            }
++        }
++        let window = cx.add_window(|_, _| Rules);
++        for scale in [1., 1.25, 1.5, 2., 3.] {
++            cx.simulate_window_scale_factor_change(window.into(), scale);
++            cx.update_window(window.into(), |_, window, cx| {
++                window.draw(cx).clear(cx);
++                let quads = &window.rendered_frame.scene.quads;
++                assert_eq!(quads.len(), 12, "at {scale}x");
++                for quad in quads {
++                    assert_eq!(quad.bounds.size.height, ScaledPixels(1.), "at {scale}x");
++                }
++            })
++            .unwrap();
++        }
++
++        test_underline_paint_at_scales(cx, |window| {
++            let scale = window.scale_factor();
++            for i in -50..50 {
++                let y = i as f32 / 23.;
++                window.next_frame.scene.clear();
++                window.paint_quad(crate::fill(
++                    Bounds::new(point(px(3.), px(y)), size(px(20.), px(0.5))),
++                    hsla(0., 0., 0., 1.),
++                ));
++                let bounds = window.next_frame.scene.quads[0].bounds;
++                let height = bounds.size.height.0;
++                assert!(height >= 1. && height <= (0.5 * scale).ceil(), "{y} at {scale}x: {height}");
++                let top = bounds.origin.y.0;
++                assert!((top - y * scale).abs() <= 1., "{y} at {scale}x: {top}");
++                if scale == 2. {
++                    let near = super::round_to_device_pixel(y, 2.);
++                    assert_eq!(top, near, "{y} at 2x moved");
++                }
++            }
++        });
++    }
++
+     #[gpui::test]
+     fn test_underline_exclusions_preserve_helvetica_warning_edge(cx: &mut TestAppContext) {
+         test_underline_paint_at_scales(cx, |window| {

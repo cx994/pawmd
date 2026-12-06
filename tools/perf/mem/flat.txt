@@ -1,0 +1,64 @@
+# docs/MEMORY.md "Large libraries": 15,000 notes in one folder `Notes/` (and a small `Other/`). Start, the folder in
+# the grid and the list view, a note opened in a second window, both idle 60 s, then folder to folder three times.
+# The note is the first row of `Notes` in the library the section names; another library needs its own.
+resize 1280 800
+move 5 5
+wait 30000
+shot s1-start
+wait 1000
+row Notes
+wait 8000
+shot s2-grid
+wait 1000
+click 1188 24
+wait 800
+row List
+wait 8000
+shot s3-list
+wait 1000
+click 1188 24
+wait 800
+row Grid
+wait 3000
+rrow 我压 Editor Budget Note 13388
+wait 800
+row Open in new window
+wait 8000
+windows 2
+shot s4-twowin
+wait 60000
+shot s5-idle60
+wait 1000
+row lib
+wait 2500
+downat card:Other
+upat card:Other
+wait 3000
+row lib
+wait 2500
+downat card:Notes
+upat card:Notes
+wait 3000
+row lib
+wait 2500
+downat card:Other
+upat card:Other
+wait 3000
+row lib
+wait 2500
+downat card:Notes
+upat card:Notes
+wait 3000
+row lib
+wait 2500
+downat card:Other
+upat card:Other
+wait 3000
+row lib
+wait 2500
+downat card:Notes
+upat card:Notes
+wait 3000
+wait 7000
+shot s6-switched
+wait 1000

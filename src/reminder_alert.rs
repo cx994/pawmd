@@ -1,0 +1,489 @@
+//! Strong reminder popup window: always-on-top (`on_top::set`), calm editorial
+//! layout matching PawMD's shadcn Nova + Vega design system, with one-click
+//! Complete, unified borderless Snooze strip, Jump-to-Block, and Dismiss.
+
+use crate::design::{Badge, Button, ButtonSize, Separator, color, icon};
+use crate::reminder_service::{self, DueAlert};
+use crate::settings::tr;
+use crate::ui::{TipExt, TitleBarExt};
+use fdl_core::tasks::{HOUR_MS, MINUTE_MS};
+use gpui::{prelude::FluentBuilder, *};
+
+struct AlertHandle(Option<WindowHandle<ReminderAlertView>>);
+impl Global for AlertHandle {}
+
+pub struct ReminderAlertView {
+    scroll: ScrollHandle,
+}
+
+impl ReminderAlertView {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::on_top::set(window, true);
+        reminder_service::flash_window(window);
+        window.on_window_should_close(cx, |_, cx| {
+            if cx.has_global::<AlertHandle>() {
+                cx.global_mut::<AlertHandle>().0 = None;
+            }
+            cx.defer(reminder_service::dismiss_all_alerts);
+            true
+        });
+        Self { scroll: ScrollHandle::new() }
+    }
+}
+
+/// Show (or bring to front & refresh) the strong reminder alert window.
+pub fn show(cx: &mut App) {
+    if crate::devtools::scripted() { return; }
+    let alerts = reminder_service::pending_alerts(cx);
+    if alerts.is_empty() { return; }
+
+    if let Some(handle) = cx.try_global::<AlertHandle>().and_then(|h| h.0)
+        && handle.update(cx, |_, window, cx| {
+            crate::on_top::set(window, true);
+            reminder_service::flash_window(window);
+            window.activate_window();
+            cx.notify();
+        }).is_ok()
+    {
+        cx.activate(true);
+        return;
+    }
+
+    let wanted_h = (94. + alerts.len().min(3) as f32 * 124.).clamp(220., 480.);
+    let wanted = size(px(440.), px(wanted_h));
+    let display = cx.primary_display();
+    let bounds = match display {
+        Some(d) => {
+            let area = d.visible_bounds();
+            let w = wanted.width.min(area.size.width - px(32.));
+            let h = wanted.height.min(area.size.height - px(64.));
+            let x = (area.right() - w - px(24.)).max(area.origin.x + px(16.)).round();
+            let y = (area.bottom() - h - px(24.)).max(area.origin.y + px(16.)).round();
+            Bounds { origin: point(x, y), size: size(w, h) }
+        }
+        None => Bounds::centered(None, wanted, cx),
+    };
+
+    let res = cx.open_window(WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_background: crate::theme::window_background(),
+        app_id: Some(crate::APP_ID.into()),
+        window_decorations: if cfg!(target_os = "linux") { Some(WindowDecorations::Client) } else { None },
+        titlebar: Some(TitlebarOptions {
+            title: Some(tr("到期提醒", "Reminders Due").into()),
+            appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+            traffic_light_position: Some(crate::focus::lights_at()),
+        }),
+        window_min_size: Some(size(px(380.), px(210.))),
+        app_owns_titlebar_drag: true,
+        focus: true,
+        ..Default::default()
+    }, |window, cx| cx.new(|cx| ReminderAlertView::new(window, cx)));
+
+    if let Ok(handle) = res {
+        cx.set_global(AlertHandle(Some(handle)));
+        cx.activate(true);
+    }
+}
+
+/// Refresh the alert window if it is currently open.
+pub fn refresh(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<AlertHandle>().and_then(|h| h.0) {
+        let _ = handle.update(cx, |_, _, cx| cx.notify());
+    }
+}
+
+/// Close the alert window when no pending alerts remain.
+pub fn close_if_empty(cx: &mut App) {
+    if !reminder_service::pending_alerts(cx).is_empty() { return; }
+    if cx.has_global::<AlertHandle>()
+        && let Some(handle) = cx.global_mut::<AlertHandle>().0.take()
+    {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+fn overdue_text(expire_ms: i64, now_ms: i64) -> (String, bool) {
+    let diff = now_ms - expire_ms;
+    if diff <= MINUTE_MS {
+        (tr("刚刚到期", "Due now").into(), false)
+    } else if diff < HOUR_MS {
+        let m = diff / MINUTE_MS;
+        (crate::localized_format!("已逾期 {m} 分钟", "Overdue {m}m"), true)
+    } else if diff < fdl_core::tasks::DAY_MS {
+        let h = diff / HOUR_MS;
+        (crate::localized_format!("已逾期 {h} 小时", "Overdue {h}h"), true)
+    } else {
+        let d = diff / fdl_core::tasks::DAY_MS;
+        (crate::localized_format!("已逾期 {d} 天", "Overdue {d}d"), true)
+    }
+}
+
+fn alert_item(ix: usize, alert: &DueAlert, now_ms: i64, cx: &mut Context<ReminderAlertView>) -> AnyElement {
+    let doc_id = alert.item.doc_id.clone();
+    let block_ref = alert.item.block_ref.clone();
+    let key = alert.key.clone();
+    let is_todo = alert.item.is_todo;
+    let expire = alert.item.reminder.map_or(alert.effective_notify_ms, |r| r.expire);
+    let (due_label, overdue) = overdue_text(expire, now_ms);
+    let repeat_label = alert.item.reminder.and_then(|r| r.repeat).map(|rep| format!("↻ {}", rep.format_token()));
+    let nag = alert.nag_count;
+    let body = if alert.item.text.is_empty() { tr("（无内容）", "(No text)").to_string() } else { alert.item.text.clone() };
+
+    let doc_open = doc_id.clone();
+    let ref_open = block_ref.clone();
+    let doc_open_icon = doc_id.clone();
+    let ref_open_icon = block_ref.clone();
+    let doc_done = doc_id.clone();
+    let ref_done = block_ref.clone();
+
+    let snooze_chip = |slot: usize, label: &'static str, target_ms: i64| {
+        let d = doc_id.clone();
+        let r = block_ref.clone();
+        div()
+            .id(("al-snz", ix * 10 + slot))
+            .h(px(22.))
+            .px(px(7.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(color::muted_foreground())
+            .hover(|s| s.bg(color::accent_hover()).text_color(color::foreground()))
+            .child(label)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let d = d.clone();
+                let r = r.clone();
+                cx.defer(move |cx| { let _ = reminder_service::snooze_item(&d, &r, target_ms, cx); });
+            }))
+    };
+
+    let accent_color = if overdue { color::destructive() } else { color::warning() };
+
+    div()
+        .id(("al-item", ix))
+        .w_full()
+        .px(px(18.))
+        .py(px(15.))
+        .flex()
+        .gap(px(12.))
+        .child(
+            // Subtle vertical urgency indicator bar
+            div()
+                .w(px(3.))
+                .flex_none()
+                .my(px(2.))
+                .rounded_full()
+                .bg(accent_color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    // Tier 1: Source document & urgency meta
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .text_color(color::muted_foreground())
+                                .child(icon("file-text", 12., color::muted_foreground()))
+                                .child(div().truncate().child(alert.item.doc_title.clone()))
+                                .when_some(repeat_label, |d, rep| {
+                                    d.child(div().flex_none().text_size(px(11.)).text_color(color::muted_foreground()).child(format!("· {rep}")))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(nag > 1, |d| {
+                                    d.child(Badge::colored(
+                                        crate::localized_format!("第 {nag} 次", "#{nag}"),
+                                        (color::warning_soft(), color::warning_foreground()),
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if overdue { color::destructive() } else { color::warning_foreground() })
+                                        .child(due_label),
+                                ),
+                        ),
+                )
+                .child(
+                    // Tier 2: Main task / reminder content (click to jump to source block)
+                    div()
+                        .id(("al-body", ix))
+                        .pt(px(6.))
+                        .pb(px(12.))
+                        .cursor_pointer()
+                        .text_size(px(15.))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color::foreground())
+                        .hover(|s| s.opacity(0.82))
+                        .tip(tr("点击跳转到原文", "Click to open in note"), None)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let d = doc_open.clone();
+                            let r = ref_open.clone();
+                            cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
+                        }))
+                        .child(body),
+                )
+                .child(
+                    // Tier 3: Primary Complete + unified borderless Snooze pill tray + quiet right actions
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .when(is_todo, |d| {
+                                    d.child(
+                                        Button::primary(("al-done", ix))
+                                            .sized(ButtonSize::Tool)
+                                            .icon("check")
+                                            .label(tr("完成", "Done"))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                let d = doc_done.clone();
+                                                let r = ref_done.clone();
+                                                cx.defer(move |cx| { let _ = reminder_service::toggle_todo(&d, &r, true, cx); });
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .h(px(28.))
+                                        .px(px(3.))
+                                        .rounded(px(8.))
+                                        .bg(color::muted())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(1.))
+                                        .child(snooze_chip(1, "5m", now_ms + 5 * MINUTE_MS))
+                                        .child(snooze_chip(2, "15m", now_ms + 15 * MINUTE_MS))
+                                        .child(snooze_chip(3, "1h", now_ms + HOUR_MS))
+                                        .child(snooze_chip(4, tr("明早", "Tmr"), reminder_service::tomorrow_morning_ms(now_ms))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    Button::ghost(("al-open", ix))
+                                        .sized(ButtonSize::Tool)
+                                        .icon("arrow-right")
+                                        .tip(tr("跳到原文", "Open in note"), None)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            let d = doc_open_icon.clone();
+                                            let r = ref_open_icon.clone();
+                                            cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
+                                        })),
+                                )
+                                .child(
+                                    Button::ghost(("al-dismiss", ix))
+                                        .sized(ButtonSize::Tool)
+                                        .label(tr("忽略", "Dismiss"))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            let k = key.clone();
+                                            cx.defer(move |cx| reminder_service::dismiss_alert(&k, cx));
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+impl Render for ReminderAlertView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let alerts = reminder_service::pending_alerts(cx);
+        let now_ms = crate::time::now_ms() as i64;
+        let count = alerts.len();
+
+        // Clean single-purpose header: only the left title area is draggable so
+        // HTCAPTION never steals clicks from the close button; on Windows the
+        // close button uses native WindowControlArea::Close (async WM_CLOSE) so
+        // closing never races with WM_LBUTTONUP or tooltips.
+        let (close_hover, close_active) = crate::design::toolbar::ghost_fills(false);
+        let close_btn = div()
+            .id("al-close")
+            .size(px(28.))
+            .rounded(px(8.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_default()
+            .occlude()
+            .when(cfg!(target_os = "windows"), |d| d.window_control_area(WindowControlArea::Close))
+            .when(!cfg!(target_os = "windows"), |d| {
+                d.on_click(cx.listener(|_, _, _, cx| {
+                    cx.defer(|cx| {
+                        if cx.has_global::<AlertHandle>()
+                            && let Some(h) = cx.global_mut::<AlertHandle>().0.take()
+                        {
+                            let _ = h.update(cx, |_, window, _| window.remove_window());
+                        }
+                        reminder_service::dismiss_all_alerts(cx);
+                    });
+                }))
+            })
+            .hover(move |s| s.bg(close_hover))
+            .active(move |s| s.bg(close_active))
+            .child(icon("x", 16., color::muted_foreground()));
+
+        let header = div()
+            .h(px(48.))
+            .pr(px(12.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl(px(18.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .title_bar()
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .rounded_full()
+                            .bg(color::destructive_soft())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(7.)).rounded_full().bg(color::destructive())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color::foreground())
+                            .child(tr("到期提醒", "Reminders Due")),
+                    )
+                    .when(count > 0, |d| {
+                        d.child(Badge::new(count.to_string()))
+                    }),
+            )
+            .child(close_btn);
+
+        let mut list = div().flex().flex_col();
+        if alerts.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(color::muted_foreground())
+                    .child(tr("暂无待处理提醒", "All reminders handled")),
+            );
+        } else {
+            let n = alerts.len();
+            for (ix, a) in alerts.iter().enumerate() {
+                list = list.child(alert_item(ix, a, now_ms, cx));
+                if ix + 1 < n {
+                    list = list.child(div().px(px(18.)).child(Separator::new()));
+                }
+            }
+        }
+
+        let footer = (count > 1).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(Separator::new())
+                .child(
+                    div()
+                        .h(px(42.))
+                        .px(px(16.))
+                        .bg(color::muted_half())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(color::muted_foreground())
+                                .child(tr("点击事项可定位原文", "Click an item to open in note")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    Button::ghost("al-snooze-all")
+                                        .sized(ButtonSize::Xs)
+                                        .label(tr("全部推迟 15m", "Snooze all 15m"))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.defer(move |cx| reminder_service::snooze_all_alerts(now_ms + 15 * MINUTE_MS, cx));
+                                        })),
+                                )
+                                .child(
+                                    Button::ghost("al-dismiss-all")
+                                        .sized(ButtonSize::Xs)
+                                        .label(tr("全部忽略", "Dismiss all"))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.defer(reminder_service::dismiss_all_alerts);
+                                        })),
+                                ),
+                        ),
+                )
+        });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color::background())
+            .border_1()
+            .border_color(color::border())
+            .text_color(color::foreground())
+            .font_family(crate::theme::ui_family())
+            .child(header)
+            .child(Separator::new())
+            .child(
+                div()
+                    .id("al-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(list)
+                    .child(crate::design::scroll::bar("al-scroll", &self.scroll, 0.)),
+            )
+            .children(footer)
+    }
+}

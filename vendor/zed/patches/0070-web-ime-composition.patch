@@ -1,0 +1,77 @@
+web: IME keydowns go to composition; the mirror sits at the caret
+
+diff --git a/crates/gpui_web/src/events.rs b/crates/gpui_web/src/events.rs
+index fce1f64e5530a17214b0c996e509bf5b7e00e107..8fc2c92e21d1f9515dc6d5ed16d4b8a878f5bf7d 100644
+--- a/crates/gpui_web/src/events.rs
++++ b/crates/gpui_web/src/events.rs
+@@ -483,6 +483,15 @@ impl WebWindowInner {
+         ImeMirror::schedule_sync(self);
+     }
+ 
++    /// Puts the hidden mirror over the caret, where an IME opens its candidate window.
++    fn place_ime_mirror(self: &Rc<Self>) {
++        let caret = self.with_input_handler(|h| {
++            let sel = h.selected_text_range(false)?;
++            h.bounds_for_range(sel.range.end..sel.range.end)
++        }).flatten();
++        if let Some(b) = caret { self.ime_mirror.place(b); }
++    }
++
+     /// Aligns the software keyboard with the text input targeted by a touch tap.
+     ///
+     /// Mobile browsers show the keyboard only when an editable element is
+@@ -721,6 +730,16 @@ impl WebWindowInner {
+                 return;
+             }
+ 
++            // An IME takes this key (keyCode 229, `isComposing`): its text comes through
++            // the composition events. Chrome reports the key that starts a composition
++            // (the first letter of pinyin) with its own `key` and `isComposing` still
++            // false, which would otherwise be typed as a letter. The candidate window
++            // opens at the mirror, so the mirror goes to the caret first.
++            if event.key_code() == 229 || event.is_composing() {
++                this.place_ime_mirror();
++                return;
++            }
++
+             let is_held = event.repeat();
+             let key_char = compute_key_char(&event, &key, &modifiers);
+ 
+@@ -1131,6 +1150,7 @@ impl WebWindowInner {
+         let this = Rc::clone(self);
+         self.listen_input("compositionstart", move |_event: JsValue| {
+             this.is_composing.set(true);
++            this.place_ime_mirror();
+         })
+     }
+ 
+diff --git a/crates/gpui_web/src/ime_mirror.rs b/crates/gpui_web/src/ime_mirror.rs
+index 5cb08b5a29699d49f93bdf658d1365a1cc8b4fd8..0dd451fe68efcf814a5d94bfaa0efd02ac438393 100644
+--- a/crates/gpui_web/src/ime_mirror.rs
++++ b/crates/gpui_web/src/ime_mirror.rs
+@@ -84,6 +84,15 @@ pub(crate) struct ImeMirror {
+ }
+ 
+ impl ImeMirror {
++    /// Moves the (invisible) element over `caret`, in window coordinates: IMEs open their
++    /// candidate window beside the focused element's caret.
++    pub(crate) fn place(&self, caret: gpui::Bounds<gpui::Pixels>) {
++        let style = self.element.style();
++        style.set_property("left", &format!("{}px", f32::from(caret.origin.x))).ok();
++        style.set_property("top", &format!("{}px", f32::from(caret.origin.y))).ok();
++        style.set_property("height", &format!("{}px", f32::from(caret.size.height).max(1.))).ok();
++    }
++
+     pub(crate) fn new(
+         document: &web_sys::Document,
+         body: &web_sys::HtmlElement,
+@@ -104,6 +113,9 @@ impl ImeMirror {
+         style.set_property("width", "1px").ok();
+         style.set_property("height", "1px").ok();
+         style.set_property("opacity", "0").ok();
++        // One unwrapped line with no frame, scrolled to its caret: the caret, which an
++        // IME's candidate window follows, stays where `place` put the element.
++        for (k, v) in [("white-space", "pre"), ("overflow", "hidden"), ("resize", "none"), ("border", "0"), ("padding", "0"), ("margin", "0"), ("pointer-events", "none")] { style.set_property(k, v).ok(); }
+         // Android Chrome zooms the visual viewport onto a focused text input
+         // whose font is smaller than 16px; with page zoom disabled the user
+         // can never zoom back out, so keep the hidden IME input at 16px.

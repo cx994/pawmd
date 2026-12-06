@@ -1,0 +1,80 @@
+<title>书写：文字、列表与高亮块</title>
+<p>文档由一个个块组成：段落、标题、列表、引用、高亮块……这篇讲怎么写文字、搭结构，以及最常用的几种块，并附上最常用的快捷键。</p>
+<h1>用标题搭起文章结构</h1>
+<p>Quiet 支持九级标题。一般两三级就够用了；更深的层级适合篇幅很长的规格文档和细致的大纲。</p>
+<h2>标题层级</h2><p>下面是几个示例：</p>
+<h3>章节中的一个小节</h3><h4>一个更小的要点</h4><h5>再往下一层细节</h5>
+<p>输入一到九个 <code>#</code> 再加一个空格即可。也可以用 <code>⌘ ⌥ 1</code> 到 <code>⌘ ⌥ 9</code>。斜杠菜单里列出了前五级标题；<code>⌘ ⌥ 0</code> 可以把标题变回正文。</p>
+<table><colgroup><col width="200"/><col width="240"/><col width="250"/></colgroup><thead><tr><th><p>样式</p></th><th><p>输入</p></th><th><p>快捷键</p></th></tr></thead><tbody>
+<tr><td><p>正文</p></td><td><p>—</p></td><td><p><code>⌘ ⌥ 0</code></p></td></tr>
+<tr><td><p>一级标题</p></td><td><p><code># </code></p></td><td><p><code>⌘ ⌥ 1</code></p></td></tr>
+<tr><td><p>二级标题</p></td><td><p><code>## </code></p></td><td><p><code>⌘ ⌥ 2</code></p></td></tr>
+<tr><td><p>三级标题</p></td><td><p><code>### </code></p></td><td><p><code>⌘ ⌥ 3</code></p></td></tr>
+<tr><td><p>四至九级标题</p></td><td><p><code>#### </code> 到 <code>######### </code></p></td><td><p><code>⌘ ⌥ 4</code> 到 <code>⌘ ⌥ 9</code></p></td></tr>
+</tbody></table>
+<p>标题会自动出现在页面目录中。写长文档时，可以先列好提纲，再逐节填充内容。</p>
+<h2>标题自动编号</h2><p>在标题开头输入 <code>1. </code> 即可开启自动编号。编号跟随标题层级，插入或移动章节时会自动更新。</p>
+<h3 seq="auto">调研</h3><p>先弄清楚你想解决的问题。</p><h4 seq="auto">用户访谈</h4><h4 seq="auto">现有方案</h4><h3 seq="auto">设计</h3><p>编号也会显示在目录里。</p>
+<h2>折叠章节</h2><p>把鼠标移到标题左侧，点击出现的三角形，就能隐藏或显示它下面的内容。带有子级的段落和列表项也能折叠。</p>
+<h3 folded="true">展开这个标题</h3><p>折叠只影响显示，不影响保存的内容。再次点击三角形，可以把这一节折叠起来。</p>
+<h1>文字样式</h1><p>选中文字会弹出格式工具栏，也可以直接用快捷键。</p>
+<img src=".assets/guides/toolbar.jpg" caption="选中文字即可弹出格式工具栏" align="center"/>
+<table><colgroup><col width="200"/><col width="210"/><col width="280"/></colgroup><thead><tr><th><p>样式</p></th><th><p>快捷键</p></th><th><p>Markdown</p></th></tr></thead><tbody>
+<tr><td><p><b>粗体</b></p></td><td><p><code>⌘ B</code></p></td><td><p><code>**文本**</code></p></td></tr>
+<tr><td><p><em>斜体</em></p></td><td><p><code>⌘ I</code></p></td><td><p><code>*文本*</code></p></td></tr>
+<tr><td><p><u>下划线</u></p></td><td><p><code>⌘ U</code></p></td><td><p><code>~文本~</code></p></td></tr>
+<tr><td><p><del>删除线</del></p></td><td><p><code>⌘ ⇧ X</code></p></td><td><p><code>~~文本~~</code></p></td></tr>
+<tr><td><p><code>行内代码</code></p></td><td><p><code>⌘ ⌃ C</code></p></td><td><p>用反引号把文字包起来</p></td></tr>
+<tr><td><p><b><em>粗斜体</em></b></p></td><td><p>先 <code>⌘ B</code>，再 <code>⌘ I</code></p></td><td><p><code>***文本***</code></p></td></tr>
+</tbody></table>
+<p>样式可以叠加使用：<b><u>既加粗又带下划线</u></b>，或者<del><em>斜体再划掉</em></del>。Markdown 格式会在你输入结尾的标记时生效。如果想保留原样的字符，按一次 <code>⌘ Z</code> 撤销转换即可。</p>
+<callout emoji="📌" background-color="light-yellow" border-color="yellow"><p><code>~文本~</code>、<code>_斜体_</code> 和 <code>__粗体__</code> 的前后需要有空格或位于行首行尾。这样像 <code>file_name</code> 这样的名字就不会被误转成格式。</p></callout>
+<h1>颜色与高亮</h1><p>工具栏里的 A 按钮提供文字颜色和背景高亮。固定使用少数几种颜色，读者更容易记住每种颜色代表什么。</p>
+<h2>文字颜色</h2><p><span text-color="gray">灰色</span>、<span text-color="red">红色</span>、<span text-color="orange">橙色</span>、<span text-color="yellow">黄色</span>、<span text-color="green">绿色</span>、<span text-color="blue">蓝色</span>和<span text-color="purple">紫色</span>。</p>
+<h2>背景高亮</h2><p><span background-color="light-gray">浅灰色</span> <span background-color="light-red">浅红色</span> <span background-color="light-orange">浅橙色</span> <span background-color="light-yellow">浅黄色</span> <span background-color="light-green">浅绿色</span> <span background-color="light-blue">浅蓝色</span> <span background-color="light-purple">浅紫色</span></p>
+<p><span background-color="medium-gray">中灰色</span> <span background-color="gray">灰色</span> <span background-color="red">红色</span> <span background-color="orange">橙色</span> <span background-color="yellow">黄色</span> <span background-color="green">绿色</span> <span background-color="blue">蓝色</span> <span background-color="purple">紫色</span></p>
+<p>颜色可以组合使用：<span text-color="red" background-color="light-red">需要关注</span>，或者<span text-color="green" background-color="light-green">已检查完成</span>。按 <code>⌘ ⌥ H</code> 可以把上次用过的颜色应用到新的选区。要去掉颜色，在颜色面板里点“恢复默认”。</p>
+<h2>段落背景</h2><p background-color="light-blue">想给整段文字上色，打开它的块菜单，选一个背景颜色即可。这一段用的是浅蓝色。</p><p background-color="light-green">相邻且背景色相同的段落，看起来会连成一整块。</p>
+<h1>链接</h1><p>选中文字后按 <code>⌘ K</code> 添加网址，比如 <a href="https://www.apple.com/macos/">macOS 官网</a>。没有选中文字时，可以同时填写链接文字和网址。</p>
+<ul><li>输入以 <code>https://</code>、<code>http://</code> 或 <code>www.</code> 开头的地址，再输入一个空格，它就会变成链接。</li><li>鼠标悬停在链接上，可以编辑、移除链接或复制地址。</li><li>点击链接会在浏览器中打开。</li><li>要链接到本文的某个标题，在网址栏输入 <code>#</code> 再选择标题，比如这个指向 <a href="#任务">任务</a> 的链接。点击后会滚动到那里。</li><li>要在笔记之间互相链接，输入 <code>@</code> 即可，详见 <cite type="doc" href="../日常使用/整理与查找笔记.xml" file-type="docx">整理与查找笔记</cite>。</li></ul>
+<h1>段落排版</h1><h2>新段落与换行</h2><p><code>Enter</code> 开始一个新段落。<code>⇧ Enter</code> 在当前段落内换行。<br/>这一行和上一行属于同一个段落。</p>
+<h2>对齐</h2><p align="center">用 <code>⌘ ⇧ E</code> 居中对齐。</p><p align="right">用 <code>⌘ ⇧ R</code> 右对齐。</p><p>用 <code>⌘ ⇧ L</code> 恢复左对齐。块菜单里也有这些选项。</p>
+<h2>缩进</h2><p>按 <code>Tab</code> 让段落成为上一段的子级，按 <code>⇧ Tab</code> 移回原来的层级。<p>这是一个子段落，它会跟着父段落一起移动和折叠。<p>子段落下面还可以再有子段落。</p></p></p>
+<h1>操作块的三种方式</h1><h2>斜杠菜单</h2><p>在空行输入 <code>/</code>。继续输入可以缩小范围，用方向键选择，按 Enter 插入。</p>
+<img src=".assets/guides/slash.jpg" caption="输入斜杠，搜索想要的块，再按 Enter" align="center"/>
+<p>菜单里有文本、标题、列表、任务、代码块、引用、高亮块、分隔线、链接、图片、文件、表格、分栏、公式、画板、按钮、日期提醒和倒计时。试试 <code>/表格</code>、<code>/代码</code>、<code>/高亮块</code> 或 <code>/倒计时</code>。</p>
+<h2>块手柄</h2><p>把鼠标移到块的左侧，就会出现它的手柄。点击手柄可以打开块菜单。</p>
+
+<ol><li><b>转换为：</b>把段落直接变成标题、列表、任务、引用、高亮块或代码块，不用重新输入。</li><li><b>缩进和对齐：</b>调整层级和水平对齐方式。</li><li><b>颜色：</b>设置块的文字颜色和背景颜色。</li><li><b>剪切、复制或删除：</b>对这个块及其子级一起操作。</li><li><b>在下方添加：</b>在它正下方插入一个新块。</li></ol><p>在空行上，手柄会变成一个加号按钮，点击即可打开插入菜单。</p>
+<h2>移动块</h2><p>拖动手柄就能移动块。蓝色的线标出放置的位置；往右拖可以把它嵌套到上一个块下面。选中多个块可以一起移动。也可以按 <code>⌃ ⇧ ↑</code> 或 <code>⌃ ⇧ ↓</code> 把当前块上移或下移一位。</p>
+<h1>列表</h1><h2>无序列表</h2><p>输入 <code>- </code> 或按 <code>⌘ ⇧ 8</code>。用 <code>Tab</code> 和 <code>⇧ Tab</code> 调整嵌套层级。</p>
+<ul><li>出行打包<ul><li>证件<ul><li>护照</li><li>行程预订单</li></ul></li><li>充电器、转换插头和充电宝</li></ul></li><li>出发当天<ul><li>预留充足的时间去车站</li></ul></li></ul>
+<p>在空的列表项上按 Enter，就会回到正文。</p>
+<h2>有序列表</h2><p>输入 <code>1. </code> 或按 <code>⌘ ⇧ 7</code>。编号会自动更新，嵌套的列表会换用另一种编号样式。</p>
+<ol><li>准备材料<ol><li>15 克咖啡粉，中细研磨</li><li>250 毫升热水</li></ol></li><li>先注入 30 毫升水，等待 30 秒</li><li>剩下的水分三次注入</li></ol>
+<p>点击编号，可以继续之前的编号、开始新列表，或者设置起始值。</p><ol><li seq="5">移开滤杯，轻轻摇晃咖啡</li><li>倒入温热的杯子</li></ol>
+<h2>折叠列表</h2><p>带有子级的列表项会显示折叠三角形。试试这一个：</p><ul><li folded="true">参考笔记<ul><li>研磨粗细会影响萃取时间</li><li>比较不同咖啡豆时，用同一套参数</li></ul></li></ul>
+<h1>任务</h1><p>输入 <code>[] </code> 或按 <code>⌘ ⌥ T</code>。点击复选框，或者在光标位于任务中时按 <code>⌘ Enter</code>，即可切换完成状态。</p>
+<checkbox done="true">确定发布日期</checkbox><checkbox done="true">完成设计评审</checkbox><checkbox done="false">准备发布<checkbox done="true">撰写更新说明</checkbox><checkbox done="false">截取界面截图</checkbox><checkbox done="false">审校英文文案</checkbox></checkbox><checkbox done="false">同步最新进展</checkbox>
+<p>任务可以嵌套、设置颜色和移动，也可以放在表格或高亮块里。</p>
+<h1>引用</h1><p>输入 <code>&gt; </code> 或按 <code>⌘ ⇧ &gt;</code> 创建引用。引用里可以包含多个段落和列表。</p>
+<blockquote><p><b>评审会记录</b></p><ul><li>先保证稳定性，再增加新功能。</li><li>每周五回顾本周的改动。</li></ul></blockquote>
+<h1>高亮块</h1><p>高亮块由图标、背景色和可选的边框组成。可以从斜杠菜单插入，也可以把现有段落转换成高亮块。</p>
+<callout emoji="💡" background-color="light-blue" border-color="blue"><p><b>提示：</b>读者容易漏掉的实用细节，适合放进高亮块。</p></callout>
+<callout emoji="✅" background-color="light-green" border-color="green"><p><b>已完成：</b>评审结束，下一步也已明确。</p></callout>
+<callout emoji="⚠️" background-color="light-yellow" border-color="yellow"><p><b>注意：</b>重要的笔记记得备份。</p></callout>
+<callout emoji="📚" background-color="light-purple" border-color="purple"><p>每类笔记固定用一种颜色。</p></callout>
+<callout emoji="🗒️" background-color="light-gray"><p>不带边框的低调样式，适合放补充说明。</p></callout>
+<p>鼠标悬停在高亮块上，用调色板按钮可以修改文字、边框和填充颜色。点击图标可以换一个表情。</p>
+<h1>分隔线</h1><p>输入 <code>---</code> 或按 <code>⌘ ⌥ S</code>。分隔线是点线、实线还是虚线，由文档主题决定。</p><hr/>
+<h1>互动块</h1><h2>日期提醒</h2><p>从斜杠菜单插入日期提醒，或按 <code>⌘ ⌥ W</code>。比如，可以把评审安排在 <time expire-time="1794189600000" notify-time="1794189600000" should-notify="true">2026-11-09 10:00</time>，并把年底截止日期设为 <time expire-time="1798732740000" notify-time="1798678800000" should-notify="true" is-whole-day="true">2026-12-31</time>。</p>
+<ul><li>点击日期即可修改。可以加上具体时间，也可以设为全天。</li><li>可以选择在事件发生时提醒，也可以提前提醒。全天提醒在上午 9:00 发出。</li><li>一周内即将到来的日期显示为橙色，已过期的显示为红色，更晚的显示为蓝色。</li></ul>
+<callout emoji="🔔" background-color="light-yellow" border-color="yellow"><p>Quiet 需要保持运行才能发送提醒通知。退出应用后，提醒会暂停，直到再次打开应用。</p></callout>
+<h2>倒计时</h2><p>插入倒计时后，点击铅笔按钮设置时长或日期，用调色板修改颜色。下面这个示例倒数到元旦：</p>
+<countdown duration="2326547" start-time="1796406254000" notify="true" color="#4E83FD" timing="date" date="2027-01-01" time="00:00"/>
+<p>还可以开启倒计时结束时的应用内提醒。</p>
+<h2>按钮</h2><p>按钮可以打开一个网址，或者为当前文档创建副本。在会议记录或日记这类可重复使用的模板里，创建副本按钮特别好用。</p>
+<p><button action="OpenLink" src="https://www.apple.com/macos/" background-color="light-blue">了解 macOS</button> <button action="DuplicatePage" background-color="light-green">为这篇指南创建副本</button></p><p>鼠标悬停在按钮上并点击编辑，可以修改它的文字、颜色和动作。</p>
+<callout emoji="⌨️" background-color="light-gray"><p>打字时用 Markdown 写法（<code>## </code>、<code>- </code>、<code>**粗体**</code> 等）也能排版，中文输入法打出的全角符号同样有效。完整的对照表见 <cite type="doc" href="../Markdown 文件/Quiet 里的 Markdown.xml" file-type="docx">Quiet 里的 Markdown</cite>。</p></callout>
+<h1>撤销、复制与粘贴</h1><ul><li><code>⌘ Z</code> 撤销编辑；<code>⌘ ⇧ Z</code> 或 <code>⌘ Y</code> 重做。连续输入的内容会合并为一步撤销。</li><li>在 Quiet 内复制，会保留样式、颜色、表格和图片。</li><li>从网页或飞书粘贴时，会保留支持的文档结构。Markdown 文本在粘贴时会自动转换。</li><li><code>⌘ ⇧ V</code> 粘贴为纯文本。</li></ul>
+<hr/><p>下一篇：<cite type="doc" href="表格、分栏、代码与公式.xml" file-type="docx">表格、分栏、代码与公式</cite>。</p>

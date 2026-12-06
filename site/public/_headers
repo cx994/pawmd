@@ -1,0 +1,5 @@
+# The demo's library bundles are read by the page (fetch), never meant to be saved: with no type of
+# their own, some download managers and browsers took them for a download when the page loaded.
+/demo/libraries/*
+  Content-Type: application/vnd.quiet-md.library
+  Content-Disposition: inline

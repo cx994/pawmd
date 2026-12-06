@@ -1,0 +1,57 @@
+web-katex-fonts-fallback
+
+A family none of whose faces has an 'm' (KaTeX_Size1-4, AMS) loads when asked for by name in
+cosmic-text, as patch 0002 does for CoreText; a font no family or fallback has resolves to any
+font there is instead of panicking (the web has no system fonts behind the stack).
+
+diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
+index d8653ab0142726d92e6582714644766d9b24c292..d0cd2c7e82064bc70242200da5be598fa01d3af4 100644
+--- a/crates/gpui/src/text_system.rs
++++ b/crates/gpui/src/text_system.rs
+@@ -604,7 +604,18 @@ impl TextSystem {
+             if let Some(font_id) = lookup_font(font) {
+                 Some(font_id)
+             } else {
+-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
++                let mut font_id = self.fallback_font_stack.iter().find_map(&mut lookup_font);
++                // quiet.md: then any font there is, in the same weight and style: a browser
++                // has no system fonts behind the stack, and the panic below left every later
++                // event finding the app already borrowed. A face that can't draw it beats that.
++                if font_id.is_none() {
++                    let mut names = self.platform_text_system.all_font_names();
++                    names.sort();
++                    font_id = names.into_iter().find_map(|name| {
++                        let candidate = Font { family: name.into(), features: FontFeatures::default(), fallbacks: None, ..font.clone() };
++                        lookup_font(&candidate)
++                    });
++                }
+                 if let Some(font_id) = font_id {
+                     font_ids.with_upgraded(|font_ids| {
+                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
+diff --git a/crates/gpui_wgpu/src/cosmic_text_system.rs b/crates/gpui_wgpu/src/cosmic_text_system.rs
+index 9fc86c31ca00df8ee8c7a0513ff0f2ba127bfdd6..81f04725ee5f3baf4f789aaaf615b6d37c8bd152 100644
+--- a/crates/gpui_wgpu/src/cosmic_text_system.rs
++++ b/crates/gpui_wgpu/src/cosmic_text_system.rs
+@@ -436,6 +436,12 @@ impl CosmicTextSystemState {
+         let cosmic_features = cosmic_font_features(features)?;
+ 
+         let mut loaded_font_ids = SmallVec::new();
++        // quiet.md: a family none of whose faces has an 'm' (KaTeX_Size1–4, AMS: big
++        // delimiters and symbols only) is still loaded when asked for by name; it was
++        // skipped, and the web (no system fonts to fall back to) panicked on a formula.
++        let any_with_m = families.iter().any(|(id, _)| {
++            self.font_system.get_font(*id, cosmic_text::Weight::NORMAL).is_some_and(|f| f.as_swash().charmap().map('m') != 0)
++        });
+         for (database_id, postscript_name) in families {
+             let key = LoadedFontKey {
+                 database_id,
+@@ -467,7 +473,8 @@ impl CosmicTextSystemState {
+             // and emoji fonts often have no Latin glyphs, and they are exactly
+             // what cosmic-text falls back to when the primary font lacks a
+             // glyph.
+-            if font.as_swash().charmap().map('m') == 0
++            if any_with_m
++                && font.as_swash().charmap().map('m') == 0
+                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
+             {
+                 continue;

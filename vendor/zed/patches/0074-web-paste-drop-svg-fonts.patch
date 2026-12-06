@@ -1,0 +1,278 @@
+web: pasted files of any kind arrive as files, a drop goes through a move first, and SVG text gets the page's fonts
+
+diff --git a/crates/gpui/src/svg_renderer.rs b/crates/gpui/src/svg_renderer.rs
+index ce0e2b076de085e93975f3c78edf6f6d80adef4d..045f9e0069d24ac24cb631512a7622d958429660 100644
+--- a/crates/gpui/src/svg_renderer.rs
++++ b/crates/gpui/src/svg_renderer.rs
+@@ -95,8 +95,13 @@ pub struct RenderSvgParams {
+ pub struct SvgRenderer {
+     asset_source: Arc<dyn AssetSource>,
+     usvg_options: Arc<usvg::Options<'static>>,
++    /// quiet.md: the font database, once built (`add_fonts` adds to it).
++    fontdb: Arc<OnceLock<Mutex<FontDatabase>>>,
+ }
+ 
++/// quiet.md: fonts `add_fonts` was given, for a database built after it.
++static ADDED_FONTS: std::sync::Mutex<Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>> = std::sync::Mutex::new(Vec::new());
++
+ /// A parsed SVG document that can be rasterized at any scale.
+ ///
+ /// Produced by [`SvgRenderer::parse_svg`] and rasterized by
+@@ -158,6 +163,9 @@ impl SvgRenderer {
+                 let fontdb = enriched_fontdb.get_or_init(|| {
+                     let mut db = (**SYSTEM_FONT_DB).clone();
+                     load_bundled_fonts(&*asset_source, &mut db);
++                    for font in ADDED_FONTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
++                        db.load_font_source(usvg::fontdb::Source::Binary(font.clone()));
++                    }
+                     fix_generic_font_families(&mut db);
+                     Mutex::new(FontDatabase {
+                         database: Arc::new(db),
+@@ -182,6 +190,7 @@ impl SvgRenderer {
+                 Some(fontdb.lock().owned_face(db, id))
+             }
+         });
++        let fontdb = enriched_fontdb.clone();
+         let default_fallback_selection = usvg::FontResolver::default_fallback_selector();
+         let fallback_selection = Box::new(
+             move |ch: char, fonts: &[usvg::fontdb::ID], db: &mut Arc<usvg::fontdb::Database>| {
+@@ -218,6 +227,22 @@ impl SvgRenderer {
+         Self {
+             asset_source,
+             usvg_options: Arc::new(options),
++            fontdb,
++        }
++    }
++
++    /// quiet.md: fonts for SVG text beside the system's and the bundled ones, for every
++    /// renderer. A browser has no system fonts to load, so without the page's own fonts
++    /// SVG text (a Mermaid diagram's labels) was measured as nothing and not drawn.
++    pub fn add_fonts(&self, fonts: impl IntoIterator<Item = std::borrow::Cow<'static, [u8]>>) {
++        let fonts: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>> = fonts.into_iter().map(|f| Arc::new(f) as Arc<dyn AsRef<[u8]> + Send + Sync>).collect();
++        ADDED_FONTS.lock().unwrap_or_else(|e| e.into_inner()).extend(fonts.iter().cloned());
++        if let Some(db) = self.fontdb.get() {
++            let mut db = db.lock();
++            let d = Arc::make_mut(&mut db.database);
++            for font in fonts { d.load_font_source(usvg::fontdb::Source::Binary(font)); }
++            fix_generic_font_families(d);
++            db.fallback_faces.clear();
+         }
+     }
+ 
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index dd9841036714ddafe36026d9d0341211c53c0777..0ed85b0227fb239bd4d4038f2350390abc9f13ac 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -6124,6 +6124,9 @@ impl Window {
+         self.last_input_modality = match &event {
+             PlatformInput::KeyDown(_) => InputModality::Keyboard,
+             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
++            // Quiet: files dragged in come with the pointer (the drop's targets go by hover), not
++            // as mouse moves: right after typing, a drop would otherwise land on nothing.
++            PlatformInput::FileDrop(FileDropEvent::Entered { .. } | FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. }) => InputModality::Mouse,
+             PlatformInput::Touch(_) => InputModality::Touch,
+             _ => self.last_input_modality,
+         };
+diff --git a/crates/gpui_web/src/events.rs b/crates/gpui_web/src/events.rs
+index 77249735326749d78ac7f1143e62f08435cd3c1b..21cca3d83526cb3560ba8246b573e1ca5597fa50 100644
+--- a/crates/gpui_web/src/events.rs
++++ b/crates/gpui_web/src/events.rs
+@@ -738,7 +738,14 @@ impl WebWindowInner {
+                 if paths.is_empty() {
+                     return;
+                 }
++                // Quiet: as a desktop drag goes (entered, moved, let go), with a frame drawn in
++                // between, so what follows the pointer (an editor's drop line, the folder under
++                // it) is where it was let go, laid out as it is now; let go at once, it landed at
++                // the caret or on the folder hovered last.
+                 this.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths: ExternalPaths(paths.into()) }));
++                frame_later(&this.browser_window).await;
++                this.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
++                frame_later(&this.browser_window).await;
+                 this.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+             });
+         })
+@@ -1144,6 +1151,7 @@ impl WebWindowInner {
+             // clears `clipboardData`'s item list once this handler returns,
+             // while the `File`s themselves stay readable afterwards.
+             let mut image_files = Vec::new();
++            let mut files = Vec::new();
+             let items = clipboard_data.items();
+             for index in 0..items.length() {
+                 let Some(item) = items.get(index) else {
+@@ -1152,23 +1160,32 @@ impl WebWindowInner {
+                 if item.kind() != "file" {
+                     continue;
+                 }
+-                let Some(format) = ImageFormat::from_mime_type(&item.type_()) else {
++                let Ok(Some(file)) = item.get_as_file() else {
+                     continue;
+                 };
+-                if let Ok(Some(file)) = item.get_as_file() {
+-                    image_files.push((format, file));
++                if let Some(format) = ImageFormat::from_mime_type(&item.type_()) {
++                    image_files.push((format, file.clone()));
+                 }
++                files.push(file);
+             }
++            // Quiet: a file other than a picture (a PDF copied in the Finder) brings all of them
++            // as files, put where the app reads them, as a drop does (files.rs), so they go in as
++            // attachments; it used to be skipped, and the paste read what an earlier one brought.
++            let as_files = files.len() > image_files.len() && crate::files::has_sink();
+ 
+             event.prevent_default();
+-            if text.is_none() && image_files.is_empty() {
++            if text.is_none() && image_files.is_empty() && !as_files {
++                // Nothing here, or only what this can't read (an HTML page, a file with nowhere
++                // to go): no earlier paste is read again.
++                let html = clipboard_data.get_data("text/html").ok().is_some_and(|h| !h.is_empty());
++                crate::files::forget_clipboard(html || !files.is_empty());
+                 if keystroke.is_some() {
+                     this.deliver_paste(keystroke, None);
+                 }
+                 return;
+             }
+ 
+-            if image_files.is_empty() {
++            if image_files.is_empty() && !as_files {
+                 this.deliver_paste(keystroke, text.map(ClipboardItem::new_string));
+                 return;
+             }
+@@ -1179,19 +1196,29 @@ impl WebWindowInner {
+                 if let Some(text) = text {
+                     entries.push(ClipboardEntry::String(ClipboardString::new(text)));
+                 }
+-                for (format, file) in image_files {
+-                    match crate::platform::read_blob_bytes(&file).await {
+-                        Ok(bytes) => {
+-                            entries.push(ClipboardEntry::Image(Image::from_bytes(format, bytes)));
+-                        }
+-                        Err(error) => {
+-                            log::error!(
+-                                "failed to read pasted image: {}",
+-                                crate::platform::js_error_message(&error)
+-                            );
++                if as_files {
++                    let paths = crate::files::take_files(files).await;
++                    if !paths.is_empty() {
++                        entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(paths.into())));
++                    }
++                } else {
++                    for (format, file) in image_files {
++                        match crate::platform::read_blob_bytes(&file).await {
++                            Ok(bytes) => {
++                                entries.push(ClipboardEntry::Image(Image::from_bytes(format, bytes)));
++                            }
++                            Err(error) => {
++                                log::error!(
++                                    "failed to read pasted image: {}",
++                                    crate::platform::js_error_message(&error)
++                                );
++                            }
+                         }
+                     }
+                 }
++                if entries.is_empty() {
++                    crate::files::forget_clipboard(true);
++                }
+                 this.deliver_paste(keystroke, (!entries.is_empty()).then_some(ClipboardItem { entries }));
+             });
+         })
+@@ -1200,13 +1227,17 @@ impl WebWindowInner {
+     /// `item` becomes the clipboard the app reads (unless it is the app's own
+     /// copy coming back, kept whole: its rich form rides in the metadata the
+     /// browser's clipboard doesn't keep), then the paste key goes to the app.
++    /// Nothing brought: an earlier paste isn't read again (the app's own copy is).
+     fn deliver_paste(self: &Rc<Self>, keystroke: Option<Keystroke>, item: Option<ClipboardItem>) {
+-        if let Some(item) = &item {
+-            let picture = item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_)));
+-            let ours = !picture && crate::files::clipboard().is_some_and(|c| c.text().is_some() && c.text() == item.text());
+-            if !ours {
+-                crate::files::set_clipboard(item.clone());
++        match &item {
++            Some(item) => {
++                let picture = item.entries().iter().any(|e| !matches!(e, ClipboardEntry::String(_)));
++                let ours = !picture && crate::files::clipboard().is_some_and(|c| c.text().is_some() && c.text() == item.text());
++                if !ours {
++                    crate::files::set_clipboard(item.clone(), true);
++                }
+             }
++            None => crate::files::forget_clipboard(false),
+         }
+         let keystroke = keystroke.unwrap_or_else(|| Keystroke {
+             modifiers: if self.is_mac { Modifiers::command() } else { Modifiers::control() },
+@@ -1556,6 +1587,12 @@ fn predicted_pointer_position(
+     ))
+ }
+ 
++/// Quiet: resolves after a frame's time (a timer: animation frames stop in a hidden tab).
++async fn frame_later(window: &web_sys::Window) {
++    let wait = js_sys::Promise::new(&mut |done, _| { let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&done, 34); });
++    let _ = wasm_bindgen_futures::JsFuture::from(wait).await;
++}
++
+ fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
+     // offset_x/offset_y give position relative to the target element's padding edge
+     point(px(event.offset_x() as f32), px(event.offset_y() as f32))
+diff --git a/crates/gpui_web/src/files.rs b/crates/gpui_web/src/files.rs
+index 523266e910d630fea740456d9ccfacc4ec9919ed..167b0a1e3ea78f9037e729a65c767ffd7aaaa075 100644
+--- a/crates/gpui_web/src/files.rs
++++ b/crates/gpui_web/src/files.rs
+@@ -20,7 +20,7 @@ type SaveSink = Box<dyn Fn(Option<&str>) -> Option<PathBuf>>;
+ thread_local! {
+     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+     static SAVE: RefCell<Option<SaveSink>> = const { RefCell::new(None) };
+-    static CLIPBOARD: RefCell<Option<ClipboardItem>> = const { RefCell::new(None) };
++    static CLIPBOARD: RefCell<Option<(ClipboardItem, bool)>> = const { RefCell::new(None) };
+ }
+ 
+ /// Where files from the browser go: given each file's name and bytes, the
+@@ -48,18 +48,30 @@ fn sink(files: Vec<(String, Vec<u8>)>) -> Vec<PathBuf> {
+ }
+ 
+ pub(crate) fn clipboard() -> Option<ClipboardItem> {
+-    CLIPBOARD.with(|c| c.borrow().clone())
++    CLIPBOARD.with(|c| c.borrow().as_ref().map(|(item, _)| item.clone()))
+ }
+ 
+-pub(crate) fn set_clipboard(item: ClipboardItem) {
+-    CLIPBOARD.with(|c| *c.borrow_mut() = Some(item));
++/// What the app copies (`pasted` false) or a paste brought.
++pub(crate) fn set_clipboard(item: ClipboardItem, pasted: bool) {
++    CLIPBOARD.with(|c| *c.borrow_mut() = Some((item, pasted)));
++}
++
++/// A paste brought nothing: what an earlier paste brought is not read again (the app's own
++/// copy is, when the browser didn't take it). With `all`, it brought something this can't
++/// read, and the app's own copy goes too.
++pub(crate) fn forget_clipboard(all: bool) {
++    CLIPBOARD.with(|c| { let mut c = c.borrow_mut(); if all || c.as_ref().is_some_and(|(_, pasted)| *pasted) { *c = None; } });
+ }
+ 
+ /// The files' names and bytes, then their paths from the sink.
+ pub(crate) async fn take(files: web_sys::FileList) -> Vec<PathBuf> {
++    take_files((0..files.length()).filter_map(|i| files.get(i)).collect()).await
++}
++
++/// `take` of files held one by one (a paste's, collected inside its event).
++pub(crate) async fn take_files(files: Vec<web_sys::File>) -> Vec<PathBuf> {
+     let mut read = Vec::new();
+-    for i in 0..files.length() {
+-        let Some(file) = files.get(i) else { continue };
++    for file in files {
+         match crate::platform::read_blob_bytes(&file).await {
+             Ok(bytes) => read.push((file.name(), bytes)),
+             Err(e) => log::error!("failed to read {}: {}", file.name(), crate::platform::js_error_message(&e)),
+diff --git a/crates/gpui_web/src/platform.rs b/crates/gpui_web/src/platform.rs
+index 7068d9de77f5f2f6ee2beec5e9df0bff8445de18..6b7163254863b2ddb78df75d00f6dde697174e42 100644
+--- a/crates/gpui_web/src/platform.rs
++++ b/crates/gpui_web/src/platform.rs
+@@ -683,7 +683,7 @@ impl Platform for WebPlatform {
+     }
+ 
+     fn write_to_clipboard(&self, item: ClipboardItem) {
+-        crate::files::set_clipboard(item.clone());
++        crate::files::set_clipboard(item.clone(), false);
+         if let Some(text) = item.text()
+             && let Some(window) = web_sys::window()
+         {

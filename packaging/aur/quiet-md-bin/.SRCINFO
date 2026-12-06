@@ -1,0 +1,29 @@
+pkgbase = quiet-md-bin
+	pkgdesc = Quiet: local-first notes editor and command-line client (official binaries)
+	pkgver = 0.2.1
+	pkgrel = 1
+	url = https://quiet.md
+	arch = x86_64
+	license = MIT
+	depends = glibc
+	depends = libgcc
+	depends = fontconfig
+	depends = hicolor-icon-theme
+	depends = libx11
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = vulkan-icd-loader
+	depends = wayland
+	depends = xdg-utils
+	optdepends = noto-fonts-cjk: CJK fonts
+	optdepends = xdg-desktop-portal: native file picker
+	provides = quiet-md=0.2.1
+	conflicts = quiet-md
+	noextract = quiet-md-0.2.1-x86_64.AppImage
+	options = !strip
+	options = !debug
+	source = quiet-md-0.2.1-x86_64.AppImage::https://github.com/s1dashu/quiet-md/releases/download/v0.2.1/quiet-md-0.2.1-x86_64.AppImage
+	sha256sums = cd48b857f1961e2b1bf7365b20bae5cac46a7d7d1021fd280f31b73cc346dd02
+
+pkgname = quiet-md-bin

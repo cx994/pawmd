@@ -1,0 +1,607 @@
+//! Cross-document to-do & reminder indexing, natural date/duration parsing,
+//! and atomic write-back primitives (toggle, repeat advancement, set/snooze reminder,
+//! quick append) through `editor::Core`.
+
+use anyhow::{Result, bail};
+use crate::block_ref;
+use crate::editor::core::{Core, EditKind, Pos, Selection};
+use crate::model::{Block, BlockId, BlockKind, Document, Inline, InlineKind, InlineReminder, RepeatRule, RichText, TodoReminderItem};
+use crate::store::{Entry, Store};
+
+pub const MINUTE_MS: i64 = 60_000;
+pub const HOUR_MS: i64 = 3_600_000;
+pub const DAY_MS: i64 = 86_400_000;
+pub const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// Collect all cross-document to-dos and reminders from listed library entries.
+pub fn collect(entries: &[Entry]) -> Vec<TodoReminderItem> {
+    let mut out = Vec::new();
+    for e in entries {
+        if e.meta.folder.is_some() { continue; }
+        out.extend(e.todo_items());
+    }
+    out
+}
+
+/// Local day number of `ms` (unix ms).
+pub fn local_day(ms: i64) -> i64 {
+    (ms + crate::time::local_offset() * 1000).div_euclid(DAY_MS)
+}
+
+/// Local midnight (unix ms) of the day containing `ms`.
+pub fn local_day_start(ms: i64) -> i64 {
+    local_day(ms) * DAY_MS - crate::time::local_offset() * 1000
+}
+
+/// Parse a compact duration like `30s`, `5m`, `15m`, `15m后`, `30分钟后`, `1h`, `2d`, `1w` (optional leading `+`).
+pub fn parse_duration_ms(s: &str) -> Option<i64> {
+    let s = s.trim().trim_start_matches('+').trim_end_matches('后').to_ascii_lowercase();
+    let (digits, unit) = if let Some(n) = s.strip_suffix("ms") { (n, 1i64) }
+    else if let Some(n) = s.strip_suffix("分钟") { (n, MINUTE_MS) }
+    else if let Some(n) = s.strip_suffix("小时") { (n, HOUR_MS) }
+    else if let Some(n) = s.strip_suffix("min") { (n, MINUTE_MS) }
+    else if let Some(n) = s.strip_suffix('m') { (n, MINUTE_MS) }
+    else if let Some(n) = s.strip_suffix("hr") { (n, HOUR_MS) }
+    else if let Some(n) = s.strip_suffix('h') { (n, HOUR_MS) }
+    else if let Some(n) = s.strip_suffix('d') { (n, DAY_MS) }
+    else if let Some(n) = s.strip_suffix('w') { (n, WEEK_MS) }
+    else { (s.strip_suffix('s')?, 1000) };
+    let n: i64 = digits.trim().parse().ok()?;
+    (n > 0).then(|| n.checked_mul(unit)).flatten()
+}
+
+/// Parse `HH:mm` or `HH:mm:ss` (supporting full-width colon `：`), returning `(hour, min, sec)`.
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim().replace('：', ":");
+    let mut it = s.split(':');
+    let h: u32 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    let sec: u32 = match it.next() {
+        Some(x) => x.parse().ok()?,
+        None => 0,
+    };
+    if it.next().is_some() || h > 23 || m > 59 || sec > 59 { return None; }
+    Some((h, m, sec))
+}
+
+/// Parse a date/time input for CLI, MCP or sticky-note quick entry:
+/// - `2026-12-06 15:00` / `2026-12-06T15:00` / `2026/12/06 15:00:30` -> timed
+/// - `2026-12-06` -> whole-day (23:59:59 local)
+/// - `15:00` -> today at 15:00 local
+/// - `今天 15:00` / `today 15:00` / `明天 9:00` / `tomorrow 09:00` / `后天 10:00`
+/// - `今天` / `today` / `明天` / `tomorrow` / `后天` -> whole-day
+/// - `+15m` / `15m` / `in 15m` / `+2h` / `+1d` -> relative to `now_ms`
+///
+/// Returns `(expire_ms, whole_day)`.
+pub fn parse_datetime_input(s: &str, now_ms: i64) -> Option<(i64, bool)> {
+    let raw = s.trim();
+    if raw.is_empty() { return None; }
+    let low = raw.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("in ") && let Some(delta) = parse_duration_ms(rest) {
+        return Some((now_ms + delta, false));
+    }
+    if (raw.starts_with('+') || raw.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        && !raw.contains(['-', '/', ':'])
+        && let Some(delta) = parse_duration_ms(raw)
+    {
+        return Some((now_ms + delta, false));
+    }
+    if let Some((h, m, sec)) = parse_hms(raw) {
+        let base = local_day_start(now_ms);
+        return Some((base + (i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(sec)) * 1000, false));
+    }
+    let rel_day = |word: &str| -> Option<(i64, bool)> {
+        match word {
+            "今天" | "today" => Some((0, false)),
+            "今晚" | "tonight" => Some((0, true)),
+            "明天" | "tomorrow" => Some((1, false)),
+            "后天" => Some((2, false)),
+            _ => None,
+        }
+    };
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if let Some(&first) = parts.first() && let Some((offset_days, evening)) = rel_day(&first.to_ascii_lowercase()) {
+        let day_ms = local_day_start(now_ms) + offset_days * DAY_MS;
+        return match parts.get(1) {
+            None => if evening {
+                Some((day_ms + 20 * HOUR_MS, false))
+            } else {
+                Some((day_ms + DAY_MS - 1000, true))
+            },
+            Some(time_s) if parts.len() == 2 => {
+                let (mut h, m, sec) = parse_hms(time_s)?;
+                if evening && h < 12 { h += 12; }
+                Some((day_ms + (i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(sec)) * 1000, false))
+            }
+            _ => None,
+        };
+    }
+    let has_time = raw.contains(':');
+    let secs = crate::time::parse_date(raw)? as i64;
+    if has_time {
+        Some((secs * 1000, false))
+    } else {
+        Some(((secs + 86_399) * 1000, true))
+    }
+}
+
+/// Build an `InlineReminder` from `(expire, whole_day)` plus optional `notify_before_ms` and `repeat`.
+pub fn make_reminder(expire: i64, whole_day: bool, notify_before_ms: Option<i64>, repeat: Option<RepeatRule>) -> InlineReminder {
+    let base = InlineReminder::default_notify(expire, whole_day);
+    let notify = base - notify_before_ms.unwrap_or(0);
+    InlineReminder { expire, notify, should_notify: true, whole_day, repeat }
+}
+
+/// Extract a leading or trailing natural time token from quick-add text, e.g.
+/// `"18:30 发会议纪要"` / `"开会 15:00"` -> `("开会", Some(...))`,
+/// `"明天 9:00 交周报"` / `"交周报 明天 9:00"` -> `("交周报", Some(...))`.
+/// Leaves explicit `(@...)` intact so `md_inline` parses it.
+pub fn extract_natural_reminder(text: &str, now_ms: i64) -> (String, Option<InlineReminder>) {
+    let trimmed = text.trim();
+    if trimmed.contains("(@") {
+        return (trimmed.to_string(), None);
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let looks_single_time = |tok: &str| -> bool {
+        tok.contains(':')
+            || tok.contains('：')
+            || tok.ends_with('后')
+            || tok.starts_with('+')
+            || matches!(tok.to_ascii_lowercase().as_str(), "今天" | "today" | "今晚" | "tonight" | "明天" | "tomorrow" | "后天")
+    };
+    if words.len() >= 3 {
+        let head2 = format!("{} {}", words[0], words[1]);
+        if let Some((expire, whole_day)) = parse_datetime_input(&head2, now_ms) {
+            let rest = words[2..].join(" ");
+            if !rest.is_empty() {
+                return (rest, Some(make_reminder(expire, whole_day, None, None)));
+            }
+        }
+    }
+    if words.len() >= 2 && looks_single_time(words[0])
+        && let Some((expire, whole_day)) = parse_datetime_input(words[0], now_ms)
+    {
+        let rest = words[1..].join(" ");
+        if !rest.is_empty() {
+            return (rest, Some(make_reminder(expire, whole_day, None, None)));
+        }
+    }
+    if words.len() >= 3 {
+        let tail2 = format!("{} {}", words[words.len() - 2], words[words.len() - 1]);
+        if let Some((expire, whole_day)) = parse_datetime_input(&tail2, now_ms) {
+            let head = words[..words.len() - 2].join(" ");
+            if !head.is_empty() {
+                return (head, Some(make_reminder(expire, whole_day, None, None)));
+            }
+        }
+    }
+    if words.len() >= 2 {
+        let last = words[words.len() - 1];
+        if looks_single_time(last)
+            && let Some((expire, whole_day)) = parse_datetime_input(last, now_ms)
+        {
+            let head = words[..words.len() - 1].join(" ");
+            if !head.is_empty() {
+                return (head, Some(make_reminder(expire, whole_day, None, None)));
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Outcome of toggling a to-do block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoMutateResult {
+    pub new_ref: String,
+    pub done: bool,
+    pub advanced_reminder: Option<InlineReminder>,
+}
+
+/// Find the byte offset of the first `InlineKind::Reminder` inside `block`.
+fn first_reminder_offset(block: &Block) -> Option<(usize, InlineReminder)> {
+    for (range, marks) in block.text.spans() {
+        if let Some(r) = marks.inline.as_ref().and_then(Inline::reminder) {
+            return Some((range.start, *r));
+        }
+    }
+    None
+}
+
+/// Toggle a to-do block by pinned ref (`#3.1~k7f2`).
+/// When `done == true` and the block carries a repeating reminder, the reminder
+/// advances to its next occurrence and the to-do remains unchecked (`done: false`).
+pub fn set_todo_done(doc: &mut Document, pin: &str, done: bool) -> Result<TodoMutateResult> {
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
+    if !matches!(b.kind, BlockKind::Todo { .. }) {
+        bail!("块 {pin} 不是待办任务");
+    }
+    let mut advanced = None;
+    let final_done = if done
+        && let Some((off, rem)) = first_reminder_offset(&b)
+        && let Some(next) = rem.advance()
+    {
+        core.set_reminder(Pos::new(id, off), &next);
+        advanced = Some(next);
+        false
+    } else {
+        done
+    };
+    if matches!(core.kind_of(id), Some(BlockKind::Todo { done: cur }) if *cur != final_done) {
+        core.checkpoint(EditKind::Other);
+        if let Some(blk) = core.block_mut(id) {
+            blk.kind = BlockKind::Todo { done: final_done };
+        }
+    }
+    *doc = core.doc;
+    let new_ref = block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string());
+    Ok(TodoMutateResult { new_ref, done: final_done, advanced_reminder: advanced })
+}
+
+/// Set, replace, or remove (`None`) the inline reminder on the block located by `pin`.
+pub fn set_block_reminder(doc: &mut Document, pin: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
+    if matches!(b.kind, BlockKind::Code { .. }) {
+        bail!("代码块不支持日期提醒");
+    }
+    match (first_reminder_offset(&b), reminder) {
+        (Some((off, _)), Some(r)) => {
+            core.set_reminder(Pos::new(id, off), &r);
+        }
+        (Some((off, _)), None) => {
+            core.checkpoint(EditKind::Other);
+            if let Some(t) = core.text_mut(id) {
+                let end = (off + '\u{fffc}'.len_utf8()).min(t.len());
+                t.replace(off..end, &RichText::default());
+            }
+        }
+        (None, Some(r)) => {
+            let end = b.text.len();
+            if !b.text.text.is_empty() && !b.text.text.ends_with(' ') {
+                core.sel = Selection::caret(Pos::new(id, end));
+                core.insert_text(" ");
+            }
+            let pos = core.block(id).map_or(end, |blk| blk.text.len());
+            core.sel = Selection::caret(Pos::new(id, pos));
+            core.insert_reminder(&r);
+        }
+        (None, None) => {}
+    }
+    *doc = core.doc;
+    Ok(block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string()))
+}
+
+/// Snooze the inline reminder on the block located by `pin` to `new_notify_ms` (unix ms).
+pub fn snooze_block_reminder(doc: &mut Document, pin: &str, new_notify_ms: i64) -> Result<(String, InlineReminder)> {
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
+    let Some((off, mut rem)) = first_reminder_offset(&b) else {
+        bail!("块 {pin} 没有日期提醒");
+    };
+    rem.notify = new_notify_ms;
+    rem.should_notify = true;
+    core.set_reminder(Pos::new(id, off), &rem);
+    *doc = core.doc;
+    let new_ref = block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string());
+    Ok((new_ref, rem))
+}
+
+/// Append a new unchecked to-do block with `text` (inline Markdown parsed) and optional `reminder`.
+/// Returns the new block's pinned ref.
+pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineReminder>) -> String {
+    let mut core = Core::new(doc.clone());
+    let mut rt = crate::paste::md_inline(text.trim());
+    let has_inline_rem = rt.runs.iter().any(|r| r.marks.inline.as_ref().and_then(Inline::reminder).is_some());
+    if let Some(rem) = reminder && !has_inline_rem {
+        if !rt.text.is_empty() && !rt.text.ends_with(' ') {
+            rt.push(" ", crate::model::Marks::default());
+        }
+        rt.push(crate::editor::core::EQUATION, crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(InlineKind::Reminder(rem))),
+            ..Default::default()
+        });
+    }
+    let block = Block::new(BlockKind::Todo { done: false }, rt);
+    let new_id = block.id;
+    core.checkpoint(EditKind::Other);
+    // Replace a single trailing empty paragraph if the whole document is blank.
+    if matches!(core.doc.blocks.as_slice(), [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) {
+        core.doc.blocks[0] = block;
+    } else {
+        core.doc.blocks.push(block);
+    }
+    *doc = core.doc;
+    block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len()))
+}
+
+/// Load `doc_id` from `store`, toggle to-do `block_ref`, and save atomically.
+pub fn store_set_todo_done(store: &mut Store, doc_id: &str, block_ref: &str, done: bool) -> Result<TodoMutateResult> {
+    let mut doc = store.load(doc_id)?;
+    let res = set_todo_done(&mut doc, block_ref, done)?;
+    store.save(doc_id, &doc)?;
+    Ok(res)
+}
+
+/// Load `doc_id` from `store`, set/remove reminder on `block_ref`, and save atomically.
+pub fn store_set_reminder(store: &mut Store, doc_id: &str, block_ref: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = set_block_reminder(&mut doc, block_ref, reminder)?;
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Load `doc_id` from `store`, snooze reminder on `block_ref`, and save atomically.
+pub fn store_snooze_reminder(store: &mut Store, doc_id: &str, block_ref: &str, new_notify_ms: i64) -> Result<(String, InlineReminder)> {
+    let mut doc = store.load(doc_id)?;
+    let res = snooze_block_reminder(&mut doc, block_ref, new_notify_ms)?;
+    store.save(doc_id, &doc)?;
+    Ok(res)
+}
+
+/// Remove a block by pinned ref (`#3~k7f2`), returning the removed block for optional undo.
+pub fn delete_block(doc: &mut Document, pin: &str) -> Result<Block> {
+    fn take(blocks: &mut Vec<Block>, id: BlockId) -> Option<Block> {
+        if let Some(pos) = blocks.iter().position(|b| b.id == id) {
+            return Some(blocks.remove(pos));
+        }
+        for b in blocks.iter_mut() {
+            if let Some(found) = take(&mut b.children, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    core.checkpoint(EditKind::Other);
+    let Some(removed) = take(&mut core.doc.blocks, id) else {
+        bail!("找不到块 {pin}");
+    };
+    if core.doc.blocks.is_empty() {
+        core.doc.blocks.push(Block::text(""));
+    }
+    *doc = core.doc;
+    Ok(removed)
+}
+
+/// Append a previously removed `Block` back into `doc` (used for in-card Undo).
+pub fn restore_block(doc: &mut Document, block: Block) -> String {
+    let new_id = block.id;
+    let mut core = Core::new(doc.clone());
+    core.checkpoint(EditKind::Other);
+    if matches!(core.doc.blocks.as_slice(), [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) {
+        core.doc.blocks[0] = block;
+    } else {
+        core.doc.blocks.push(block);
+    }
+    *doc = core.doc;
+    block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len()))
+}
+
+/// Load `doc_id` from `store`, append a to-do block, and save atomically.
+pub fn store_append_todo(store: &mut Store, doc_id: &str, text: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = append_todo(&mut doc, text, reminder);
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Load `doc_id` from `store`, remove `block_ref`, and save atomically.
+pub fn store_delete_block(store: &mut Store, doc_id: &str, block_ref: &str) -> Result<Block> {
+    let mut doc = store.load(doc_id)?;
+    let removed = delete_block(&mut doc, block_ref)?;
+    store.save(doc_id, &doc)?;
+    Ok(removed)
+}
+
+/// Load `doc_id` from `store`, restore a removed `Block`, and save atomically.
+pub fn store_restore_block(store: &mut Store, doc_id: &str, block: Block) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = restore_block(&mut doc, block);
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Find the block id for a pinned ref in a document (re-exported convenience wrapper).
+pub fn locate(doc: &Document, pin: &str) -> Option<BlockId> {
+    block_ref::locate(doc, pin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::local_to_unix;
+
+    fn ts(y: i64, m: u32, d: u32, h: u32, mi: u32) -> i64 {
+        local_to_unix(y, m, d, h, mi) * 1000
+    }
+
+    #[test]
+    fn markdown_reminder_round_trips_all_variants() {
+        let cases = [
+            // Timed default notify
+            InlineReminder { expire: ts(2026, 12, 6, 15, 0), notify: ts(2026, 12, 6, 15, 0), should_notify: true, whole_day: false, repeat: None },
+            // Timed with early notify + repeat
+            InlineReminder { expire: ts(2026, 12, 6, 15, 30), notify: ts(2026, 12, 6, 15, 15), should_notify: true, whole_day: false, repeat: Some(RepeatRule::Weekday) },
+            // Timed snoozed past expire
+            InlineReminder { expire: ts(2026, 12, 6, 15, 0), notify: ts(2026, 12, 6, 15, 10), should_notify: true, whole_day: false, repeat: None },
+            // Timed silent + daily
+            InlineReminder { expire: ts(2026, 12, 6, 9, 0), notify: ts(2026, 12, 6, 9, 0), should_notify: false, whole_day: false, repeat: Some(RepeatRule::Daily) },
+            // Whole-day default (09:00)
+            InlineReminder { expire: ts(2026, 12, 6, 23, 59) + 59_000, notify: ts(2026, 12, 6, 9, 0), should_notify: true, whole_day: true, repeat: None },
+            // Whole-day 1 day before + weekly
+            InlineReminder { expire: ts(2026, 12, 6, 23, 59) + 59_000, notify: ts(2026, 12, 5, 9, 0), should_notify: true, whole_day: true, repeat: Some(RepeatRule::Weekly) },
+            // Whole-day evening (18:00) + every 3 days
+            InlineReminder { expire: ts(2026, 12, 6, 23, 59) + 59_000, notify: ts(2026, 12, 6, 18, 0), should_notify: true, whole_day: true, repeat: Some(RepeatRule::Days(3)) },
+        ];
+        for r in cases {
+            let md = r.to_markdown();
+            let (back, used) = InlineReminder::parse_markdown(&md).unwrap_or_else(|| panic!("failed to parse {md}"));
+            assert_eq!(used, md.len(), "{md}");
+            assert_eq!(back, r, "{md}");
+            // Full Markdown file round-trip inside a todo item
+            let line = format!("- [ ] 写周报 {md}\n");
+            let doc = crate::markdown::parse_file(&line, "任务", None);
+            assert_eq!(doc.reminders(), vec![r], "{md}");
+            let written = crate::markdown::write_file(&doc, "", None);
+            assert_eq!(written, line, "{md}");
+            let doc2 = crate::markdown::parse_file(&written, "任务", None);
+            assert_eq!(doc2.reminders(), vec![r], "{md}");
+            assert!(crate::markdown::losses(&doc).is_empty(), "{md}");
+        }
+        // Literal plain text that looks like a reminder stays plain text after round-trip.
+        let plain = Document { blocks: vec![Block::text("说明 (@2026-12-06 15:00) 示例")], ..Default::default() };
+        let written = crate::markdown::write_file(&plain, "", None);
+        assert!(written.contains("\\(@2026-12-06 15:00)"), "{written}");
+        let back = crate::markdown::parse_file(&written, "t", None);
+        assert!(back.reminders().is_empty());
+        assert_eq!(back.blocks[0].text.text, "说明 (@2026-12-06 15:00) 示例");
+    }
+
+    #[test]
+    fn docxml_reminder_repeat_round_trips() {
+        let r = InlineReminder {
+            expire: ts(2026, 12, 6, 14, 0),
+            notify: ts(2026, 12, 6, 13, 45),
+            should_notify: true,
+            whole_day: false,
+            repeat: Some(RepeatRule::Monthly),
+        };
+        let inline = crate::docxml::to_inline(InlineKind::Reminder(r));
+        assert!(inline.xml.contains("repeat=\"1m\""), "{}", inline.xml);
+        let mut rt = RichText::plain("报销 ");
+        rt.push("\u{fffc}", crate::model::Marks { inline: Some(inline), ..Default::default() });
+        let doc = Document { title: RichText::plain("财务"), blocks: vec![Block::new(BlockKind::Todo { done: false }, rt)], ..Default::default() };
+        let xml = crate::docxml::serialize(&doc);
+        let parsed = crate::docxml::parse(&xml).unwrap();
+        assert_eq!(parsed.reminders(), vec![r]);
+        assert_eq!(crate::docxml::serialize(&parsed), xml);
+    }
+
+    #[test]
+    fn repeat_advances_dates_and_toggles_correctly() {
+        // Friday 2026-12-04 09:00 -> weekday advances to Monday 2026-12-07 09:00
+        let fri = ts(2026, 12, 4, 9, 0);
+        let mon = ts(2026, 12, 7, 9, 0);
+        assert_eq!(RepeatRule::Weekday.next_expire(fri), mon);
+        // Jan 31 -> Feb 28 (non-leap 2026) and Feb 29 (leap 2028)
+        assert_eq!(RepeatRule::Monthly.next_expire(ts(2026, 1, 31, 10, 0)), ts(2026, 2, 28, 10, 0));
+        assert_eq!(RepeatRule::Monthly.next_expire(ts(2028, 1, 31, 10, 0)), ts(2028, 2, 29, 10, 0));
+
+        let mut doc = crate::markdown::parse_file("- [ ] 晨会 (@2026-12-04 09:00 -10m every weekday)\n- [ ] 一次性任务\n", "工作", None);
+        let tasks = doc.tasks_and_reminders();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].text, "晨会");
+        assert!(tasks[0].is_todo && !tasks[0].done);
+        // Completing repeating task advances reminder to Monday and keeps done=false.
+        let r1 = set_todo_done(&mut doc, &tasks[0].block_ref, true).unwrap();
+        assert!(!r1.done);
+        let adv = r1.advanced_reminder.unwrap();
+        assert_eq!(adv.expire, mon);
+        assert_eq!(adv.notify, mon - 10 * MINUTE_MS);
+        // Completing non-repeating task marks done=true.
+        let r2 = set_todo_done(&mut doc, &tasks[1].block_ref, true).unwrap();
+        assert!(r2.done && r2.advanced_reminder.is_none());
+    }
+
+    #[test]
+    fn store_scans_caches_and_writes_back_md_and_xml() {
+        let dir = crate::vfs::temp_dir().join(format!("quiet-tasks-{}", uuid::Uuid::new_v4()));
+        crate::vfs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open_at(dir.clone()).unwrap();
+
+        // Create a .md doc with a todo + reminder, and a .xml doc with a todo.
+        let md_doc = crate::markdown::parse_file("- [ ] 评审 PR (@2026-12-06 15:00 every 1d)\n", "每日清单", None);
+        let md_id = store.create_markdown(&md_doc, "").unwrap();
+        let mut xml_doc = Document { title: RichText::plain("项目"), ..Default::default() };
+        append_todo(&mut xml_doc, "发布版本", Some(make_reminder(ts(2026, 12, 6, 18, 0), false, Some(15 * MINUTE_MS), None)));
+        let xml_id = store.create_from(&xml_doc).unwrap();
+
+        let entries = store.list();
+        let items = collect(&entries);
+        assert_eq!(items.len(), 2, "{items:?}");
+        let md_item = items.iter().find(|i| i.doc_id == md_id).unwrap();
+        let xml_item = items.iter().find(|i| i.doc_id == xml_id).unwrap();
+        assert_eq!(md_item.text, "评审 PR");
+        assert_eq!(xml_item.text, "发布版本");
+        assert_eq!(md_item.reminder.unwrap().repeat, Some(RepeatRule::Daily));
+        assert_eq!(xml_item.reminder.unwrap().notify, ts(2026, 12, 6, 17, 45));
+
+        // Snooze XML reminder by 10 minutes
+        let (_, snoozed) = store_snooze_reminder(&mut store, &xml_id, &xml_item.block_ref, ts(2026, 12, 6, 18, 10)).unwrap();
+        assert_eq!(snoozed.notify, ts(2026, 12, 6, 18, 10));
+
+        // Append a new todo to MD doc
+        let added_ref = store_append_todo(&mut store, &md_id, "买咖啡", None).unwrap();
+        assert!(added_ref.starts_with("#2~"), "{added_ref}");
+
+        // Reopen store from disk (tests ParsedCache persistence & invalidation)
+        drop(store);
+        let mut store2 = Store::open_at(dir.clone()).unwrap();
+        let items2 = collect(&store2.list());
+        assert_eq!(items2.len(), 3, "{items2:?}");
+        assert!(items2.iter().any(|i| i.doc_id == md_id && i.text == "买咖啡"));
+        let xml_after = items2.iter().find(|i| i.doc_id == xml_id).unwrap();
+        assert_eq!(xml_after.reminder.unwrap().notify, ts(2026, 12, 6, 18, 10));
+
+        // Toggle repeating MD todo -> advances to next day
+        let md_after = items2.iter().find(|i| i.doc_id == md_id && i.text == "评审 PR").unwrap();
+        let res = store_set_todo_done(&mut store2, &md_id, &md_after.block_ref, true).unwrap();
+        assert!(!res.done);
+        assert_eq!(res.advanced_reminder.unwrap().expire, ts(2026, 12, 7, 15, 0));
+
+        let _ = crate::vfs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn natural_datetime_and_duration_parsing() {
+        let now = ts(2026, 12, 6, 10, 0);
+        assert_eq!(parse_duration_ms("15m"), Some(15 * MINUTE_MS));
+        assert_eq!(parse_duration_ms("2h"), Some(2 * HOUR_MS));
+        assert_eq!(parse_datetime_input("+15m", now), Some((now + 15 * MINUTE_MS, false)));
+        assert_eq!(parse_datetime_input("15:30", now), Some((ts(2026, 12, 6, 15, 30), false)));
+        assert_eq!(parse_datetime_input("明天 9:00", now), Some((ts(2026, 12, 7, 9, 0), false)));
+        assert_eq!(parse_datetime_input("2026-12-08", now), Some((ts(2026, 12, 8, 23, 59) + 59_000, true)));
+        let (clean, rem) = extract_natural_reminder("找产品对需求 明天 9:30", now);
+        assert_eq!(clean, "找产品对需求");
+        assert_eq!(rem.unwrap().expire, ts(2026, 12, 7, 9, 30));
+        // Leading time tokens & tonight / relative minutes
+        let (c2, r2) = extract_natural_reminder("18:30 发会议纪要", now);
+        assert_eq!(c2, "发会议纪要");
+        assert_eq!(r2.unwrap().expire, ts(2026, 12, 6, 18, 30));
+        let (c3, r3) = extract_natural_reminder("明天 10:00 评审胶囊代码", now);
+        assert_eq!(c3, "评审胶囊代码");
+        assert_eq!(r3.unwrap().expire, ts(2026, 12, 7, 10, 0));
+        let (c4, r4) = extract_natural_reminder("今晚 8:00 跑步", now);
+        assert_eq!(c4, "跑步");
+        assert_eq!(r4.unwrap().expire, ts(2026, 12, 6, 20, 0));
+        let (c5, r5) = extract_natural_reminder("15m后 复盘", now);
+        assert_eq!(c5, "复盘");
+        assert_eq!(r5.unwrap().expire, now + 15 * MINUTE_MS);
+    }
+
+    #[test]
+    fn delete_and_restore_block_round_trips() {
+        let mut doc = crate::markdown::parse_file("- [ ] 任务 A\n- [ ] 任务 B\n", "清单", None);
+        let tasks = doc.tasks_and_reminders();
+        assert_eq!(tasks.len(), 2);
+        let removed = delete_block(&mut doc, &tasks[0].block_ref).unwrap();
+        assert_eq!(doc.tasks_and_reminders().len(), 1);
+        restore_block(&mut doc, removed);
+        let after = doc.tasks_and_reminders();
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|t| t.text == "任务 A"));
+    }
+}

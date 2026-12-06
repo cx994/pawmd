@@ -1,0 +1,144 @@
+// The service's HTTP API (docs/design/cloud-sync.md §3): limits, bodies and
+// errors, the same as crates/core/src/remote/cloud/api.rs (both checked
+// against protocol.json).
+
+import protocol from "./protocol.json";
+import type { Kind } from "./objects";
+
+export const P = protocol;
+export type ErrorCode = keyof typeof protocol.errors;
+export const H = protocol.headers;
+
+/** `head`: on `head_moved`, where the head is now (so the device needn't ask). */
+export interface ErrorBody { error: { code: ErrorCode; message: string; retry_after?: number; missing?: string[]; head?: Head } }
+
+export interface GoogleSignIn { id_token: string; device_id: string; device_name: string; platform: string }
+/** `POST /v1/auth/apple` (the iPhone and iPad app): Apple's identity token, its authorization code, the nonce in the clear (the token carries its SHA-256), and the name Apple gives only the first time. */
+export interface AppleSignIn { identity_token: string; authorization_code?: string; nonce: string; name?: string; device_id: string; device_name: string; platform: string }
+export interface User { id: string; email: string; name: string; picture: string | null; plan: string }
+export interface SignedIn { token: string; user: User }
+export interface Usage { current: number; history: number; quota: number }
+export interface Limits { max_file_bytes: number; max_files_per_library: number; upload_bytes_per_hour: number }
+export interface Me { user: User; usage: Usage; limits: Limits; sign_ins: SignInMethod[] }
+/** One way to sign in to the account (`Me.sign_ins`): the provider and the address it gave (Apple's may be its relay). */
+/** Why adding a way to sign in was refused (`forbidden`'s message), which the clients tell apart. */
+export const LINK_IN_USE = "it signs in to another Quiet account that has folders";
+export const LINK_HAS_ONE = "this account already signs in with another account of that kind";
+export interface SignInMethod { provider: "google" | "apple"; email: string }
+/**
+ * `POST /v1/me/sign-ins`: one more way to sign in to this account, proved as signing in proves it (Google's id token,
+ * or Apple's token with its nonce and code). An identity already on an account with nothing in it moves here (that
+ * account goes); on one with folders it is refused. `DELETE /v1/me/sign-ins/:provider` takes one away, never the last.
+ * Both answer with the account's sign-ins as they are then.
+ */
+export type LinkSignIn = { provider: "google"; id_token: string; nonce?: string } | ({ provider: "apple" } & Omit<AppleSignIn, "device_id" | "device_name" | "platform">);
+/**
+ * `GET /v1/sessions`: the account's sign-ins that still work, most recently used first. `id` is the
+ * first 16 hex digits of the token's hash (the token itself is never kept); `current`: the one asking.
+ * `DELETE /v1/sessions/:id` ends one, `DELETE /v1/sessions` all of them (this one too).
+ */
+export interface Session { id: string; kind: "app" | "cli" | "web"; device_name: string; platform: string; app_version: string; created: number; last_seen: number; current: boolean }
+export interface Sessions { sessions: Session[] }
+/** What ending sessions did: how many ended, and whether the asking one was among them. */
+export interface Revoked { revoked: number; current: boolean }
+export interface Library { id: string; name: string; format: number; head: string | null; created: number; updated: number; bytes: number; files: number }
+/** `GET /v1/libraries?deleted=1`: libraries deleted in the last 30 days, which can still be brought back. */
+export interface DeletedLibrary extends Library { deleted: number; purge_at: number }
+export interface DeletedLibraries { libraries: DeletedLibrary[] }
+export interface NewLibrary { name: string; format: number }
+export interface RenameLibrary { name: string }
+export interface Libraries { libraries: Library[] }
+export interface Head { commit: string | null; seq: number }
+export interface MoveHead { expect: string | null; commit: string }
+/**
+ * `POST /v1/libraries/:id/commit`: a push in one request. The body is this
+ * as one line of JSON, `\n`, then the objects in the batch framing (at most
+ * `max_upload_objects`, `max_request_bytes` in all); they are stored, the
+ * commit checked and the head moved from `expect` as `POST .../head` does,
+ * with the same answers ([`Head`], or 409 `head_moved` / `missing_objects`).
+ */
+export interface Push { expect: string | null; commit: string }
+/** `POST /v1/libraries/:id/changes`: what changed from commit `from` (null: nothing) to `to` (absent: the head). `budget`: bytes of contents to send along, at most `max_inline_bytes`. */
+export interface ChangesFrom { from: string | null; to?: string | null; budget?: number }
+/** A file that differs: `before` and `sha` its blob ids on each side (null: not there); `size` and `chunks` the new side's. */
+export interface ChangedFile { path: string; before: string | null; sha: string | null; size: number; chunks?: string }
+/**
+ * The answer to `/changes`: one line of this JSON, `\n`, then in the batch
+ * framing `to`'s commit and the trees it adds (so the device can build on it
+ * without fetching them), and the contents of changed files, smallest
+ * first, as many as fit the budget (the rest are fetched as usual). `changes` null: the service won't
+ * work it out (`from` isn't stored, or the difference is too big); compare
+ * the trees on the device.
+ */
+export interface Changes { head: Head; to: string | null; changes: ChangedFile[] | null }
+export interface LogEntry { seq: number; commit: string; parent: string | null; time: number; device_name: string; message: string }
+export interface Log { commits: LogEntry[] }
+export interface FileVersion { commit: string; sha: string | null; size: number; time: number; device_name: string }
+export interface History { versions: FileVersion[] }
+export interface Restore { commit: string }
+/** `DELETE /v1/me`: the account's email, typed by the person, as a guard against accidents. */
+export interface DeleteAccount { confirm: string }
+/** `POST /v1/libraries/:id/history`: one file's versions (the path never goes in the address). */
+export interface HistoryOf { path: string }
+
+/** `POST /v1/me/export`; `tz_offset`: the client's minutes east of UTC, for the zip's file times (else where the request came from). */
+export interface NewExport { history?: boolean; tz_offset?: number }
+/** `POST /v1/me/export`, `GET /v1/me/export[/:id]`; `url` is a one-time download link, only while `ready`. */
+export interface Export {
+  id: string;
+  status: "running" | "ready" | "downloaded" | "expired" | "failed";
+  history: boolean;
+  created: number;
+  ready: number | null;
+  expires: number | null;
+  bytes: number;
+  files: number;
+  url: string | null;
+}
+export interface Exports { exports: Export[] }
+export interface Shas { shas: string[] }
+export interface Missing { missing: string[] }
+export interface Status { ok: boolean; protocol: number; min_protocol: number; min_app: string | null; message: string | null }
+export type Live = { type: "head"; commit: string | null; seq: number } | { type: "ping" } | { type: "pong" };
+
+/** A line of JSON, then objects in the batch framing: `/commit`'s body and `/changes`' answer. */
+export function encodeFramed(head: unknown, objects: [string, Kind, Uint8Array][]): Uint8Array {
+  const h = new TextEncoder().encode(JSON.stringify(head) + "\n"), b = encodeBatch(objects);
+  const out = new Uint8Array(h.length + b.length);
+  out.set(h); out.set(b, h.length);
+  return out;
+}
+
+export function decodeFramed<T>(b: Uint8Array): [T, [string, Kind, Uint8Array][]] {
+  const nl = b.indexOf(10);
+  if (nl < 0) throw new Error("bad framing");
+  let head: T;
+  try { head = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(b.subarray(0, nl))); } catch { throw new Error("bad framing"); }
+  return [head, decodeBatch(b.subarray(nl + 1))];
+}
+
+/** `/objects/batch`: each object as `<sha> <kind> <length>\n` and its bytes. */
+export function encodeBatch(objects: [string, Kind, Uint8Array][]): Uint8Array {
+  const enc = new TextEncoder();
+  const parts = objects.flatMap(([sha, kind, b]) => [enc.encode(`${sha} ${kind} ${b.length}\n`), b]);
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
+export function decodeBatch(b: Uint8Array): [string, Kind, Uint8Array][] {
+  const dec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+  const out: [string, Kind, Uint8Array][] = [];
+  let at = 0;
+  while (at < b.length) {
+    const nl = b.indexOf(10, at);
+    if (nl < 0) throw new Error("bad framing");
+    const [sha, kind, len, extra] = dec.decode(b.subarray(at, nl)).split(" ");
+    const n = Number(len);
+    if (extra !== undefined || !["blob", "tree", "commit", "chunks"].includes(kind) || !Number.isSafeInteger(n) || n < 0 || nl + 1 + n > b.length) throw new Error("bad framing");
+    out.push([sha, kind as Kind, b.subarray(nl + 1, nl + 1 + n)]);
+    at = nl + 1 + n;
+  }
+  return out;
+}

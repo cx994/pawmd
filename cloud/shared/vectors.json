@@ -1,0 +1,25 @@
+{
+  "blob": {
+    "kind": "blob",
+    "sha": "0c3dd90b19be56e9cd94f052f74526aac2458521",
+    "text": "中文\n"
+  },
+  "chunks": {
+    "kind": "chunks",
+    "sha": "72990ddba65154501d19e3f57e1efc0e6e65a05c",
+    "text": "{\"size\":3,\"sha\":\"f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f\",\"chunks\":[\"9ae9e86b7bd6cb1472d9373702d8249973da0832\",\"3410062ba67c5ed59b854387a8bc0ec012479368\"]}"
+  },
+  "commit": {
+    "kind": "commit",
+    "sha": "2703d566ad6b823440c3ce5f5c2b857fb1c73f11",
+    "text": "{\"v\":1,\"tree\":\"7b687d5d2b99e42b8faf56bd0bce66babb0e023d\",\"parent\":null,\"device\":\"d1\",\"device_name\":\"Mac 😀\",\"time\":1764000000000,\"message\":\"周报 (Mac)\",\"enc\":\"none\",\"format\":6,\"app\":\"0.2.1/macos\"}"
+  },
+  "push": {
+    "text": "{\"expect\":null,\"commit\":\"2703d566ad6b823440c3ce5f5c2b857fb1c73f11\"}\n0c3dd90b19be56e9cd94f052f74526aac2458521 blob 7\n中文\n"
+  },
+  "tree": {
+    "kind": "tree",
+    "sha": "7b687d5d2b99e42b8faf56bd0bce66babb0e023d",
+    "text": "[{\"name\":\".assets\",\"kind\":\"dir\",\"sha\":\"01704555d3be59fda548e5524445e25b07c9b509\"},{\"name\":\"a \\\"q\\\"\\n.md\",\"kind\":\"file\",\"sha\":\"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\",\"size\":0},{\"name\":\"big.bin\",\"kind\":\"file\",\"sha\":\"c1b0730e0133447badcfd47fd144e254807b06e1\",\"size\":41943040,\"chunks\":\"8b29664cb0e39cf7a7bfcacaf161a48766e160b2\"},{\"name\":\"周报.xml\",\"kind\":\"file\",\"sha\":\"ff29a91370f76c53086929f3cbc7686369dde8a8\",\"size\":6}]"
+  }
+}

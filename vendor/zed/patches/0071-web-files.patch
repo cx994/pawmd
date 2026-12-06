@@ -1,0 +1,393 @@
+gpui_web: files from the browser and to it. A file sink (set_file_sink) puts picked and dropped files where the app reads them: prompt_for_paths opens <input type=file>, a drop on the canvas arrives as a FileDrop of their paths. A save sink (set_save_sink) answers prompt_for_new_path with a path the app writes and hands to the browser as a download. The paste key waits for the browser's paste event, whose clipboard (text and pictures) read_from_clipboard then answers with.
+
+diff --git a/crates/gpui_web/Cargo.toml b/crates/gpui_web/Cargo.toml
+index 4018a96329bf81ad4f4918c6350fb9226db36ae4..161afdab7aa8a7b4ebb881e174d7bd8226f5c5f4 100644
+--- a/crates/gpui_web/Cargo.toml
++++ b/crates/gpui_web/Cargo.toml
+@@ -58,9 +58,11 @@ web-sys = { workspace = true, features = [
+     "Element",
+     "EventTarget",
+     "File",
++    "FileList",
+     "FocusOptions",
+     "HtmlCanvasElement",
+     "HtmlElement",
++    "HtmlInputElement",
+     "HtmlTextAreaElement",
+     "IdleDeadline",
+     "IdleRequestOptions",
+diff --git a/crates/gpui_web/src/events.rs b/crates/gpui_web/src/events.rs
+index 8fc2c92e21d1f9515dc6d5ed16d4b8a878f5bf7d..77249735326749d78ac7f1143e62f08435cd3c1b 100644
+--- a/crates/gpui_web/src/events.rs
++++ b/crates/gpui_web/src/events.rs
+@@ -1,7 +1,8 @@
+ use std::{collections::HashMap, rc::Rc};
+ 
+ use gpui::{
+-    Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
++    Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, ExternalPaths,
++    FileDropEvent, GestureTuning,
+     Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+     Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
+@@ -12,6 +13,20 @@ use wasm_bindgen::prelude::*;
+ use crate::ime_mirror::ImeMirror;
+ use crate::window::WebWindowInner;
+ 
++thread_local! {
++    /// The paste key (⌘V / Ctrl+V), held back from the app until the browser's
++    /// `paste` event brings the clipboard with it (`register_paste`); its number
++    /// and whether it was held.
++    static PENDING_PASTE: std::cell::RefCell<Option<(u64, Keystroke, bool)>> = const { std::cell::RefCell::new(None) };
++    static PASTE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// ⌘V on a Mac, Ctrl+V elsewhere, with or without shift (paste as plain text).
++fn is_paste_key(k: &Keystroke, is_mac: bool) -> bool {
++    let m = &k.modifiers;
++    k.key.eq_ignore_ascii_case("v") && !m.alt && if is_mac { m.platform && !m.control } else { m.control && !m.platform }
++}
++
+ pub struct WebEventListeners {
+     _handles: Vec<EventListenerHandle>,
+ }
+@@ -702,10 +717,30 @@ impl WebWindowInner {
+         })
+     }
+ 
++    /// With a file sink set (files.rs), dropped files are put where the app
++    /// reads them and arrive as a drop of their paths where they were let go
++    /// (no hover while dragging: their bytes are only readable on drop).
+     fn register_drop(self: &Rc<Self>) -> EventListenerHandle {
++        let this = Rc::clone(self);
+         self.listen("drop", move |event: JsValue| {
+             let event: web_sys::DragEvent = event.unchecked_into();
+             event.prevent_default();
++            if !crate::files::has_sink() {
++                return;
++            }
++            let Some(files) = event.data_transfer().and_then(|d| d.files()).filter(|f| f.length() > 0) else {
++                return;
++            };
++            let position = point(px(event.offset_x() as f32), px(event.offset_y() as f32));
++            let this = Rc::clone(&this);
++            wasm_bindgen_futures::spawn_local(async move {
++                let paths = crate::files::take(files).await;
++                if paths.is_empty() {
++                    return;
++                }
++                this.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths: ExternalPaths(paths.into()) }));
++                this.dispatch_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
++            });
+         })
+     }
+ 
+@@ -763,6 +798,22 @@ impl WebWindowInner {
+                 key_char: key_char.clone(),
+             };
+ 
++            // The paste key waits for the `paste` event the browser fires next, which
++            // carries the clipboard (`register_paste`); left to the browser here. When
++            // none comes (nothing focused takes a paste), it goes on as it is.
++            if is_paste_key(&keystroke, this.is_mac) {
++                let id = PASTE_SEQ.with(|s| { s.set(s.get() + 1); s.get() });
++                PENDING_PASTE.with(|p| *p.borrow_mut() = Some((id, keystroke, is_held)));
++                let that = Rc::clone(&this);
++                let late = Closure::once_into_js(move || {
++                    if let Some((_, keystroke, is_held)) = PENDING_PASTE.with(|p| p.borrow_mut().take_if(|(i, ..)| *i == id)) {
++                        that.dispatch_input(PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held, prefer_character_input: false }));
++                    }
++                });
++                this.browser_window.set_timeout_with_callback_and_timeout_and_arguments_0(late.unchecked_ref(), 100).ok();
++                return;
++            }
++
+             let result = this.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                 keystroke,
+                 is_held,
+@@ -1066,16 +1117,22 @@ impl WebWindowInner {
+     /// exposes `clipboardData` synchronously inside the event. It fires for
+     /// any browser-initiated paste (keyboard, menu bar, context menu).
+     ///
+-    /// Text-only pastes reach the input handler synchronously. Pasted image
++    /// What it brings becomes what `read_from_clipboard` answers (files.rs),
++    /// then the paste key goes to the app (the one held back in keydown, or a
++    /// made-up one for a paste from a menu), so its own paste action runs as
++    /// on the desktop: Markdown parsed, pictures inserted. Only when nothing
++    /// takes the key does the text go to the input handler. Pasted image
+     /// files only expose their bytes through asynchronous blob reads, so
+-    /// pastes containing images are delivered once those reads resolve — to
+-    /// whichever input handler is focused at that point, matching how an
+-    /// application-level paste action would behave.
++    /// pastes containing images are delivered once those reads resolve.
+     fn register_paste(self: &Rc<Self>) -> EventListenerHandle {
+         let this = Rc::clone(self);
+         self.listen_input("paste", move |event: JsValue| {
+             let event: web_sys::ClipboardEvent = event.unchecked_into();
++            let keystroke = PENDING_PASTE.with(|p| p.borrow_mut().take()).map(|(_, k, _)| k);
+             let Some(clipboard_data) = event.clipboard_data() else {
++                if keystroke.is_some() {
++                    this.deliver_paste(keystroke, None);
++                }
+                 return;
+             };
+             let text = clipboard_data
+@@ -1103,17 +1160,16 @@ impl WebWindowInner {
+                 }
+             }
+ 
++            event.prevent_default();
+             if text.is_none() && image_files.is_empty() {
++                if keystroke.is_some() {
++                    this.deliver_paste(keystroke, None);
++                }
+                 return;
+             }
+-            event.prevent_default();
+ 
+             if image_files.is_empty() {
+-                if let Some(text) = text {
+-                    this.with_input_handler(|handler| {
+-                        handler.paste(ClipboardItem::new_string(text));
+-                    });
+-                }
++                this.deliver_paste(keystroke, text.map(ClipboardItem::new_string));
+                 return;
+             }
+ 
+@@ -1136,16 +1192,36 @@ impl WebWindowInner {
+                         }
+                     }
+                 }
+-                if entries.is_empty() {
+-                    return;
+-                }
+-                this.with_input_handler(|handler| {
+-                    handler.paste(ClipboardItem { entries });
+-                });
++                this.deliver_paste(keystroke, (!entries.is_empty()).then_some(ClipboardItem { entries }));
+             });
+         })
+     }
+ 
++    /// `item` becomes the clipboard the app reads (unless it is the app's own
++    /// copy coming back, kept whole: its rich form rides in the metadata the
++    /// browser's clipboard doesn't keep), then the paste key goes to the app.
++    fn deliver_paste(self: &Rc<Self>, keystroke: Option<Keystroke>, item: Option<ClipboardItem>) {
++        if let Some(item) = &item {
++            let picture = item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_)));
++            let ours = !picture && crate::files::clipboard().is_some_and(|c| c.text().is_some() && c.text() == item.text());
++            if !ours {
++                crate::files::set_clipboard(item.clone());
++            }
++        }
++        let keystroke = keystroke.unwrap_or_else(|| Keystroke {
++            modifiers: if self.is_mac { Modifiers::command() } else { Modifiers::control() },
++            key: "v".into(),
++            key_char: None,
++        });
++        let taken = self
++            .dispatch_input(PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }))
++            .is_some_and(|r| !r.propagate);
++        if !taken && let Some(item) = item {
++            self.with_input_handler(|handler| handler.paste(item));
++        }
++        self.schedule_ime_mirror_sync();
++    }
++
+     fn register_composition_start(self: &Rc<Self>) -> EventListenerHandle {
+         let this = Rc::clone(self);
+         self.listen_input("compositionstart", move |_event: JsValue| {
+diff --git a/crates/gpui_web/src/files.rs b/crates/gpui_web/src/files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..523266e910d630fea740456d9ccfacc4ec9919ed
+--- /dev/null
++++ b/crates/gpui_web/src/files.rs
+@@ -0,0 +1,112 @@
++//! Files from the browser (Quiet). A browser has no paths, only `File`s: the
++//! app sets a sink ([`set_file_sink`]) that puts their bytes where its own
++//! file system has them and answers with their paths. With one set,
++//! `prompt_for_paths` opens the browser's picker (`<input type=file>`) and
++//! files dropped on the canvas arrive as a `FileDrop` of those paths.
++//!
++//! Also the clipboard as the app last saw it: a browser hands it over only
++//! inside a `paste` event, so `read_from_clipboard` answers with what the
++//! last paste brought (or the app last copied); see events.rs `register_paste`.
++
++use anyhow::Result;
++use futures::channel::oneshot;
++use gpui::{ClipboardItem, PathPromptOptions};
++use std::{cell::RefCell, path::PathBuf, rc::Rc};
++use wasm_bindgen::prelude::*;
++
++type Sink = Box<dyn Fn(Vec<(String, Vec<u8>)>) -> Vec<PathBuf>>;
++type SaveSink = Box<dyn Fn(Option<&str>) -> Option<PathBuf>>;
++
++thread_local! {
++    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
++    static SAVE: RefCell<Option<SaveSink>> = const { RefCell::new(None) };
++    static CLIPBOARD: RefCell<Option<ClipboardItem>> = const { RefCell::new(None) };
++}
++
++/// Where files from the browser go: given each file's name and bytes, the
++/// paths they can be read at.
++pub fn set_file_sink(sink: impl Fn(Vec<(String, Vec<u8>)>) -> Vec<PathBuf> + 'static) {
++    SINK.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
++}
++
++/// Where `prompt_for_new_path` saves: given the suggested name, a path the app
++/// writes to, which the sink hands to the browser (a download) once written.
++pub fn set_save_sink(sink: impl Fn(Option<&str>) -> Option<PathBuf> + 'static) {
++    SAVE.with(|s| *s.borrow_mut() = Some(Box::new(sink)));
++}
++
++pub(crate) fn save_path(name: Option<&str>) -> Result<Option<PathBuf>> {
++    SAVE.with(|s| s.borrow().as_ref().map(|f| f(name))).ok_or_else(|| anyhow::anyhow!("saving isn't supported on the web"))
++}
++
++pub(crate) fn has_sink() -> bool {
++    SINK.with(|s| s.borrow().is_some())
++}
++
++fn sink(files: Vec<(String, Vec<u8>)>) -> Vec<PathBuf> {
++    SINK.with(|s| s.borrow().as_ref().map(|f| f(files)).unwrap_or_default())
++}
++
++pub(crate) fn clipboard() -> Option<ClipboardItem> {
++    CLIPBOARD.with(|c| c.borrow().clone())
++}
++
++pub(crate) fn set_clipboard(item: ClipboardItem) {
++    CLIPBOARD.with(|c| *c.borrow_mut() = Some(item));
++}
++
++/// The files' names and bytes, then their paths from the sink.
++pub(crate) async fn take(files: web_sys::FileList) -> Vec<PathBuf> {
++    let mut read = Vec::new();
++    for i in 0..files.length() {
++        let Some(file) = files.get(i) else { continue };
++        match crate::platform::read_blob_bytes(&file).await {
++            Ok(bytes) => read.push((file.name(), bytes)),
++            Err(e) => log::error!("failed to read {}: {}", file.name(), crate::platform::js_error_message(&e)),
++        }
++    }
++    if read.is_empty() { Vec::new() } else { sink(read) }
++}
++
++/// The browser's file picker for `prompt_for_paths`: the files picked, or
++/// `None` when it is dismissed. Folders can't be picked as paths.
++pub(crate) fn pick(options: PathPromptOptions, tx: oneshot::Sender<Result<Option<Vec<PathBuf>>>>) {
++    let input = (|| -> Option<web_sys::HtmlInputElement> {
++        let doc = web_sys::window()?.document()?;
++        let input: web_sys::HtmlInputElement = doc.create_element("input").ok()?.dyn_into().ok()?;
++        input.set_type("file");
++        input.set_multiple(options.multiple);
++        if let Some(ext) = options.extensions.as_ref().filter(|e| !e.is_empty()) {
++            input.set_accept(&ext.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(","));
++        }
++        let _ = input.style().set_property("display", "none");
++        doc.body()?.append_child(&input).ok()?;
++        Some(input)
++    })();
++    let Some(input) = input.filter(|_| options.files && has_sink()) else {
++        tx.send(Err(anyhow::anyhow!("this picker isn't supported on the web"))).ok();
++        return;
++    };
++    let tx = Rc::new(RefCell::new(Some(tx)));
++    let change = Closure::once_into_js({
++        let (tx, input) = (tx.clone(), input.clone());
++        move || {
++            input.remove();
++            let Some(files) = input.files() else { return };
++            wasm_bindgen_futures::spawn_local(async move {
++                let paths = take(files).await;
++                if let Some(tx) = tx.borrow_mut().take() { tx.send(Ok((!paths.is_empty()).then_some(paths))).ok(); }
++            });
++        }
++    });
++    let cancel = Closure::once_into_js({
++        let (tx, input) = (tx, input.clone());
++        move || {
++            input.remove();
++            if let Some(tx) = tx.borrow_mut().take() { tx.send(Ok(None)).ok(); }
++        }
++    });
++    let _ = input.add_event_listener_with_callback("change", change.unchecked_ref());
++    let _ = input.add_event_listener_with_callback("cancel", cancel.unchecked_ref());
++    input.click();
++}
+diff --git a/crates/gpui_web/src/gpui_web.rs b/crates/gpui_web/src/gpui_web.rs
+index c915084325ed80344f9f7f5e36d279d0a51ea5bf..3d60663a367f94855eacc4daccf43ea12e37b796 100644
+--- a/crates/gpui_web/src/gpui_web.rs
++++ b/crates/gpui_web/src/gpui_web.rs
+@@ -15,6 +15,8 @@ mod dispatcher;
+ mod display;
+ #[cfg(target_family = "wasm")]
+ mod events;
++#[cfg(target_family = "wasm")]
++mod files;
+ #[cfg(any(target_family = "wasm", test))]
+ mod glyph_cache;
+ #[cfg(target_family = "wasm")]
+@@ -41,6 +43,8 @@ pub use dispatcher::WebDispatcher;
+ #[cfg(target_family = "wasm")]
+ pub use display::WebDisplay;
+ #[cfg(target_family = "wasm")]
++pub use files::{set_file_sink, set_save_sink};
++#[cfg(target_family = "wasm")]
+ pub use gpui_wgpu::WebBackendPreference;
+ #[cfg(target_family = "wasm")]
+ pub use http_client::{FetchCredentials, FetchHttpClient};
+diff --git a/crates/gpui_web/src/platform.rs b/crates/gpui_web/src/platform.rs
+index 3aaf65c8a6b4e89c5fbb0049525a945dfc698168..7068d9de77f5f2f6ee2beec5e9df0bff8445de18 100644
+--- a/crates/gpui_web/src/platform.rs
++++ b/crates/gpui_web/src/platform.rs
+@@ -488,27 +488,20 @@ impl Platform for WebPlatform {
+ 
+     fn prompt_for_paths(
+         &self,
+-        _options: PathPromptOptions,
++        options: PathPromptOptions,
+     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+         let (tx, rx) = oneshot::channel();
+-        tx.send(Err(anyhow::anyhow!(
+-            "prompt_for_paths is not supported on the web"
+-        )))
+-        .ok();
++        crate::files::pick(options, tx);
+         rx
+     }
+ 
+     fn prompt_for_new_path(
+         &self,
+         _directory: &Path,
+-        _suggested_name: Option<&str>,
++        suggested_name: Option<&str>,
+     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+         let (sender, receiver) = oneshot::channel();
+-        sender
+-            .send(Err(anyhow::anyhow!(
+-                "prompt_for_new_path is not supported on the web"
+-            )))
+-            .ok();
++        sender.send(crate::files::save_path(suggested_name)).ok();
+         receiver
+     }
+ 
+@@ -625,7 +618,7 @@ impl Platform for WebPlatform {
+     }
+ 
+     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+-        None
++        crate::files::clipboard()
+     }
+ 
+     fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+@@ -690,6 +683,7 @@ impl Platform for WebPlatform {
+     }
+ 
+     fn write_to_clipboard(&self, item: ClipboardItem) {
++        crate::files::set_clipboard(item.clone());
+         if let Some(text) = item.text()
+             && let Some(window) = web_sys::window()
+         {

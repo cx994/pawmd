@@ -1,0 +1,354 @@
+Windows: frames on demand. The VSyncProvider thread invalidated every window at every vsync, so an idle window woke the main thread 60+ times a second for nothing (issue #497). It now sleeps on a condvar until a window wants a frame — GPUI's frame waker and schedule_frame, a re-entrant draw it deferred, a window shown or restored, a device to recreate, a touchpad gesture running or in inertia — and invalidates only the shown windows that want one; draw_window clears the want.
+
+diff --git a/crates/gpui_windows/src/direct_manipulation.rs b/crates/gpui_windows/src/direct_manipulation.rs
+index 4ad4cc77b3bf21d906eebb5971db4af1de2097f8..7cb45a3598a1a55fe8333ab7471b6bfb1a5389e5 100644
+--- a/crates/gpui_windows/src/direct_manipulation.rs
++++ b/crates/gpui_windows/src/direct_manipulation.rs
+@@ -26,6 +26,8 @@ pub(crate) struct DirectManipulationHandler {
+     window: HWND,
+     scale_factor: Rc<Cell<f32>>,
+     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
++    /// quiet.md: a gesture is running or in inertia.
++    active: Rc<Cell<bool>>,
+ }
+ 
+ impl DirectManipulationHandler {
+@@ -65,12 +67,14 @@ impl DirectManipulationHandler {
+ 
+             let scale_factor = Rc::new(Cell::new(scale_factor));
+             let pending_events = Rc::new(RefCell::new(Vec::new()));
++            let active = Rc::new(Cell::new(false));
+ 
+             let event_handler: IDirectManipulationViewportEventHandler =
+                 DirectManipulationEventHandler::new(
+                     window,
+                     Rc::clone(&scale_factor),
+                     Rc::clone(&pending_events),
++                    Rc::clone(&active),
+                 )
+                 .into();
+ 
+@@ -86,6 +90,7 @@ impl DirectManipulationHandler {
+                 window,
+                 scale_factor,
+                 pending_events,
++                active,
+             })
+         }
+     }
+@@ -111,6 +116,10 @@ impl DirectManipulationHandler {
+         }
+     }
+ 
++    pub fn is_active(&self) -> bool {
++        self.active.get()
++    }
++
+     pub fn drain_events(&self) -> Vec<PlatformInput> {
+         std::mem::take(&mut *self.pending_events.borrow_mut())
+     }
+@@ -143,6 +152,7 @@ struct DirectManipulationEventHandler {
+     last_y_offset: Cell<f32>,
+     scroll_phase: Cell<TouchPhase>,
+     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
++    active: Rc<Cell<bool>>,
+ }
+ 
+ impl DirectManipulationEventHandler {
+@@ -150,6 +160,7 @@ impl DirectManipulationEventHandler {
+         window: HWND,
+         scale_factor: Rc<Cell<f32>>,
+         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
++        active: Rc<Cell<bool>>,
+     ) -> Self {
+         Self {
+             window,
+@@ -160,6 +171,7 @@ impl DirectManipulationEventHandler {
+             last_y_offset: Cell::new(0.0),
+             scroll_phase: Cell::new(TouchPhase::Started),
+             pending_events,
++            active,
+         }
+     }
+ 
+@@ -214,6 +226,8 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
+         if current == previous {
+             return Ok(());
+         }
++        self.active
++            .set(current == DIRECTMANIPULATION_RUNNING || current == DIRECTMANIPULATION_INERTIA);
+ 
+         // A new gesture interrupted inertia, so end the old sequence.
+         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index d2fa2ea2533dce3e3793d98b7aef7b9bfab32e44..224a4b13ed9e5fa4c7a53b902fccb9a27bac21d4 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -267,6 +267,7 @@ impl WindowsWindowInner {
+             self.state
+                 .invalidate_devices
+                 .store(true, std::sync::atomic::Ordering::Release);
++            wake_vsync();
+         }
+         if let Some(mut callback) = self.state.callbacks.resize.take() {
+             callback(new_logical_size, scale_factor);
+@@ -1322,6 +1323,8 @@ impl WindowsWindowInner {
+     // update completes, as activation does. The state is read at delivery so
+     // a burst of messages collapses to the final value.
+     fn report_visibility(self: &Rc<Self>) {
++        // quiet.md: a window shown again may want frames the vsync thread slept through.
++        wake_vsync();
+         if self.state.last_visibility.get().is_none() {
+             return;
+         }
+@@ -1393,6 +1396,8 @@ impl WindowsWindowInner {
+ 
+     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
+         self.state.direct_manipulation.on_pointer_hit_test(wparam);
++        // quiet.md: frames read the gesture that may start here (see `draw_window`).
++        want_frame(&self.state.frame_wanted);
+         None
+     }
+ 
+@@ -1406,15 +1411,23 @@ impl WindowsWindowInner {
+             // Validate the region so a nested message pump doesn't keep
+             // re-dispatching WM_PAINT for the still-invalid region in a busy
+             // loop until the in-progress draw unwinds. The vsync thread
+-            // re-invalidates every window on each vsync (see
+-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
++            // re-invalidates the window on the next vsync (quiet.md: it
++            // still wants a frame), so the deferred frame still gets drawn,
+             // at most one vsync late.
++            want_frame(&self.state.frame_wanted);
+             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+             return Some(0);
+         };
+         let mut request_frame = self.state.callbacks.request_frame.take()?;
++        // quiet.md: served; GPUI wakes the frame source again if it needs another frame.
++        self.state.frame_wanted.store(false, std::sync::atomic::Ordering::Release);
+ 
+         self.state.direct_manipulation.update();
++        // quiet.md: a touchpad gesture is read once a frame (`update` above), for as long as
++        // it runs, its inertia included.
++        if self.state.direct_manipulation.is_active() {
++            want_frame(&self.state.frame_wanted);
++        }
+ 
+         let events = self.state.direct_manipulation.drain_events();
+         if !events.is_empty() {
+diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
+index c8ac22db9261d156b865a749c5740be229362f72..9cc00c80144c298a4149d504c97e974e89d7e041 100644
+--- a/crates/gpui_windows/src/platform.rs
++++ b/crates/gpui_windows/src/platform.rs
+@@ -42,6 +42,8 @@ use gpui::*;
+ struct TrackedWindow {
+     handle: SafeHwnd,
+     frame_signal: Arc<PlatformFrameSignal>,
++    /// quiet.md: the window wants a frame (see `want_frame`).
++    frame_wanted: Arc<AtomicBool>,
+ }
+ 
+ impl TrackedWindow {
+@@ -422,6 +424,7 @@ impl WindowsPlatform {
+             // Not joined: the thread can be sending this thread a message. It exits after its
+             // next vsync, and drops its reference to the devices then.
+             stop.store(true, Ordering::Release);
++            wake_vsync();
+         }
+         self.inner.state.directx_devices.borrow_mut().take();
+     }
+@@ -442,45 +445,60 @@ impl WindowsPlatform {
+             .name("VSyncProvider".to_owned())
+             .spawn(move || {
+                 let vsync_provider = VSyncProvider::new();
+-                loop {
+-                    let signal_source = vsync_provider.wait_for_vsync();
+-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+-                    if stop.load(Ordering::Acquire) {
++                // quiet.md: asleep until a window wants a frame, then one vsync at a time while
++                // any shown window still wants one.
++                'parked: loop {
++                    if park_vsync(&stop) {
+                         break;
+                     }
+-                    if check_device_lost(&directx_device.device)
+-                        || invalidate_devices.fetch_and(false, Ordering::Acquire)
+-                    {
+-                        // quiet.md: the device is still lost (a driver restart can take
+-                        // longer than the retries): the next vsync tries again.
+-                        if let Err(err) = handle_gpu_device_lost(
+-                            &mut directx_device,
+-                            platform_window.as_raw(),
+-                            validation_number,
+-                            &all_windows,
+-                        ) {
+-                            log::error!("Device lost: {err:#}");
+-                            invalidate_devices.store(true, Ordering::Release);
++                    loop {
++                        let signal_source = vsync_provider.wait_for_vsync();
++                        let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
++                        if stop.load(Ordering::Acquire) {
++                            break 'parked;
+                         }
+-                    }
+-                    let Some(all_windows) = all_windows.upgrade() else {
+-                        break;
+-                    };
+-                    for hwnd in all_windows.read().iter() {
+-                        unsafe {
+-                            if let Some(signal_at) = signal_at {
+-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
+-                                    && !IsIconic(hwnd.as_raw()).as_bool()
++                        if check_device_lost(&directx_device.device)
++                            || invalidate_devices.fetch_and(false, Ordering::Acquire)
++                        {
++                            // quiet.md: the device is still lost (a driver restart can take
++                            // longer than the retries): the next vsync tries again.
++                            if let Err(err) = handle_gpu_device_lost(
++                                &mut directx_device,
++                                platform_window.as_raw(),
++                                validation_number,
++                                &all_windows,
++                            ) {
++                                log::error!("Device lost: {err:#}");
++                                invalidate_devices.store(true, Ordering::Release);
++                            }
++                        }
++                        let Some(all_windows) = all_windows.upgrade() else {
++                            break 'parked;
++                        };
++                        let mut wanted = invalidate_devices.load(Ordering::Acquire);
++                        for hwnd in all_windows.read().iter() {
++                            unsafe {
++                                if !IsWindowVisible(hwnd.as_raw()).as_bool()
++                                    || IsIconic(hwnd.as_raw()).as_bool()
+                                 {
+-                                    hwnd.frame_signal.record(signal_at, signal_source);
+-                                } else {
+                                     // Hidden windows may not consume WM_PAINT until shown again.
+                                     hwnd.frame_signal.take();
++                                    continue;
++                                }
++                                if !hwnd.frame_wanted.load(Ordering::Acquire) {
++                                    continue;
+                                 }
++                                wanted = true;
++                                if let Some(signal_at) = signal_at {
++                                    hwnd.frame_signal.record(signal_at, signal_source);
++                                }
++                                RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
++                                    .ok()
++                                    .log_err();
+                             }
+-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+-                                .ok()
+-                                .log_err();
++                        }
++                        if !wanted {
++                            break;
+                         }
+                     }
+                 }
+@@ -755,6 +773,7 @@ impl Platform for WindowsPlatform {
+         self.raw_window_handles.write().push(TrackedWindow {
+             handle: handle.into(),
+             frame_signal: window.state.frame_signal.clone(),
++            frame_wanted: window.state.frame_wanted.clone(),
+         });
+ 
+         Ok(Box::new(window))
+diff --git a/crates/gpui_windows/src/vsync.rs b/crates/gpui_windows/src/vsync.rs
+index 5121c41b61357815f4ccb3174e0df3ca2910b0fd..ce22dd56f972e2d111d6018bba4ba3cbb8959e8a 100644
+--- a/crates/gpui_windows/src/vsync.rs
++++ b/crates/gpui_windows/src/vsync.rs
+@@ -1,5 +1,8 @@
+ use std::{
+-    sync::LazyLock,
++    sync::{
++        Condvar, LazyLock, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
+     time::{Duration, Instant},
+ };
+ 
+@@ -20,6 +23,42 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
+     frequency as u64
+ });
+ 
++// quiet.md: frames on demand. The vsync thread used to invalidate every window at every vsync,
++// so an idle app still woke its main thread 60+ times a second. Now it sleeps until a window
++// wants a frame (GPUI's frame waker, `schedule_frame`, a deferred draw, a window shown again)
++// and invalidates only the shown windows that want one; `draw_window` clears the want.
++static FRAMES_PENDING: Mutex<bool> = Mutex::new(false);
++static FRAMES_WANTED: Condvar = Condvar::new();
++
++/// Marks a window as wanting a frame and wakes the vsync thread.
++pub(crate) fn want_frame(wanted: &AtomicBool) {
++    wanted.store(true, Ordering::Release);
++    wake_vsync();
++}
++
++/// Wakes the vsync thread to look at the windows again (one was shown, or the devices need
++/// recreating).
++pub(crate) fn wake_vsync() {
++    *FRAMES_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = true;
++    FRAMES_WANTED.notify_all();
++}
++
++/// Sleeps until `wake_vsync`; true when `stop` was set instead.
++pub(crate) fn park_vsync(stop: &AtomicBool) -> bool {
++    let mut pending = FRAMES_PENDING.lock().unwrap_or_else(|e| e.into_inner());
++    loop {
++        // A stopped thread leaves the wakeup to the thread that replaced it.
++        if stop.load(Ordering::Acquire) {
++            return true;
++        }
++        if *pending {
++            *pending = false;
++            return false;
++        }
++        pending = FRAMES_WANTED.wait(pending).unwrap_or_else(|e| e.into_inner());
++    }
++}
++
+ const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
+ const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+ 
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index e574ea3d750eaf95c9924c9c69e7d20041349607..765897194bd0323421b600abee08e8bcba105ccd 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -55,6 +55,8 @@ pub struct WindowsWindowState {
+ 
+     pub callbacks: Callbacks,
+     pub frame_signal: Arc<PlatformFrameSignal>,
++    /// quiet.md: the vsync thread invalidates the window only while this is set (`want_frame`).
++    pub frame_wanted: Arc<AtomicBool>,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
+     pub pending_surrogate: Cell<Option<u16>>,
+@@ -174,6 +176,7 @@ impl WindowsWindowState {
+             min_size: Cell::new(min_size),
+             callbacks,
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
++            frame_wanted: Arc::new(AtomicBool::new(true)),
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
+             pending_surrogate: Cell::new(pending_surrogate),
+@@ -1034,6 +1037,16 @@ impl PlatformWindow for WindowsWindow {
+             .set(Some(callback));
+     }
+ 
++    // quiet.md: the vsync thread sleeps until a window wants a frame (see `want_frame`).
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let wanted = self.state.frame_wanted.clone();
++        Some(Rc::new(move || want_frame(&wanted)))
++    }
++
++    fn schedule_frame(&self) {
++        want_frame(&self.state.frame_wanted);
++    }
++
+     fn draw(&self, scene: &Scene) {
+         self.state
+             .renderer

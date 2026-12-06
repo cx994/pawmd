@@ -1,0 +1,110 @@
+<title icon="📘" cover="covers/c1.jpg" cover-y="0.25">全部 <b>块</b> 类型</title>
+<h1 seq="auto">一级标题</h1>
+<h2 folded="true">折叠的二级标题</h2>
+<p>被折叠的段落</p>
+<h3 align="center">三级</h3>
+<h4>四</h4>
+<h5>五</h5>
+<h6>六</h6>
+<h7>七</h7>
+<h8>八</h8>
+<h9>九</h9>
+<p>普通 <b>加粗</b> <em>斜体</em> <u>下划线</u> <del>删除线</del> <span text-color="red" background-color="light-yellow">彩色</span> <a href="https://a.com/?x=1&amp;y=2">链接</a> <code>code</code><br/>第二行 😀👍🏽 <latex>E=mc^2</latex> <cite type="user" user-id="ou_1"/> <cite type="doc" href="../工作/周报.xml" file-type="docx">周报</cite> 脚注<footnote-ref id="1"/> 尾随空格 </p>
+<p align="right" background-color="light-blue">右对齐有背景</p>
+<p align="justify">两端对齐</p>
+<p> </p>
+<p>父段落
+  <p>缩进的子段落</p>
+</p>
+<ul>
+  <li>一
+    <ul>
+      <li>一.一
+        <ul>
+          <li>一.一.一</li>
+        </ul>
+      </li>
+    </ul>
+  </li>
+  <li folded="true">折叠项
+    <ul>
+      <li>藏</li>
+    </ul>
+  </li>
+  <li><p></p>
+    <p>空项下的段落</p>
+  </li>
+</ul>
+<ol>
+  <li seq="3">三</li>
+  <li>四
+    <ol>
+      <li>四.一</li>
+    </ol>
+  </li>
+</ol>
+<checkbox done="true">完成</checkbox>
+<checkbox done="false">未完成
+  <checkbox done="false">子任务</checkbox>
+</checkbox>
+<blockquote>
+  <p>引用一</p>
+  <ul>
+    <li>引用里的列表</li>
+  </ul>
+  <p>引用二</p>
+</blockquote>
+<pre lang="rust" caption="例" wrap="true"><code>fn main() {
+    println!("&lt;hi&gt; &amp; 'q'");
+
+}</code></pre>
+<pre lang="plaintext"><code></code></pre>
+<pre lang="bash" folded="true"><code>被折叠的代码</code></pre>
+<pre lang="mermaid"><code>flowchart LR
+    A[开始] --&gt; B{判断}
+    B --&gt;|是| C[结束]</code></pre>
+<pre lang="mermaid" view="code"><code>sequenceDiagram
+    A-&gt;&gt;B: 你好</code></pre>
+<hr/>
+<callout emoji="💡" background-color="light-orange" border-color="orange">
+  <p>提示</p>
+  <checkbox done="false">里的待办</checkbox>
+</callout>
+<callout emoji="💡" background-color="light-green" border-color="green" md-type="tip+">
+  <p><b>Markdown 高亮块的标题</b></p>
+  <p>来自 &gt; [!tip]+</p>
+</callout>
+<grid>
+  <column width-ratio="0.3">
+    <p>左</p>
+  </column>
+  <column width-ratio="0.7">
+    <p>右</p>
+    <blockquote>
+      <p>右引</p>
+    </blockquote>
+  </column>
+</grid>
+<table caption="表注 $x^2$ &amp; 说明">
+  <colgroup><col width="120"/><col width="80"/><col width="100"/></colgroup>
+  <thead>
+    <tr><th background-color="light-gray"><p>A</p></th><th><p>B</p></th><th><p>C</p></th></tr>
+  </thead>
+  <tbody>
+    <tr><td vertical-align="middle" colspan="2" rowspan="2"><p>合并 </p><ul><li>格内<ul><li>嵌套</li></ul></li></ul></td><td><pre lang="python"><code>a = 1&#10;b = 2</code></pre></td></tr>
+    <tr><td><p>6</p><p>第二段</p></td></tr>
+    <tr><td><checkbox done="true">格内待办</checkbox></td><td><p></p></td><td><p>公式 <latex>\frac{1}{2}</latex></p></td></tr>
+  </tbody>
+</table>
+<img href="https://x/y.png" width="300" caption="图" align="center"/>
+<whiteboard type="excalidraw" height="360">{"elements":[
+{"id":"r1","type":"rectangle","x":0,"y":0,"strokeColor":"#1e1e1e","backgroundColor":"#a5d8ff","fillStyle":"solid","strokeWidth":2,"strokeStyle":"solid","roundness":{"type":3},"roughness":0,"opacity":100,"width":160,"height":80,"angle":0,"seed":1,"version":2,"versionNonce":1,"index":"a0","isDeleted":false,"groupIds":[],"frameId":null,"boundElements":[{"id":"t1","type":"text"}],"updated":1,"created":null,"link":null,"locked":false},
+{"id":"t1","type":"text","x":40,"y":27.5,"strokeColor":"#1e1e1e","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"strokeStyle":"solid","roundness":null,"roughness":0,"opacity":100,"width":80,"height":25,"angle":0,"seed":2,"version":2,"versionNonce":2,"index":"a1","isDeleted":false,"groupIds":[],"frameId":null,"boundElements":[],"updated":1,"created":null,"link":null,"locked":false,"fontSize":20,"fontFamily":5,"baseFontSize":null,"text":"画板 &lt;&amp;&gt;","textAlign":"center","verticalAlign":"middle","containerId":"r1","originalText":"画板 &lt;&amp;&gt;","autoResize":true,"lineHeight":1.25,"labelPosition":null},
+{"id":"a1","type":"arrow","x":170,"y":40,"strokeColor":"#1e1e1e","backgroundColor":"transparent","fillStyle":"solid","strokeWidth":2,"strokeStyle":"dashed","roundness":null,"roughness":0,"opacity":100,"width":100,"height":0,"angle":0,"seed":3,"version":2,"versionNonce":3,"index":"a2","isDeleted":false,"groupIds":[],"frameId":null,"boundElements":[],"updated":1,"created":null,"link":null,"locked":false,"points":[[0,0],[100,0]],"startBinding":null,"endBinding":null,"startArrowhead":null,"endArrowhead":"arrow","elbowed":false}
+],"files":{}}</whiteboard>
+<whiteboard type="blank"/>
+<datatable src=".assets/3f2a.sqlite" table="任务" view="表格" height="420"/>
+<datatable src=".assets/3f2a.sqlite" height="320" width="960"/>
+<sheet token="shtabc"/>
+<bookmark href="https://example.com" title="书签"/>
+<p>结尾</p>

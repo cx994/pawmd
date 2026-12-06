@@ -1,0 +1,118 @@
+name: AUR
+
+# Points the AUR package quiet-md-bin at each published release (packaging/aur/update.sh),
+# builds it and runs namcap in an Arch container, attaches the built
+# quiet-md-bin-<version>-<pkgrel>-x86_64.pkg.tar.zst to the release (for `pacman -U`),
+# then pushes the PKGBUILD to the AUR with the AUR_SSH_KEY secret. Run it by hand to
+# retry a release or to check without attaching or pushing.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to package, e.g. 0.2.1 (empty = latest release)
+        required: false
+      pkgrel:
+        description: pkgrel (raise it to republish the same version)
+        required: false
+        default: '1'
+      attach:
+        description: Attach the built package to the release
+        type: boolean
+        default: false
+      push:
+        description: Push to the AUR
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aur
+  cancel-in-progress: false
+
+jobs:
+  aur:
+    if: github.repository == 's1dashu/quiet-md' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: archlinux:base-devel
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git openssh minisign namcap github-cli
+          useradd -m builder
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Choose release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          INPUT: ${{ inputs.version }}
+        run: |
+          v=${TAG:-$INPUT}
+          [ -n "$v" ] || v=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          echo "version=${v#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Update PKGBUILD and .SRCINFO
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PKGREL: ${{ inputs.pkgrel || '1' }}
+        run: |
+          chown -R builder .
+          su builder -c "packaging/aur/update.sh '$VERSION' --pkgrel '$PKGREL'"
+          git config --global --add safe.directory "$PWD"
+          git diff --stat -- packaging/aur || true
+
+      - name: Build and namcap
+        working-directory: packaging/aur/quiet-md-bin
+        run: |
+          pacman -S --noconfirm --needed $(su builder -c 'source PKGBUILD; echo "${depends[@]}"')
+          su builder -c 'makepkg -f --noconfirm'
+          namcap PKGBUILD | tee namcap.txt
+          namcap quiet-md-bin-*.pkg.tar.zst | tee -a namcap.txt
+          # E: lines are errors; an AUR package must not have any.
+          ! grep -q ' E: ' namcap.txt
+          tar -tf quiet-md-bin-*.pkg.tar.zst | grep -v '/$'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: aur-quiet-md-bin
+          path: |
+            packaging/aur/quiet-md-bin/PKGBUILD
+            packaging/aur/quiet-md-bin/.SRCINFO
+            packaging/aur/quiet-md-bin/namcap.txt
+          include-hidden-files: true
+          if-no-files-found: warn
+
+      - name: Attach the package to the release
+        if: github.event_name == 'release' || inputs.attach
+        working-directory: packaging/aur/quiet-md-bin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          f=$(ls quiet-md-bin-*-x86_64.pkg.tar.zst)
+          sha256sum "$f" > "$f.sha256"
+          gh release upload "v$VERSION" "$f" "$f.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Push to the AUR
+        if: github.event_name == 'release' || inputs.push
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          VERSION: ${{ steps.release.outputs.version }}
+          PKGREL: ${{ inputs.pkgrel || '1' }}
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "::warning::AUR_SSH_KEY is not set; quiet-md-bin was not pushed"; exit 0
+          fi
+          install -d -m700 -o builder ~builder/.ssh
+          printf '%s\n' "$AUR_SSH_KEY" > ~builder/.ssh/aur && chown builder ~builder/.ssh/aur && chmod 600 ~builder/.ssh/aur
+          su builder -c "ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null"
+          su builder -c "AUR_SSH_KEY_FILE=\$HOME/.ssh/aur packaging/aur/update.sh '$VERSION' --pkgrel '$PKGREL' --push"

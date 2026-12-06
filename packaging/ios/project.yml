@@ -1,0 +1,44 @@
+# The Xcode project for App Store builds (docs/mobile/RELEASE-DECISIONS.md): `xcodegen` makes
+# Quiet.xcodeproj from this (archive.sh does; the project is not committed). The app is the Rust
+# binary `quiet_md`: the target has no sources of its own, a build phase runs cargo and puts the
+# binary where Xcode then signs, embeds and archives it. Day-to-day device runs stay on device.sh.
+name: Quiet
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+configs:
+  Debug: debug
+  Release: release
+targets:
+  Quiet:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: Config/Debug.xcconfig
+      Release: Config/Release.xcconfig
+    sources:
+      - path: Assets.xcassets
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: Quiet
+        EXECUTABLE_NAME: quiet_md
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: Quiet.entitlements
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ARCHS: arm64
+        SUPPORTED_PLATFORMS: iphoneos
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_BITCODE: NO
+        DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+        # The binary comes from cargo: nothing for Xcode to compile or strip twice.
+        STRIP_INSTALLED_PRODUCT: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    postBuildScripts:
+      - name: Build quiet_md (cargo)
+        script: '"$SRCROOT/build-rust.sh"'
+        basedOnDependencyAnalysis: false

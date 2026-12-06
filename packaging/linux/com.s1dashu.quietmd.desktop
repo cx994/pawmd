@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PawMD
+Comment=Local notes
+Exec=pawmd %U
+Icon=com.pawmd.app
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/markdown;text/x-markdown;inode/directory;x-scheme-handler/quietmd;
+StartupWMClass=com.pawmd.app

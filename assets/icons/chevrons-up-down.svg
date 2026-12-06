@@ -1,0 +1,2 @@
+<!-- 本项目绘制: the account row's chevrons (shadcn NavUser's ChevronsUpDown), to Nucleo UI Outline 18's 1.5 stroke. MIT. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" view-box="0 0 18 18" fill="none"><polyline points="5.75 11.5 9 14.75 12.25 11.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"></polyline><polyline points="5.75 6.5 9 3.25 12.25 6.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"></polyline></svg>

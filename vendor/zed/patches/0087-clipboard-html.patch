@@ -1,0 +1,345 @@
+ClipboardString gains an html field (with_html): the HTML flavor beside the text, as the platform stores it. Windows reads and writes "HTML Format" (CF_HTML, header included, UTF-8 and NUL-terminated); X11 and Wayland read the text/html target (UTF-8, or UTF-16 with a BOM as Firefox has offered) and offer it beside the text when the copy has one; macOS writes it as public.html. Quiet.md converts the page after the header to blocks (#144), and its copies carry their HTML so Feishu and other online documents paste the formatting; macOS keeps reading public.html in the app.
+
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index e1e50a7b0ad0a39e55142795ac4e50fe1bbf488d..845bad159db5a1ff7677d2ef42466abca285e221 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -3225,6 +3225,7 @@ impl ClipboardItem {
+             entries: vec![ClipboardEntry::String(ClipboardString {
+                 text,
+                 metadata: Some(metadata),
++                html: None,
+             })],
+         }
+     }
+@@ -3251,7 +3252,7 @@ impl ClipboardItem {
+         let mut answer = String::new();
+ 
+         for entry in self.entries.iter() {
+-            if let ClipboardEntry::String(ClipboardString { text, metadata: _ }) = entry {
++            if let ClipboardEntry::String(ClipboardString { text, .. }) = entry {
+                 answer.push_str(text);
+             }
+         }
+@@ -3592,6 +3593,11 @@ pub struct ClipboardString {
+     pub text: String,
+     /// Optional metadata associated with this clipboard string.
+     pub metadata: Option<String>,
++    /// quiet.md: the HTML flavor beside the text, as the platform stores it:
++    /// Windows' `HTML Format` (CF_HTML, header and all) or the `text/html`
++    /// target on Linux; a whole page in macOS's `public.html`. Read on
++    /// Windows and Linux (the app reads macOS's), written everywhere.
++    pub html: Option<String>,
+ }
+ 
+ impl ClipboardString {
+@@ -3600,9 +3606,16 @@ impl ClipboardString {
+         Self {
+             text,
+             metadata: None,
++            html: None,
+         }
+     }
+ 
++    /// quiet.md: the same string with an HTML flavor (see [`Self::html`]).
++    pub fn with_html(mut self, html: String) -> Self {
++        self.html = Some(html);
++        self
++    }
++
+     /// Return a new clipboard item with the metadata replaced by the given metadata,
+     /// after serializing it as JSON.
+     pub fn with_json_metadata<T: Serialize>(mut self, metadata: T) -> Self {
+@@ -3644,6 +3657,7 @@ impl From<String> for ClipboardString {
+         Self {
+             text: value,
+             metadata: None,
++            html: None,
+         }
+     }
+ }
+diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
+index 31bbeb827dc69621b94432e869d2b904d994258a..1c087c8fc847589701bb6287eef3ff216b3d9700 100644
+--- a/crates/gpui_linux/src/linux/platform.rs
++++ b/crates/gpui_linux/src/linux/platform.rs
+@@ -1754,6 +1754,23 @@ async fn await_idle_sleep_prevention(
+     }
+ }
+ 
++/// quiet.md: a `text/html` clipboard target as text. UTF-8 normally;
++/// Firefox has offered UTF-16 with a byte-order mark.
++#[cfg(any(feature = "wayland", feature = "x11"))]
++pub(crate) fn clipboard_html(bytes: &[u8]) -> Option<String> {
++    let utf16 = |le: bool| {
++        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
++        String::from_utf16_lossy(&units)
++    };
++    let s = match bytes {
++        [0xff, 0xfe, ..] => utf16(true),
++        [0xfe, 0xff, ..] => utf16(false),
++        _ => String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).into_owned(),
++    };
++    let s = s.trim_end_matches('\0');
++    (!s.trim().is_empty()).then(|| s.to_string())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index 1dab4516b009d122a8d0490a8fdddd2548e4fc4c..fb154ef9334a83e713d9eaa17c2069cc393a7862 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -93,7 +93,7 @@ use crate::linux::{
+     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
+     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+     wayland::{
+-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
++        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, HTML_MIME_TYPE, TEXT_MIME_TYPES},
+         cursor::Cursor,
+         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
+         to_shape,
+@@ -1483,6 +1483,9 @@ impl WaylandConnection {
+             for mime_type in TEXT_MIME_TYPES {
+                 data_source.offer(mime_type.to_string());
+             }
++            if state.clipboard.has_html() {
++                data_source.offer(HTML_MIME_TYPE.to_string());
++            }
+             data_source.offer(state.clipboard.self_mime());
+             data_device.set_selection(Some(&data_source), serial.as_raw());
+         }
+diff --git a/crates/gpui_linux/src/linux/wayland/clipboard.rs b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+index 86dc7da97b97834acc32206b4b31b143b77b4967..15a6ffca730e7f20b66b366b926fd4fc08886b6b 100644
+--- a/crates/gpui_linux/src/linux/wayland/clipboard.rs
++++ b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+@@ -11,11 +11,13 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+ 
+ use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+-use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
++use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat, hash};
+ 
+ /// Text mime types that we'll offer to other programs.
+ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
+     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
++/// quiet.md: offered beside the text when our copy has HTML.
++pub(crate) const HTML_MIME_TYPE: &str = "text/html";
+ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+ 
+ /// Text mime types that we'll accept from other programs.
+@@ -114,7 +116,11 @@ impl<T: ReceiveData> DataOffer<T> {
+         // copying from eg: firefox inserts a lot of blank
+         // lines, and that is super annoying.
+         let result = text_content.replace("\r\n", "\n");
+-        Some(ClipboardItem::new_string(result))
++        // quiet.md: the formatted version beside the text.
++        let html = self.has_mime_type("text/html").then(|| self.read_bytes(connection, "text/html")).flatten().and_then(|b| crate::linux::platform::clipboard_html(&b));
++        let mut string = ClipboardString::new(result);
++        string.html = html;
++        Some(ClipboardItem { entries: vec![ClipboardEntry::String(string)] })
+     }
+ 
+     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
+@@ -174,7 +180,25 @@ impl Clipboard {
+         self.self_mime.clone()
+     }
+ 
+-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
++    /// quiet.md: the HTML flavor of our copy, if it has one.
++    fn html(&self) -> Option<String> {
++        match self.contents.as_ref()?.entries() {
++            [ClipboardEntry::String(s), ..] => s.html.clone(),
++            _ => None,
++        }
++    }
++
++    pub fn has_html(&self) -> bool {
++        self.html().is_some()
++    }
++
++    pub fn send(&self, mime_type: String, fd: OwnedFd) {
++        if mime_type == HTML_MIME_TYPE {
++            if let Some(html) = self.html() {
++                self.send_bytes(fd, html.into_bytes());
++            }
++            return;
++        }
+         if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+             self.send_bytes(fd, text.as_bytes().to_owned());
+         }
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index b8492bf199853ff2f233ff668c5c83d17b8c0d10..93523622162d4e4f737c416350a24081bea99ff1 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -1842,11 +1842,19 @@ impl X11Client {
+     }
+ 
+     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
++        // quiet.md: the HTML flavor of the leading string (a picture may follow it), if it has one.
++        fn item_html(item: &gpui::ClipboardItem) -> Option<String> {
++            match item.entries() {
++                [gpui::ClipboardEntry::String(s), ..] => s.html.clone(),
++                _ => None,
++            }
++        }
+         let mut state = self.0.borrow_mut();
+         state
+             .clipboard
+-            .set_text(
+-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
++            .set_text_html(
++                item.text().unwrap_or_default(),
++                item_html(&item),
+                 clipboard::ClipboardKind::Clipboard,
+                 clipboard::WaitConfig::None,
+             )
+diff --git a/crates/gpui_linux/src/linux/x11/clipboard.rs b/crates/gpui_linux/src/linux/x11/clipboard.rs
+index ef6976e8e553ade4e72cca219e374221446e3cc7..ff8445a84e2e126a9e10698efc248a906512ad9f 100644
+--- a/crates/gpui_linux/src/linux/x11/clipboard.rs
++++ b/crates/gpui_linux/src/linux/x11/clipboard.rs
+@@ -77,7 +77,7 @@ x11rb::atom_manager! {
+         TEXT,
+         TEXT_MIME_UNKNOWN: b"text/plain",
+ 
+-        // HTML: b"text/html",
++        HTML: b"text/html",
+         // URI_LIST: b"text/uri-list",
+ 
+         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
+@@ -994,6 +994,24 @@ impl Clipboard {
+         self.inner.write(data, selection, wait)
+     }
+ 
++    /// quiet.md: the text with a `text/html` target beside it.
++    pub(crate) fn set_text_html(
++        &self,
++        message: String,
++        html: Option<String>,
++        selection: ClipboardKind,
++        wait: WaitConfig,
++    ) -> Result<()> {
++        let mut data = vec![ClipboardData {
++            bytes: message.into_bytes(),
++            format: self.inner.atoms.UTF8_STRING,
++        }];
++        if let Some(html) = html {
++            data.push(ClipboardData { bytes: html.into_bytes(), format: self.inner.atoms.HTML });
++        }
++        self.inner.write(data, selection, wait)
++    }
++
+     fn image_format_atom(&self, format: ImageFormat) -> Atom {
+         match format {
+             ImageFormat::Png => self.inner.atoms.PNG__MIME,
+@@ -1069,7 +1087,11 @@ impl Clipboard {
+         } else {
+             String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
+         };
+-        Ok(ClipboardItem::new_string(text))
++        // quiet.md: the formatted version beside the text, when the owner has one.
++        let html = self.inner.read(&[self.inner.atoms.HTML], selection).ok().and_then(|d| crate::linux::platform::clipboard_html(&d.bytes));
++        let mut string = gpui::ClipboardString::new(text);
++        string.html = html;
++        Ok(ClipboardItem { entries: vec![gpui::ClipboardEntry::String(string)] })
+     }
+ 
+     pub fn is_owner(&self, selection: ClipboardKind) -> bool {
+diff --git a/crates/gpui_macos/src/pasteboard.rs b/crates/gpui_macos/src/pasteboard.rs
+index 499f60b78716fbf61015cba43e167daec643c126..03eea7cdd2d65df993614bd9e09f42da38bc217f 100644
+--- a/crates/gpui_macos/src/pasteboard.rs
++++ b/crates/gpui_macos/src/pasteboard.rs
+@@ -163,7 +163,7 @@ impl Pasteboard {
+                 }
+             });
+ 
+-        Some(ClipboardEntry::String(ClipboardString { text, metadata }))
++        Some(ClipboardEntry::String(ClipboardString { text, metadata, html: None }))
+     }
+ 
+     fn data_for_type(&self, kind: &NSString) -> Option<Vec<u8>> {
+@@ -182,6 +182,13 @@ impl Pasteboard {
+             [ClipboardEntry::Image(image)] => {
+                 self.write_image(image);
+             }
++            // quiet.md: a copy that is a picture: the text flavors, and the picture itself for the
++            // apps that paste only images (chat inputs, Finder).
++            [ClipboardEntry::String(string), ClipboardEntry::Image(image)] => {
++                self.write_plaintext(string);
++                let bytes = NSData::with_bytes(&image.bytes);
++                self.inner.setData_forType(Some(&bytes), UTType::from(image.format).inner());
++            }
+             [ClipboardEntry::ExternalPaths(_)] => {}
+             _ => {
+                 // Agus NB: We're currently only writing string entries to the clipboard when we have more than one.
+@@ -194,6 +201,7 @@ impl Pasteboard {
+                 let mut combined = ClipboardString {
+                     text: String::new(),
+                     metadata: None,
++                    html: None,
+                 };
+ 
+                 for entry in item.entries {
+@@ -231,6 +239,13 @@ impl Pasteboard {
+                 self.inner
+                     .setData_forType(Some(&metadata_bytes), &self.metadata_type);
+             }
++
++            // quiet.md: the HTML flavor, for apps that paste formatting.
++            if let Some(html) = string.html.as_ref() {
++                let html_bytes = NSData::with_bytes(html.as_bytes());
++                self.inner
++                    .setData_forType(Some(&html_bytes), &NSString::from_str("public.html"));
++            }
+         }
+     }
+ 
+diff --git a/crates/gpui_windows/src/clipboard.rs b/crates/gpui_windows/src/clipboard.rs
+index 096caf018dae1fb3bd443532f8b83f1e3f6dcebe..ec64c536d3ca2ec0156023437793d7b199838e0d 100644
+--- a/crates/gpui_windows/src/clipboard.rs
++++ b/crates/gpui_windows/src/clipboard.rs
+@@ -28,6 +28,9 @@ static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
+     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
+ static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> =
+     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal metadata")));
++/// quiet.md: CF_HTML, what Word and browsers read and write formatted text as.
++static CLIPBOARD_HTML_FORMAT: LazyLock<u32> =
++    LazyLock::new(|| register_clipboard_format(windows::core::w!("HTML Format")));
+ static CLIPBOARD_SVG_FORMAT: LazyLock<u32> =
+     LazyLock::new(|| register_clipboard_format(windows::core::w!("image/svg+xml")));
+ static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
+@@ -284,6 +287,11 @@ fn write_string(item: &ClipboardString) -> Result<()> {
+         let wide: Vec<u16> = metadata.encode_utf16().chain(Some(0)).collect_vec();
+         set_clipboard_bytes(&wide, *CLIPBOARD_METADATA_FORMAT)?;
+     }
++    // quiet.md: the HTML flavor, UTF-8 and NUL-terminated (its header's offsets count bytes).
++    if let Some(html) = item.html.as_ref() {
++        let bytes: Vec<u8> = html.bytes().filter(|&b| b != 0).chain(Some(0)).collect();
++        set_clipboard_bytes(&bytes, *CLIPBOARD_HTML_FORMAT)?;
++    }
+     Ok(())
+ }
+ 
+@@ -325,7 +333,21 @@ fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
+ fn read_string() -> Option<ClipboardEntry> {
+     let text = get_clipboard_string(CF_UNICODETEXT.0 as u32)?;
+     let metadata = read_clipboard_metadata(&text);
+-    Some(ClipboardEntry::String(ClipboardString { text, metadata }))
++    let html = read_clipboard_html();
++    Some(ClipboardEntry::String(ClipboardString { text, metadata, html }))
++}
++
++/// quiet.md: the `HTML Format` payload as text, header included, up to its
++/// NUL. Invalid UTF-8 is replaced; the app reads the page after the header,
++/// not the byte offsets, so that shifts nothing it relies on.
++fn read_clipboard_html() -> Option<String> {
++    if unsafe { IsClipboardFormatAvailable(*CLIPBOARD_HTML_FORMAT) }.is_err() {
++        return None;
++    }
++    let locked = get_clipboard_data(*CLIPBOARD_HTML_FORMAT)?;
++    let bytes = locked.as_bytes();
++    let bytes = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
++    (!bytes.is_empty()).then(|| String::from_utf8_lossy(bytes).into_owned())
+ }
+ 
+ fn read_clipboard_metadata(text: &str) -> Option<String> {
