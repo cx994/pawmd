@@ -174,6 +174,7 @@ fn start(store: &mut crate::shared_store::SharedStore, keys: Vec<String>, over: 
         Ok(done) => {
             let entries = finish(store, done);
             cx.global_mut::<Load>().done = Some(Instant::now());
+            cx.defer(crate::sticky_note::on_library_listed);
             Some(entries)
         }
         Err(task) => {
@@ -185,6 +186,7 @@ fn start(store: &mut crate::shared_store::SharedStore, keys: Vec<String>, over: 
                     let mut store = cx.global::<crate::shared_store::SharedStore>().clone();
                     let entries = finish(&mut store, done);
                     cx.global_mut::<Load>().done = Some(back);
+                    cx.defer(crate::sticky_note::on_library_listed);
                     let taken = back.elapsed();
                     for handle in cx.windows().into_iter().filter_map(|w| w.downcast::<crate::app::Workspace>()) {
                         let entries = entries.clone();

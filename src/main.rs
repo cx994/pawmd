@@ -20,8 +20,11 @@ mod reminder_service;
 mod reminder_alert;
 mod todos_view;
 mod stickies_view;
+mod capsule_scheduler;
 mod sticky_store;
 mod sticky_card;
+mod sticky_content;
+mod capsule_preview;
 mod sticky_note;
 mod tray;
 mod assets;
@@ -244,8 +247,8 @@ fn start(existed: bool, scripted: bool, opening: impl FnOnce() -> fdl_core::top_
     reminder_service::init(cx);
     if !cfg!(target_family = "wasm") && !scripted {
         tray::init(cx);
-        sticky_note::maybe_auto_open(cx);
     }
+    sticky_note::maybe_auto_open(cx);
     update::init(cx);
     cloud::init(cx);
     usage::init(cx);

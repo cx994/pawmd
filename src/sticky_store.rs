@@ -10,7 +10,6 @@ use crate::settings::tr;
 use crate::store::Entry;
 use gpui::{App, Bounds, Global, Pixels};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub const DEFAULT_CARD_W: f32 = 308.;
@@ -21,7 +20,7 @@ pub const MAX_CARD_W: f32 = 640.;
 pub const MAX_CARD_H: f32 = 820.;
 
 /// Local-only per-machine state for sticky notes and desktop floating windows.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StickyDesktopState {
     /// Folder ID of the dedicated sticky notes folder (`便签/` / `Sticky Notes/`).
@@ -34,6 +33,24 @@ pub struct StickyDesktopState {
     pub desktop_hidden: bool,
     /// Documents currently pinned to the desktop, each with its own local window state.
     pub pinned: Vec<PinnedSticky>,
+    #[serde(default = "default_true")]
+    pub rail_folded: bool,
+    #[serde(default)]
+    pub rail_anchor: Option<MonitorAnchor>,
+}
+
+impl Default for StickyDesktopState {
+    fn default() -> Self {
+        Self {
+            folder_id: String::new(),
+            default_doc_id: String::new(),
+            migrated_legacy_doc: false,
+            desktop_hidden: false,
+            pinned: Vec::new(),
+            rail_folded: true,
+            rail_anchor: None,
+        }
+    }
 }
 
 /// One document pinned as an independent floating window on this machine's desktop.
@@ -50,9 +67,40 @@ pub struct PinnedSticky {
     /// Keep this sticky card above other windows.
     #[serde(default = "default_true")]
     pub on_top: bool,
-    /// Shaded into a compact floating title bar on desktop.
+    #[serde(rename = "collapsed", default, with = "mode_as_collapsed")]
+    pub mode: StickyDisplayMode,
     #[serde(default)]
-    pub collapsed: bool,
+    pub anchor: Option<MonitorAnchor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StickyDisplayMode { Docked, #[default] PoppedOut }
+
+mod mode_as_collapsed {
+    use super::StickyDisplayMode;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(mode: &StickyDisplayMode, s: S) -> Result<S::Ok, S::Error> {
+        (*mode == StickyDisplayMode::Docked).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<StickyDisplayMode, D::Error> {
+        Ok(if bool::deserialize(d)? { StickyDisplayMode::Docked } else { StickyDisplayMode::PoppedOut })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorAnchor {
+    pub display_uuid: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl PinnedSticky {
+    pub fn set_placement(&mut self, bounds: [f32; 4], anchor: Option<MonitorAnchor>) {
+        self.bounds = Some(bounds);
+        self.anchor = anchor;
+    }
 }
 
 fn default_opacity() -> u8 { 94 }
@@ -65,7 +113,8 @@ impl Default for PinnedSticky {
             bounds: None,
             opacity: default_opacity(),
             on_top: true,
-            collapsed: false,
+            mode: StickyDisplayMode::PoppedOut,
+            anchor: None,
         }
     }
 }
@@ -93,7 +142,8 @@ impl StickyDesktopState {
             bounds: None,
             opacity: default_opacity.clamp(55, 100),
             on_top: default_on_top,
-            collapsed: false,
+            mode: StickyDisplayMode::PoppedOut,
+            anchor: None,
         });
         self.pinned.last_mut().unwrap()
     }
@@ -105,37 +155,17 @@ impl StickyDesktopState {
         self.pinned.len() != before
     }
 
-    /// Remove any pinned doc IDs that no longer exist in the library, and clear stale
-    /// `folder_id` / `default_doc_id` references. Returns the doc IDs removed from `pinned`.
-    pub fn prune_missing(&mut self, entries: &[Entry]) -> Vec<String> {
-        let docs: HashSet<&str> = entries
-            .iter()
-            .filter(|e| e.meta.folder.is_none())
-            .map(|e| e.id.as_str())
-            .collect();
-        let folders: HashSet<&str> = entries
-            .iter()
-            .filter(|e| e.meta.folder.is_some())
-            .map(|e| e.id.as_str())
-            .collect();
-
-        if !self.folder_id.is_empty() && !folders.contains(self.folder_id.as_str()) {
-            self.folder_id.clear();
-        }
-        if !self.default_doc_id.is_empty() && !docs.contains(self.default_doc_id.as_str()) {
-            self.default_doc_id.clear();
-        }
+    pub fn reconcile(&mut self, ready: bool, mut confirmed_deleted: impl FnMut(&str) -> bool) -> Vec<String> {
+        if !ready { return vec![]; }
         let mut removed = Vec::new();
         self.pinned.retain(|p| {
-            if docs.contains(p.doc_id.as_str()) {
-                true
-            } else {
-                removed.push(p.doc_id.clone());
-                false
-            }
+            if !confirmed_deleted(&p.doc_id) { return true; }
+            removed.push(p.doc_id.clone());
+            false
         });
         removed
     }
+
 }
 
 /// Compute cascaded default bounds `[x, y, w, h]` for a newly pinned desktop sticky card,
@@ -223,6 +253,14 @@ pub fn state(cx: &App) -> StickyDesktopState {
         .unwrap_or_else(load_state)
 }
 
+pub fn with_state<R>(cx: &App, f: impl FnOnce(&StickyDesktopState) -> R) -> R {
+    if let Some(g) = cx.try_global::<StickyStateGlobal>() {
+        f(&g.0)
+    } else {
+        f(&load_state())
+    }
+}
+
 pub fn init(cx: &mut App) {
     if !cx.has_global::<StickyStateGlobal>() {
         cx.set_global(StickyStateGlobal(load_state()));
@@ -232,9 +270,26 @@ pub fn init(cx: &mut App) {
 pub fn mutate<R>(cx: &mut App, f: impl FnOnce(&mut StickyDesktopState) -> R) -> R {
     init(cx);
     let g = cx.global_mut::<StickyStateGlobal>();
+    let before = g.0.clone();
     let r = f(&mut g.0);
-    save_state(&g.0);
+    if g.0 != before {
+        save_state(&g.0);
+    }
     r
+}
+
+/// Update in-memory `StickyDesktopState` without synchronous disk I/O (used during drag/resize);
+/// pair with a debounced `flush_state(cx)` call.
+pub fn mutate_in_memory<R>(cx: &mut App, f: impl FnOnce(&mut StickyDesktopState) -> R) -> R {
+    init(cx);
+    let g = cx.global_mut::<StickyStateGlobal>();
+    f(&mut g.0)
+}
+
+pub fn flush_state(cx: &App) {
+    if let Some(g) = cx.try_global::<StickyStateGlobal>() {
+        save_state(&g.0);
+    }
 }
 
 /// True when `parent` places an entry directly at the root of a top-level folder
@@ -406,14 +461,21 @@ pub fn default_sticky_label(cx: &App) -> String {
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else {
         return tr("便签/速记.md", "Sticky Notes/Quick Sticky.md").to_string();
     };
-    let s = state(cx);
-    let entries = store.listed_rows();
-    if !s.default_doc_id.is_empty()
-        && let Some(e) = entries.iter().find(|e| e.id == s.default_doc_id && e.meta.folder.is_none())
+    let default_id = with_state(cx, |s| s.default_doc_id.clone());
+    if !default_id.is_empty()
+        && let Some(label) = store.listed(|groups| {
+            groups
+                .iter()
+                .flat_map(|(_, v)| v.iter())
+                .find(|e| e.id == default_id && e.meta.folder.is_none())
+                .map(|e| {
+                    let title = fdl_core::model::display_title(&e.title);
+                    let ext = if e.meta.markdown { ".md" } else { "" };
+                    format!("{title}{ext}")
+                })
+        })
     {
-        let title = fdl_core::model::display_title(&e.title);
-        let ext = if e.meta.markdown { ".md" } else { "" };
-        return format!("{title}{ext}");
+        return label;
     }
     tr("便签/速记.md", "Sticky Notes/Quick Sticky.md").to_string()
 }
@@ -452,6 +514,16 @@ pub fn create_sticky_note(title: Option<&str>, initial_line: Option<&str>, cx: &
     Ok(id)
 }
 
+pub fn flush_open_workspace(doc_id: &str, cx: &mut App) -> anyhow::Result<()> {
+    for ws in cx.windows().into_iter().filter_map(|h| h.downcast::<crate::app::Workspace>()) {
+        let flushed = ws.update(cx, |w, _, cx| {
+            !w.unsaved || !w.current.as_deref().is_some_and(|c| w.store.same_file(c, doc_id)) || (w.flush(cx) && !w.unsaved)
+        })?;
+        anyhow::ensure!(flushed, "{}", tr("主窗口的修改未能保存；请先处理保存错误。", "Save the pending changes in the main window before editing this note."));
+    }
+    Ok(())
+}
+
 /// Append a Markdown line (text, `- item`, `1. item`, or `- [ ] todo`) to `doc_id`.
 pub fn append_line_to_doc(doc_id: &str, line: &str, cx: &mut App) -> anyhow::Result<()> {
     let line = line.trim();
@@ -459,16 +531,7 @@ pub fn append_line_to_doc(doc_id: &str, line: &str, cx: &mut App) -> anyhow::Res
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
-    // Flush any unsaved Workspace edits for `doc_id` first so we never clobber them.
-    for handle in cx.windows() {
-        if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-            let _ = ws.update(cx, |w, _, cx| {
-                if w.unsaved && w.current.as_deref().is_some_and(|c| w.store.same_file(c, doc_id)) {
-                    w.flush(cx);
-                }
-            });
-        }
-    }
+    flush_open_workspace(doc_id, cx)?;
     store.with(Some(doc_id), |s| {
         let mut doc = s.load(doc_id)?;
         let mut blocks = fdl_core::paste::markdown_to_blocks(
@@ -491,7 +554,7 @@ pub fn append_line_to_doc(doc_id: &str, line: &str, cx: &mut App) -> anyhow::Res
     })?;
     sync_doc_to_workspaces(doc_id, cx);
     crate::reminder_service::poke(cx);
-    crate::sticky_note::refresh(cx);
+    crate::sticky_note::refresh_doc(doc_id, cx);
     Ok(())
 }
 
@@ -574,6 +637,7 @@ pub fn sync_doc_to_workspaces(doc_id: &str, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use super::{MonitorAnchor, StickyDisplayMode};
     use super::{PinnedSticky, StickyDesktopState, next_cascade_bounds, plan_legacy_migration};
     use crate::store::{Entry, Meta};
     use gpui::{Bounds, point, px, size};
@@ -622,9 +686,9 @@ mod tests {
         let back: StickyDesktopState = serde_json::from_str(&json).unwrap();
         assert_eq!(st, back);
 
-        // Prune removes missing docs & keeps existing ones
-        let entries = vec![folder_entry("f1", "便签", "t1"), doc_entry("d1", "速记", Some("f1"), "t1")];
-        let removed = st.prune_missing(&entries);
+        assert!(st.reconcile(false, |_| true).is_empty());
+        assert!(st.reconcile(true, |_| false).is_empty());
+        let removed = st.reconcile(true, |id| id == "d2");
         assert_eq!(removed, vec!["d2".to_string()]);
         assert!(st.is_pinned("d1") && !st.is_pinned("d2"));
         assert_eq!(st.folder_id, "f1");
@@ -633,6 +697,30 @@ mod tests {
         assert!(st.unpin("d1"));
         assert!(!st.unpin("d1"));
         assert!(st.pinned.is_empty());
+    }
+
+    #[test]
+    fn collapsed_boolean_compatibility_and_monitor_roundtrip() {
+        let mut state: StickyDesktopState = serde_json::from_str(r#"{"desktop_hidden":true,"pinned":[{"doc_id":"a","collapsed":true,"bounds":[-400,20,300,320]},{"doc_id":"b","collapsed":false},{"doc_id":"c"}]}"#).unwrap();
+        assert_eq!(state.pinned.iter().map(|p| p.mode).collect::<Vec<_>>(),
+            [StickyDisplayMode::Docked, StickyDisplayMode::PoppedOut, StickyDisplayMode::PoppedOut]);
+        assert!(state.rail_folded);
+        state.rail_folded = false;
+        state.rail_anchor = Some(MonitorAnchor { display_uuid: "left".into(), x: 20., y: 40. });
+        state.pinned[0].anchor = state.rail_anchor.clone();
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["pinned"][0]["collapsed"], true);
+        assert_eq!(json["pinned"][1]["collapsed"], false);
+        assert_eq!(json["pinned"][2]["collapsed"], false);
+        assert_eq!(serde_json::from_value::<StickyDesktopState>(json).unwrap(), state);
+    }
+
+    #[test]
+    fn placement_cannot_restore_old_mode_or_style() {
+        let mut pin = PinnedSticky { mode: StickyDisplayMode::Docked, opacity: 65, on_top: false, ..Default::default() };
+        pin.set_placement([10., 20., 300., 320.], None);
+        assert_eq!((pin.mode, pin.opacity, pin.on_top), (StickyDisplayMode::Docked, 65, false));
+        assert_eq!(pin.bounds, Some([10., 20., 300., 320.]));
     }
 
     #[test]
@@ -671,7 +759,7 @@ mod tests {
 
     #[test]
     fn on_disk_store_migrates_legacy_sticky_and_leaves_inbox_at_root() {
-        let dir = std::env::temp_dir().join(format!("pawmd-sticky-migrate-{}", std::process::id()));
+        let dir = fdl_core::vfs::temp_dir().join(format!("pawmd-sticky-migrate-{}", fdl_core::vfs::process_id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = crate::store::Store::open_library(dir.clone()).unwrap();
 

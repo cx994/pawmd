@@ -199,12 +199,20 @@ pub struct TodoMutateResult {
 
 /// Find the byte offset of the first `InlineKind::Reminder` inside `block`.
 fn first_reminder_offset(block: &Block) -> Option<(usize, InlineReminder)> {
+    reminder_offset_matching(block, None)
+}
+
+fn reminder_offset_matching(block: &Block, target_expire: Option<i64>) -> Option<(usize, InlineReminder)> {
+    let mut first = None;
     for (range, marks) in block.text.spans() {
         if let Some(r) = marks.inline.as_ref().and_then(Inline::reminder) {
-            return Some((range.start, *r));
+            if first.is_none() { first = Some((range.start, *r)); }
+            if target_expire.is_none_or(|t| r.expire == t) {
+                return Some((range.start, *r));
+            }
         }
     }
-    None
+    first
 }
 
 /// Toggle a to-do block by pinned ref (`#3.1~k7f2`).
@@ -336,6 +344,34 @@ pub fn store_set_todo_done(store: &mut Store, doc_id: &str, block_ref: &str, don
 pub fn store_set_reminder(store: &mut Store, doc_id: &str, block_ref: &str, reminder: Option<InlineReminder>) -> Result<String> {
     let mut doc = store.load(doc_id)?;
     let new_ref = set_block_reminder(&mut doc, block_ref, reminder)?;
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Remove a specific inline reminder (matched by `target_expire`, or the first one if `None`)
+/// from the block located by `pin`.
+pub fn clear_block_reminder(doc: &mut Document, pin: &str, target_expire: Option<i64>) -> Result<String> {
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
+    if let Some((off, _)) = reminder_offset_matching(&b, target_expire) {
+        core.checkpoint(EditKind::Other);
+        if let Some(t) = core.text_mut(id) {
+            let end = (off + '\u{fffc}'.len_utf8()).min(t.len());
+            let start = if end == t.len() && off > 0 && t.text.as_bytes()[off - 1] == b' ' { off - 1 } else { off };
+            t.replace(start..end, &RichText::default());
+        }
+    }
+    *doc = core.doc;
+    Ok(block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string()))
+}
+
+/// Load `doc_id` from `store`, remove one reminder on `block_ref`, and save atomically.
+pub fn store_clear_reminder(store: &mut Store, doc_id: &str, block_ref: &str, target_expire: Option<i64>) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = clear_block_reminder(&mut doc, block_ref, target_expire)?;
     store.save(doc_id, &doc)?;
     Ok(new_ref)
 }
@@ -603,5 +639,32 @@ mod tests {
         let after = doc.tasks_and_reminders();
         assert_eq!(after.len(), 2);
         assert!(after.iter().any(|t| t.text == "任务 A"));
+    }
+
+    #[test]
+    fn mid_sentence_reminders_keep_readable_dates_and_clear_specific_target() {
+        let r1 = make_reminder(ts(2026, 11, 9, 10, 0), false, None, None);
+        let r2 = make_reminder(ts(2026, 12, 31, 23, 59), true, None, None);
+        let mut rt = RichText::plain("可以把评审安排在 ");
+        rt.push(crate::editor::core::EQUATION, crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(InlineKind::Reminder(r1))),
+            ..Default::default()
+        });
+        rt.push("，并把年底截止日期设为 ", crate::model::Marks::default());
+        rt.push(crate::editor::core::EQUATION, crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(InlineKind::Reminder(r2))),
+            ..Default::default()
+        });
+        rt.push("。", crate::model::Marks::default());
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::Text, rt)], ..Default::default() };
+        let items = doc.tasks_and_reminders();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].text.contains("11月9日 10:00"));
+        assert!(items[0].text.contains("12月31日"));
+        let pin = items[1].block_ref.clone();
+        clear_block_reminder(&mut doc, &pin, Some(r2.expire)).unwrap();
+        let remaining = doc.tasks_and_reminders();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].reminder.unwrap().expire, r1.expire);
     }
 }

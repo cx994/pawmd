@@ -1,141 +1,68 @@
-//! Desktop Sticky Note Floating Edge-Docking Capsule:
-//! single-window 3-state floating utility (`WindowKind::PopUp` + `WindowBackgroundAppearance::Transparent`)
-//! aligned with PawMD's shadcn Nova + Vega + affectUI 0.5pt ring design system:
-//! 1. Edge-Docked Half-Capsule (right/left, 36px tall, shrinks to 42px quiet bookmark when clear)
-//! 2. Free-Floating Full Pill (248×36px when detached from screen edges)
-//! 3. Expanded Working Card (332×396px, hover-peek or pinned, Todos + local `.md` Note stream,
-//!    opacity presets, dock switcher, and in-card 1-click Undo)
-
-use crate::design::{
-    Button, ButtonSize, Checkbox, Field, FieldSize, MenuItem, MenuLabel, MenuSeparator, Separator, alpha, chip, color, icon, shadow,
-};
-use crate::input::{TextField, TextFieldEvent};
-use crate::reminder_service;
-use crate::settings::tr;
-use crate::todos_view::{TodoFilter, filter_items};
-use crate::ui::{TipExt, TitleBarExt};
-use fdl_core::model::{Block, TodoReminderItem};
+use crate::capsule_preview::CapsulePreviewView;
+use crate::capsule_scheduler::{self as scheduler, CapsuleScheduler, DockSide, Effect, Event, PreviewState, RailLayout, RectF, Target, MASTER_H, PAGER_H, RETRACTED_H, RETRACTED_W, SLOT_H};
+use crate::design::{Button, ButtonSize, alpha, color, icon};
+use crate::on_top::{self, DisplayArea};
+use crate::settings::{self, tr};
+use crate::sticky_card::StickyCardView;
+use crate::sticky_content;
+use crate::sticky_store::{self, StickyDisplayMode};
+use crate::ui::TitleBarExt;
 use fdl_core::tasks::{self, HOUR_MS, MINUTE_MS};
 use gpui::{prelude::FluentBuilder, *};
-use std::time::Duration;
-
-const PILL_H: f32 = 36.;
-const PILL_FLOAT_W: f32 = 248.;
-const QUIET_BOOKMARK_W: f32 = 42.;
-const CARD_W: f32 = 332.;
-const CARD_H: f32 = 396.;
-const CARD_EDGE_GAP: f32 = 10.;
-const GUTTER_X: f32 = 16.;
-const GUTTER_TOP: f32 = 12.;
-const GUTTER_BOT: f32 = 24.;
-const SNAP_THRESHOLD: f32 = 28.;
-
-struct StickyHandle(Option<WindowHandle<StickyNoteView>>);
-impl Global for StickyHandle {}
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Default)]
-struct DesktopStickyHandles(std::collections::HashMap<String, WindowHandle<crate::sticky_card::StickyCardView>>);
-impl Global for DesktopStickyHandles {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DockSide {
-    Right,
-    Left,
-    Float,
+struct Runtime {
+    rail: Option<WindowHandle<StickyNoteView>>,
+    preview: Option<WindowHandle<CapsulePreviewView>>,
+    cards: HashMap<String, WindowHandle<StickyCardView>>,
+    scheduler: CapsuleScheduler,
+    timer: Option<Task<()>>,
+    error: Option<String>,
 }
+impl Global for Runtime {}
 
-impl DockSide {
-    pub fn from_pref(s: &str) -> Self {
-        match s {
-            "left" => Self::Left,
-            "float" => Self::Float,
-            _ => Self::Right,
+impl Runtime {
+    fn closed(&mut self, id: WindowId) -> Option<Event> {
+        self.cards.retain(|_, handle| window_id(*handle) != id);
+        if self.rail.is_some_and(|h| window_id(h) == id) {
+            self.rail = None;
+            return Some(Event::RailHidden);
         }
-    }
-    pub fn as_pref(self) -> &'static str {
-        match self {
-            Self::Right => "right",
-            Self::Left => "left",
-            Self::Float => "float",
+        if self.preview.is_some_and(|h| window_id(h) == id) {
+            self.preview = None;
+            return Some(Event::EscapePressed);
         }
+        None
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Todos,
-    Note,
+fn init(cx: &mut App) {
+    sticky_store::init(cx);
+    sticky_content::init(cx);
+    if !cx.has_global::<Runtime>() {
+        cx.set_global(Runtime::default());
+        cx.on_app_quit(|cx| { capture_placements(cx); std::future::ready(()) }).detach();
+        cx.on_window_closed(|cx, id| {
+            if let Some(ev) = cx.global_mut::<Runtime>().closed(id) {
+                cx.defer(move |cx| dispatch(ev, cx));
+            }
+        }).detach();
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PillTone {
-    Overdue,
-    Due,
-    Receipt,
-    Clear,
+fn window_id<V: 'static>(handle: WindowHandle<V>) -> WindowId { AnyWindowHandle::from(handle).window_id() }
+
+pub fn is_card_instance(id: &str, instance: WindowId, cx: &App) -> bool {
+    cx.try_global::<Runtime>().and_then(|rt| rt.cards.get(id)).is_some_and(|h| window_id(*h) == instance)
 }
 
-#[derive(Clone)]
-enum UndoAction {
-    CheckTodo { doc_id: String, block_ref: String },
-    DeleteTodo { doc_id: String, block: Block },
-}
-
-pub struct StickyNoteView {
-    mode: Mode,
-    dock: DockSide,
-    collapsed: bool,
-    pinned: bool,
-    hover_peek: bool,
-    hovered: bool,
-    hover_gen: u64,
-    snap_gen: u64,
-    suppress_bounds_until: Option<web_time::Instant>,
-    on_top: bool,
-    opacity: u8,
-    show_done: bool,
-    menu_open: bool,
-    edge_y: f32,
-    float_x: Option<f32>,
-    receipt: Option<(String, u64)>,
-    receipt_gen: u64,
-    undo: Option<(String, UndoAction, u64)>,
-    undo_gen: u64,
-    input: Entity<TextField>,
-    note_input: Entity<TextField>,
-    scroll: ScrollHandle,
-    note_scroll: ScrollHandle,
-    _subs: Vec<Subscription>,
-}
-
-/// Ensure the default quick-capture `.md` sticky note document exists inside `便签/`
-/// (running the one-time legacy root `桌面便签.md` migration when needed).
-pub fn ensure_sticky_note_doc(cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::ensure_default_sticky_doc(cx)
-}
-
-/// Append a plain line (or `- [ ]` todo line) to the bound default quick-capture sticky note.
 pub fn append_sticky_line(line: &str, cx: &mut App) -> anyhow::Result<()> {
-    let line = line.trim();
-    if line.is_empty() { return Ok(()); }
-    let doc_id = ensure_sticky_note_doc(cx)?;
-    crate::sticky_store::append_line_to_doc(&doc_id, line, cx)
+    let id = sticky_store::ensure_default_sticky_doc(cx)?;
+    sticky_store::append_line_to_doc(&id, line, cx)
 }
 
-fn notify_workspaces(cx: &mut App) {
-    for handle in cx.windows() {
-        if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-            let _ = ws.update(cx, |_, _, cx| cx.notify());
-        }
-    }
-}
-
-pub fn compact_time_label_pub(expire_ms: i64, whole_day: bool, now_ms: i64) -> (String, bool) {
-    compact_time_label(expire_ms, whole_day, now_ms)
-}
-
-/// Compact overdue / upcoming summary text for the collapsed capsule.
-fn compact_time_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> (String, bool) {
+pub fn compact_time_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> (String, bool) {
     let diff = now_ms - expire_ms;
     if diff > 0 {
         let label = if diff < HOUR_MS {
@@ -173,819 +100,6 @@ fn compact_time_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> (String, 
     (label, false)
 }
 
-/// Compute `(tone, summary_text, active_count, quiet_bookmark, capsule_inner_width)` from live tasks.
-fn capsule_summary(items: &[TodoReminderItem], dock: DockSide, receipt: Option<&str>, now_ms: i64) -> (PillTone, String, usize, bool, f32) {
-    let active: Vec<&TodoReminderItem> = items.iter().filter(|it| !it.done).collect();
-    let count = active.len();
-    if let Some(msg) = receipt {
-        let chars = msg.chars().count() as f32;
-        let w = (chars * 12.5 + 58.).clamp(146., 224.);
-        return (PillTone::Receipt, msg.to_string(), count, false, w);
-    }
-    if count == 0 {
-        if dock != DockSide::Float {
-            return (PillTone::Clear, String::new(), 0, true, QUIET_BOOKMARK_W);
-        }
-        return (PillTone::Clear, tr("待办已清空", "All clear").to_string(), 0, false, 132.);
-    }
-    let mut sorted = active;
-    sorted.sort_by_key(|it| it.reminder.map_or(i64::MAX, |r| r.expire));
-    let first = sorted[0];
-    if let Some(r) = first.reminder {
-        let (time_text, overdue) = compact_time_label(r.expire, r.whole_day, now_ms);
-        let tone = if overdue { PillTone::Overdue } else { PillTone::Due };
-        if dock == DockSide::Float {
-            let line = if first.text.is_empty() { time_text } else { format!("{time_text} · {}", first.text) };
-            return (tone, line, count, false, PILL_FLOAT_W);
-        }
-        let w = if overdue { 142. } else if time_text.chars().count() > 5 { 138. } else { 116. };
-        return (tone, time_text, count, false, w);
-    }
-    if dock == DockSide::Float {
-        let text = if first.text.is_empty() { tr("待办", "Todos").to_string() } else { first.text.clone() };
-        (PillTone::Due, text, count, false, PILL_FLOAT_W)
-    } else {
-        (PillTone::Due, tr("待办", "Todos").to_string(), count, false, 118.)
-    }
-}
-
-fn dot_colors(tone: PillTone) -> (Hsla, Option<Hsla>) {
-    let dark = crate::theme::dark();
-    match tone {
-        PillTone::Overdue => (color::destructive(), Some(color::destructive_soft())),
-        PillTone::Due => (color::warning(), None),
-        PillTone::Receipt => (
-            rgb(if dark { 0x4ade80 } else { 0x15803d }).into(),
-            Some(alpha(rgb(if dark { 0x14532d } else { 0xdcfce7 }).into(), if dark { 0.55 } else { 1. })),
-        ),
-        PillTone::Clear => (rgb(if dark { 0x787878 } else { 0x8a8a8a }).into(), None),
-    }
-}
-
-/// Reusable 1:1 pill renderer (shared between the live Sticky Capsule window and the 组件库 gallery).
-pub fn render_capsule_pill(
-    id: impl Into<ElementId>,
-    dock: DockSide,
-    tone: PillTone,
-    summary: &str,
-    count: usize,
-    quiet_bookmark: bool,
-    inner_w: f32,
-    surface_alpha: f32,
-) -> Stateful<Div> {
-    let dark = crate::theme::dark();
-    let (dot_fg, dot_halo) = dot_colors(tone);
-    let count_bg: Hsla = rgb(if dark { 0x383838 } else { 0xededeb }).into();
-    let count_fg: Hsla = rgb(if dark { 0xdcdcdc } else { 0x404040 }).into();
-    let surface = alpha(color::popover(), surface_alpha);
-
-    let dot = div()
-        .size(px(7.))
-        .flex_none()
-        .rounded_full()
-        .bg(dot_fg)
-        .when_some(dot_halo, |d, halo| d.shadow(vec![shadow::ring(halo, 3.)]));
-
-    let mut pill = div()
-        .id(id)
-        .flex_none()
-        .w(px(inner_w))
-        .h(px(PILL_H))
-        .bg(surface)
-        .shadow(shadow::toast())
-        .flex()
-        .items_center()
-        .cursor_pointer();
-
-    pill = match dock {
-        DockSide::Right => pill.rounded_tl(px(18.)).rounded_bl(px(18.)),
-        DockSide::Left => pill.rounded_tr(px(18.)).rounded_br(px(18.)),
-        DockSide::Float => pill.rounded(px(18.)),
-    };
-
-    if quiet_bookmark {
-        return pill.justify_center().child(dot);
-    }
-
-    let badge = div()
-        .min_w(px(20.))
-        .h(px(20.))
-        .px(px(6.))
-        .flex_none()
-        .rounded_full()
-        .bg(count_bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(count_fg)
-        .child(count.to_string());
-
-    let label = div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color::foreground())
-        .child(summary.to_string());
-
-    match dock {
-        DockSide::Left => pill
-            .pl(px(10.))
-            .pr(px(13.))
-            .justify_between()
-            .gap(px(8.))
-            .child(badge)
-            .child(div().flex_1().min_w_0().flex().items_center().justify_end().gap(px(7.)).child(label).child(dot)),
-        DockSide::Right | DockSide::Float => pill
-            .pl(px(13.))
-            .pr(px(10.))
-            .justify_between()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().flex().items_center().gap(px(7.)).child(dot).child(label))
-            .child(badge),
-    }
-}
-
-fn compute_window_bounds(
-    dock: DockSide,
-    expanded: bool,
-    pill_w: f32,
-    edge_y: f32,
-    float_x: Option<f32>,
-    area: Bounds<Pixels>,
-) -> Bounds<Pixels> {
-    let (win_w, win_h) = if expanded {
-        let w = match dock {
-            DockSide::Right | DockSide::Left => CARD_W + GUTTER_X + CARD_EDGE_GAP,
-            DockSide::Float => CARD_W + GUTTER_X * 2.,
-        };
-        (w, CARD_H + GUTTER_TOP + GUTTER_BOT)
-    } else {
-        let w = match dock {
-            DockSide::Right | DockSide::Left => pill_w + GUTTER_X,
-            DockSide::Float => pill_w + GUTTER_X * 2.,
-        };
-        (w, PILL_H + GUTTER_TOP + GUTTER_BOT)
-    };
-
-    let ax = f32::from(area.origin.x);
-    let ay = f32::from(area.origin.y);
-    let ar = f32::from(area.right());
-    let ab = f32::from(area.bottom());
-
-    let x = match dock {
-        DockSide::Right => (ar - win_w).max(ax),
-        DockSide::Left => ax,
-        DockSide::Float => {
-            let def = (ar - win_w - 28.).max(ax + 16.);
-            float_x.unwrap_or(def).clamp(ax, (ar - win_w).max(ax))
-        }
-    };
-    let y = edge_y.clamp(ay, (ab - win_h).max(ay));
-    Bounds {
-        origin: point(px(x.round()), px(y.round())),
-        size: size(px(win_w.round()), px(win_h.round())),
-    }
-}
-
-impl StickyNoteView {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let p = crate::settings::prefs();
-        let mode = if p.sticky_mode == "note" { Mode::Note } else { Mode::Todos };
-        let dock = DockSide::from_pref(&p.sticky_dock);
-        let on_top = p.sticky_on_top;
-        let opacity = p.sticky_opacity.clamp(55, 100);
-        let collapsed = p.sticky_collapsed;
-        let pinned = if collapsed { false } else { p.sticky_pinned || dock == DockSide::Float };
-        let edge_y = if p.sticky_y.is_finite() && p.sticky_y >= 0. {
-            p.sticky_y
-        } else {
-            p.sticky_bounds.map_or(120., |b| b[1].max(0.))
-        };
-        let float_x = p.sticky_bounds.map(|b| b[0]);
-
-        crate::on_top::make_borderless_transparent(window);
-        crate::on_top::set(window, on_top);
-
-        let area = window
-            .display(cx)
-            .or_else(|| cx.primary_display())
-            .map(|d| d.visible_bounds())
-            .unwrap_or_else(|| Bounds { origin: point(px(0.), px(0.)), size: size(px(1440.), px(900.)) });
-        let now_ms = crate::time::now_ms() as i64;
-        let all = reminder_service::all_items(cx);
-        let (_, _, _, _, pill_w) = capsule_summary(&all, dock, None, now_ms);
-        let initial = compute_window_bounds(dock, !collapsed, pill_w, edge_y, float_x, area);
-        crate::on_top::set_bounds(window, initial.origin, initial.size);
-
-        let input = cx.new(|cx| {
-            let mut f = TextField::new(tr("添加待办，如 17:30 合并补丁…", "Add to-do, e.g. 17:30 merge patch…"), cx);
-            f.size = 13.;
-            f.line_height = 20.;
-            f
-        });
-        let note_input = cx.new(|cx| {
-            let mut f = TextField::new(tr("随手记一行到默认便签…", "Jot a line to default sticky…"), cx);
-            f.size = 13.;
-            f.line_height = 20.;
-            f
-        });
-
-        let s1 = cx.subscribe_in(&input, window, |v, field, ev: &TextFieldEvent, _, cx| {
-            if matches!(ev, TextFieldEvent::Submit) {
-                v.submit_todo(field, cx);
-            } else if matches!(ev, TextFieldEvent::Changed) {
-                cx.notify();
-            }
-        });
-        let s2 = cx.subscribe_in(&note_input, window, |v, field, ev: &TextFieldEvent, _, cx| {
-            if matches!(ev, TextFieldEvent::Submit) {
-                v.submit_note(field, cx);
-            } else if matches!(ev, TextFieldEvent::Changed) {
-                cx.notify();
-            }
-        });
-        let s3 = cx.observe_window_bounds(window, |v, window, cx| {
-            v.on_window_bounds_changed(window, cx);
-        });
-        let s4 = cx.observe_window_activation(window, |v, window, cx| {
-            if !window.is_window_active() && v.menu_open {
-                v.menu_open = false;
-                cx.notify();
-            }
-        });
-
-        let entity = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            if let Some(view) = entity.upgrade() {
-                view.read(cx).save_prefs(window);
-            }
-            cx.set_global(StickyHandle(None));
-            true
-        });
-
-        Self {
-            mode,
-            dock,
-            collapsed,
-            pinned,
-            hover_peek: false,
-            hovered: false,
-            hover_gen: 0,
-            snap_gen: 0,
-            suppress_bounds_until: Some(web_time::Instant::now() + Duration::from_millis(350)),
-            on_top,
-            opacity,
-            show_done: false,
-            menu_open: false,
-            edge_y,
-            float_x,
-            receipt: None,
-            receipt_gen: 0,
-            undo: None,
-            undo_gen: 0,
-            input,
-            note_input,
-            scroll: ScrollHandle::new(),
-            note_scroll: ScrollHandle::new(),
-            _subs: vec![s1, s2, s3, s4],
-        }
-    }
-
-    fn is_expanded(&self) -> bool {
-        !self.collapsed || self.hover_peek
-    }
-
-    fn save_prefs(&self, window: &Window) {
-        let mut p = crate::settings::prefs();
-        if let Some(b) = crate::on_top::window_rect(window) {
-            let x = f32::from(b.origin.x);
-            let y = f32::from(b.origin.y);
-            if x.is_finite() && y.is_finite() {
-                p.sticky_bounds = Some([x, y, CARD_W, CARD_H]);
-            }
-        }
-        p.sticky_y = self.edge_y;
-        p.sticky_dock = self.dock.as_pref().into();
-        p.sticky_collapsed = self.collapsed;
-        p.sticky_pinned = self.pinned;
-        p.sticky_on_top = self.on_top;
-        p.sticky_opacity = self.opacity;
-        p.sticky_mode = match self.mode { Mode::Todos => "todos".into(), Mode::Note => "note".into() };
-        let _ = crate::settings::save(&p);
-    }
-
-    fn display_area(&self, window: &Window, cx: &App) -> Bounds<Pixels> {
-        window
-            .display(cx)
-            .or_else(|| cx.primary_display())
-            .map(|d| d.visible_bounds())
-            .unwrap_or_else(|| Bounds { origin: point(px(0.), px(0.)), size: size(px(1440.), px(900.)) })
-    }
-
-    fn apply_geometry(&mut self, window: &mut Window, cx: &App) {
-        let now_ms = crate::time::now_ms() as i64;
-        let all = reminder_service::all_items(cx);
-        let (_, _, _, _, pill_w) = capsule_summary(&all, self.dock, self.receipt.as_ref().map(|r| r.0.as_str()), now_ms);
-        let area = self.display_area(window, cx);
-        let target = compute_window_bounds(self.dock, self.is_expanded(), pill_w, self.edge_y, self.float_x, area);
-        self.suppress_bounds_until = Some(web_time::Instant::now() + Duration::from_millis(260));
-        crate::on_top::set_bounds(window, target.origin, target.size);
-    }
-
-    fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.suppress_bounds_until.is_some_and(|t| web_time::Instant::now() < t) {
-            return;
-        }
-        let Some(b) = crate::on_top::window_rect(window) else { return };
-        let area = self.display_area(window, cx);
-        let x = f32::from(b.origin.x);
-        let y = f32::from(b.origin.y);
-        let w = f32::from(b.size.width);
-        if !x.is_finite() || !y.is_finite() || w < 30. { return; }
-
-        self.edge_y = y.clamp(f32::from(area.origin.y), (f32::from(area.bottom()) - f32::from(b.size.height)).max(f32::from(area.origin.y)));
-        self.float_x = Some(x);
-
-        let left_gap = (x - f32::from(area.origin.x)).abs();
-        let right_gap = (f32::from(area.right()) - (x + w)).abs();
-        let next_dock = if left_gap <= SNAP_THRESHOLD {
-            DockSide::Left
-        } else if right_gap <= SNAP_THRESHOLD {
-            DockSide::Right
-        } else {
-            DockSide::Float
-        };
-
-        self.snap_gen = self.snap_gen.wrapping_add(1);
-        let seq = self.snap_gen;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(180)).await;
-            let _ = this.update_in(cx, |v, window, cx| {
-                if v.snap_gen != seq { return; }
-                let changed = v.dock != next_dock;
-                v.dock = next_dock;
-                if next_dock != DockSide::Float {
-                    v.apply_geometry(window, cx);
-                }
-                v.save_prefs(window);
-                if changed { cx.notify(); }
-            });
-        }).detach();
-    }
-
-    fn on_hover_changed(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.hovered = hovered;
-        self.hover_gen = self.hover_gen.wrapping_add(1);
-        let seq = self.hover_gen;
-        if hovered {
-            if self.collapsed && !self.hover_peek && self.dock != DockSide::Float {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(140)).await;
-                    let _ = this.update_in(cx, |v, window, cx| {
-                        if v.hover_gen == seq && v.hovered && v.collapsed && !v.hover_peek && v.dock != DockSide::Float {
-                            v.hover_peek = true;
-                            v.apply_geometry(window, cx);
-                            cx.notify();
-                        }
-                    });
-                }).detach();
-            }
-        } else if !self.pinned && (self.hover_peek || !self.collapsed) && !self.menu_open {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(220)).await;
-                let _ = this.update_in(cx, |v, window, cx| {
-                    let typing = v.input.read(cx).is_focused(window) || v.note_input.read(cx).is_focused(window);
-                    if v.hover_gen == seq && !v.hovered && !v.pinned && !v.menu_open && !typing {
-                        v.collapsed = true;
-                        v.hover_peek = false;
-                        v.apply_geometry(window, cx);
-                        cx.notify();
-                    }
-                });
-            }).detach();
-        }
-    }
-
-    fn expand_and_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.receipt = None;
-        self.collapsed = false;
-        self.pinned = true;
-        self.hover_peek = false;
-        self.apply_geometry(window, cx);
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn fold_to_capsule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu_open = false;
-        self.collapsed = true;
-        self.pinned = false;
-        self.hover_peek = false;
-        self.apply_geometry(window, cx);
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pinned = !self.pinned;
-        if self.pinned {
-            self.collapsed = false;
-            self.hover_peek = false;
-        }
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn set_dock(&mut self, dock: DockSide, window: &mut Window, cx: &mut Context<Self>) {
-        self.dock = dock;
-        self.menu_open = false;
-        if dock == DockSide::Float && self.float_x.is_none() {
-            let area = self.display_area(window, cx);
-            self.float_x = Some((f32::from(area.origin.x) + (f32::from(area.size.width) - CARD_W) / 2.).round());
-        }
-        self.apply_geometry(window, cx);
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn set_opacity(&mut self, percent: u8, window: &mut Window, cx: &mut Context<Self>) {
-        self.opacity = percent.clamp(55, 100);
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn toggle_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.on_top = !self.on_top;
-        crate::on_top::set(window, self.on_top);
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn set_mode(&mut self, mode: Mode, window: &Window, cx: &mut Context<Self>) {
-        self.mode = mode;
-        self.menu_open = false;
-        self.save_prefs(window);
-        cx.notify();
-    }
-
-    fn trigger_undo(&mut self, label: &str, action: UndoAction, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo_gen = self.undo_gen.wrapping_add(1);
-        let seq = self.undo_gen;
-        self.undo = Some((label.to_string(), action, seq));
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(6)).await;
-            let _ = this.update(cx, |v, cx| {
-                if v.undo.as_ref().is_some_and(|u| u.2 == seq) {
-                    v.undo = None;
-                    cx.notify();
-                }
-            });
-        }).detach();
-        cx.notify();
-    }
-
-    fn run_undo(&mut self, cx: &mut Context<Self>) {
-        let Some((_, action, _)) = self.undo.take() else { return };
-        cx.defer(move |cx| match action {
-            UndoAction::CheckTodo { doc_id, block_ref } => {
-                let _ = reminder_service::toggle_todo(&doc_id, &block_ref, false, cx);
-            }
-            UndoAction::DeleteTodo { doc_id, block } => {
-                let _ = reminder_service::restore_todo(&doc_id, block, cx);
-            }
-        });
-        cx.notify();
-    }
-
-    fn flash_receipt(&mut self, msg: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.receipt_gen = self.receipt_gen.wrapping_add(1);
-        let seq = self.receipt_gen;
-        self.receipt = Some((msg, seq));
-        if !self.is_expanded() {
-            self.apply_geometry(window, cx);
-        }
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(2600)).await;
-            let _ = this.update_in(cx, |v, window, cx| {
-                if v.receipt.as_ref().is_some_and(|r| r.1 == seq) {
-                    v.receipt = None;
-                    if !v.is_expanded() {
-                        v.apply_geometry(window, cx);
-                    }
-                    cx.notify();
-                }
-            });
-        }).detach();
-        cx.notify();
-    }
-
-    fn submit_todo(&mut self, field: &Entity<TextField>, cx: &mut Context<Self>) {
-        let text = field.read(cx).text.clone();
-        if text.trim().is_empty() { return; }
-        field.update(cx, |f, cx| f.set_text("", cx));
-        cx.defer(move |cx| { let _ = reminder_service::quick_add_todo(&text, cx); });
-    }
-
-    fn submit_note(&mut self, field: &Entity<TextField>, cx: &mut Context<Self>) {
-        let text = field.read(cx).text.clone();
-        if text.trim().is_empty() { return; }
-        field.update(cx, |f, cx| f.set_text("", cx));
-        cx.defer(move |cx| { let _ = append_sticky_line(&text, cx); });
-    }
-}
-
-/// Toggle the desktop sticky capsule window open or closed.
-pub fn toggle(cx: &mut App) {
-    if let Some(handle) = cx.try_global::<StickyHandle>().and_then(|h| h.0) {
-        let closed = handle.update(cx, |v, window, _| {
-            v.save_prefs(window);
-            window.remove_window();
-            true
-        }).unwrap_or(false);
-        cx.set_global(StickyHandle(None));
-        if closed { return; }
-    }
-    open(cx);
-}
-
-/// Open (or bring to front) the desktop sticky capsule window.
-pub fn open(cx: &mut App) {
-    if crate::devtools::scripted() { return; }
-    if let Some(handle) = cx.try_global::<StickyHandle>().and_then(|h| h.0)
-        && handle.update(cx, |v, window, cx| {
-            if v.collapsed {
-                v.expand_and_pin(window, cx);
-            }
-            window.activate_window();
-            cx.notify();
-        }).is_ok()
-    {
-        cx.activate(true);
-        return;
-    }
-
-    let p = crate::settings::prefs();
-    let dock = DockSide::from_pref(&p.sticky_dock);
-    let collapsed = p.sticky_collapsed;
-    let edge_y = if p.sticky_y.is_finite() && p.sticky_y >= 0. {
-        p.sticky_y
-    } else {
-        p.sticky_bounds.map_or(120., |b| b[1].max(0.))
-    };
-    let float_x = p.sticky_bounds.map(|b| b[0]);
-    let now_ms = crate::time::now_ms() as i64;
-    let all = reminder_service::all_items(cx);
-    let (_, _, _, _, pill_w) = capsule_summary(&all, dock, None, now_ms);
-    let area = cx.primary_display()
-        .map(|d| d.visible_bounds())
-        .unwrap_or_else(|| Bounds { origin: point(px(0.), px(0.)), size: size(px(1440.), px(900.)) });
-    let bounds = compute_window_bounds(dock, !collapsed, pill_w, edge_y, float_x, area);
-
-    let res = cx.open_window(WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::PopUp,
-        app_id: Some(crate::APP_ID.into()),
-        window_decorations: Some(WindowDecorations::Client),
-        titlebar: None,
-        is_resizable: false,
-        is_minimizable: false,
-        app_owns_titlebar_drag: true,
-        focus: !collapsed,
-        ..Default::default()
-    }, |window, cx| cx.new(|cx| StickyNoteView::new(window, cx)));
-
-    if let Ok(handle) = res {
-        cx.set_global(StickyHandle(Some(handle)));
-    }
-}
-
-/// Flash a transient 2.6s green-dot receipt in the sticky capsule after Quick Capture submits.
-pub fn show_receipt(text: String, cx: &mut App) {
-    if let Some(handle) = cx.try_global::<StickyHandle>().and_then(|h| h.0) {
-        let _ = handle.update(cx, |v, window, cx| v.flash_receipt(text, window, cx));
-    }
-}
-
-/// Refresh the sticky capsule and all open independent desktop sticky cards.
-pub fn refresh(cx: &mut App) {
-    // Prune any pinned doc IDs that were deleted from the library and close their floating cards.
-    if let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() {
-        let entries = store.listed_rows();
-        let removed = crate::sticky_store::mutate(cx, |s| s.prune_missing(&entries));
-        for id in removed {
-            close_card_window(&id, cx);
-        }
-    }
-
-    if let Some(handles) = cx.try_global::<DesktopStickyHandles>().map(|h| h.0.values().copied().collect::<Vec<_>>()) {
-        for h in handles {
-            let _ = h.update(cx, |_, _, cx| cx.notify());
-        }
-    }
-
-    if let Some(handle) = cx.try_global::<StickyHandle>().and_then(|h| h.0) {
-        let p = crate::settings::prefs();
-        let _ = handle.update(cx, |v, window, cx| {
-            let mut geom_changed = false;
-            let pref_dock = DockSide::from_pref(&p.sticky_dock);
-            if v.dock != pref_dock {
-                v.dock = pref_dock;
-                geom_changed = true;
-            }
-            if v.opacity != p.sticky_opacity.clamp(55, 100) {
-                v.opacity = p.sticky_opacity.clamp(55, 100);
-            }
-            if v.on_top != p.sticky_on_top {
-                v.on_top = p.sticky_on_top;
-                crate::on_top::set(window, v.on_top);
-            }
-            if geom_changed || !v.is_expanded() {
-                v.apply_geometry(window, cx);
-            }
-            cx.notify();
-        });
-    }
-}
-
-/// Auto-open sticky capsule (if enabled) and restore pinned desktop sticky cards on startup.
-pub fn maybe_auto_open(cx: &mut App) {
-    crate::sticky_store::init(cx);
-    if crate::devtools::scripted() { return; }
-    if crate::settings::prefs().sticky_auto_open {
-        open(cx);
-    }
-    restore_pinned_stickies(cx);
-}
-
-pub fn is_pinned_to_desktop(doc_id: &str, cx: &App) -> bool {
-    crate::sticky_store::state(cx).is_pinned(doc_id)
-}
-
-pub fn desktop_stickies_hidden(cx: &App) -> bool {
-    crate::sticky_store::state(cx).desktop_hidden
-}
-
-pub fn forget_card_handle(doc_id: &str, cx: &mut App) {
-    if cx.has_global::<DesktopStickyHandles>() {
-        cx.global_mut::<DesktopStickyHandles>().0.remove(doc_id);
-    }
-}
-
-fn close_card_window(doc_id: &str, cx: &mut App) {
-    if !cx.has_global::<DesktopStickyHandles>() { return; }
-    if let Some(handle) = cx.global_mut::<DesktopStickyHandles>().0.remove(doc_id) {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
-    }
-}
-
-fn open_card_window(doc_id: String, focus: bool, cx: &mut App) {
-    if crate::devtools::scripted() || cfg!(target_family = "wasm") { return; }
-    if !cx.has_global::<DesktopStickyHandles>() {
-        cx.set_global(DesktopStickyHandles::default());
-    }
-    if let Some(handle) = cx.global::<DesktopStickyHandles>().0.get(&doc_id).copied() {
-        let ok = handle.update(cx, |_, window, cx| {
-            if focus {
-                window.activate_window();
-            }
-            cx.notify();
-        }).is_ok();
-        if ok {
-            if focus { cx.activate(true); }
-            return;
-        }
-        cx.global_mut::<DesktopStickyHandles>().0.remove(&doc_id);
-    }
-
-    let area = cx.primary_display()
-        .map(|d| d.visible_bounds())
-        .unwrap_or_else(|| Bounds { origin: point(px(0.), px(0.)), size: size(px(1440.), px(900.)) });
-    let (card_bounds, opacity, on_top, collapsed) = {
-        let st = crate::sticky_store::state(cx);
-        let rec = st.get_pinned(&doc_id).cloned().unwrap_or_default();
-        let bounds = match rec.bounds {
-            Some(b) => crate::sticky_store::clamp_card_bounds(b, area),
-            None => {
-                let b = crate::sticky_store::next_cascade_bounds(&st.pinned, area);
-                let did = doc_id.clone();
-                crate::sticky_store::mutate(cx, |s| {
-                    if let Some(p) = s.get_pinned_mut(&did) { p.bounds = Some(b); }
-                });
-                b
-            }
-        };
-        (bounds, rec.opacity, rec.on_top, rec.collapsed)
-    };
-    let win_bounds = crate::sticky_card::outer_window_bounds(card_bounds, collapsed);
-    let did = doc_id.clone();
-    let res = cx.open_window(WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(win_bounds)),
-        window_background: WindowBackgroundAppearance::Transparent,
-        kind: WindowKind::PopUp,
-        app_id: Some(crate::APP_ID.into()),
-        window_decorations: Some(WindowDecorations::Client),
-        titlebar: None,
-        is_resizable: false,
-        is_minimizable: false,
-        app_owns_titlebar_drag: true,
-        focus,
-        ..Default::default()
-    }, |window, cx| cx.new(|cx| crate::sticky_card::StickyCardView::new(did, card_bounds, opacity, on_top, collapsed, window, cx)));
-
-    if let Ok(handle) = res {
-        cx.global_mut::<DesktopStickyHandles>().0.insert(doc_id, handle);
-        if focus { cx.activate(true); }
-    }
-}
-
-/// Pin `doc_id` to the desktop and open its independent floating card window.
-pub fn pin_to_desktop(doc_id: String, cx: &mut App) {
-    let p = crate::settings::prefs();
-    let was_hidden = crate::sticky_store::state(cx).desktop_hidden;
-    crate::sticky_store::mutate(cx, |s| {
-        s.pin(doc_id.clone(), p.sticky_opacity, p.sticky_on_top);
-        s.desktop_hidden = false;
-    });
-    if was_hidden {
-        restore_pinned_stickies(cx);
-    }
-    open_card_window(doc_id, true, cx);
-    notify_workspaces(cx);
-    refresh(cx);
-}
-
-/// Unpin `doc_id` from the desktop (closes its floating window, keeps the file safely on disk).
-pub fn unpin_from_desktop(doc_id: &str, cx: &mut App) {
-    crate::sticky_store::mutate(cx, |s| { s.unpin(doc_id); });
-    close_card_window(doc_id, cx);
-    notify_workspaces(cx);
-    refresh(cx);
-}
-
-/// Toggle whether `doc_id` is pinned to the desktop; returns the new pinned state.
-pub fn toggle_pin_to_desktop(doc_id: String, cx: &mut App) -> bool {
-    if is_pinned_to_desktop(&doc_id, cx) {
-        unpin_from_desktop(&doc_id, cx);
-        false
-    } else {
-        pin_to_desktop(doc_id, cx);
-        true
-    }
-}
-
-/// Bring an already-pinned sticky window to front (opening it if temporarily hidden).
-pub fn focus_or_open_sticky(doc_id: String, cx: &mut App) {
-    if crate::sticky_store::state(cx).desktop_hidden {
-        set_desktop_stickies_hidden(false, cx);
-    }
-    open_card_window(doc_id, true, cx);
-}
-
-/// Temporarily hide or re-show all pinned desktop sticky windows without clearing the pinned list.
-pub fn set_desktop_stickies_hidden(hidden: bool, cx: &mut App) {
-    crate::sticky_store::mutate(cx, |s| s.desktop_hidden = hidden);
-    if hidden {
-        if let Some(ids) = cx.try_global::<DesktopStickyHandles>().map(|h| h.0.keys().cloned().collect::<Vec<_>>()) {
-            for id in ids {
-                close_card_window(&id, cx);
-            }
-        }
-    } else {
-        restore_pinned_stickies(cx);
-    }
-    notify_workspaces(cx);
-    refresh(cx);
-}
-
-/// Toggle temporary visibility of all pinned desktop sticky windows.
-pub fn toggle_desktop_stickies_visible(cx: &mut App) {
-    let st = crate::sticky_store::state(cx);
-    if st.pinned.is_empty() {
-        open_stickies_manager(cx);
-        return;
-    }
-    set_desktop_stickies_hidden(!st.desktop_hidden, cx);
-}
-
-/// Restore all pinned desktop sticky windows (no-op if `desktop_hidden` is true).
-pub fn restore_pinned_stickies(cx: &mut App) {
-    if crate::devtools::scripted() || cfg!(target_family = "wasm") { return; }
-    if let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() {
-        let entries = store.listed_rows();
-        crate::sticky_store::mutate(cx, |s| { s.prune_missing(&entries); });
-    }
-    let st = crate::sticky_store::state(cx);
-    if st.desktop_hidden { return; }
-    for p in st.pinned {
-        open_card_window(p.doc_id, false, cx);
-    }
-}
-
 /// Open or activate the main PawMD window and navigate straight to `View::Stickies`.
 pub fn open_stickies_manager(cx: &mut App) {
     let target = cx.windows().into_iter().find_map(|w| w.downcast::<crate::app::Workspace>());
@@ -1011,906 +125,809 @@ pub fn open_stickies_manager(cx: &mut App) {
     }
 }
 
+
+pub fn popup(d: &DisplayArea, rect: RectF, focus: bool) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(d.initial_bounds(rect)), display_id: Some(d.id()),
+        window_background: WindowBackgroundAppearance::Transparent, kind: WindowKind::PopUp,
+        app_id: Some(crate::APP_ID.into()), window_decorations: Some(WindowDecorations::Client),
+        titlebar: None, is_resizable: false, is_minimizable: false, app_owns_titlebar_drag: true, focus,
+        ..Default::default()
+    }
+}
+
+pub struct StickyNoteView {
+    display: DisplayArea,
+    layout: RailLayout,
+    dock: DockSide,
+    anchor: (f32, f32),
+    requested: Option<(DisplayId, RectF)>,
+    settling: Option<Task<()>>,
+    receipt: Option<String>,
+    receipt_timer: Option<Task<()>>,
+    focus: FocusHandle,
+    selection: usize,
+    _bounds: Subscription,
+}
+
+impl StickyNoteView {
+    fn new(display: DisplayArea, layout: RailLayout, dock: DockSide, anchor: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Self {
+        on_top::make_sticky_surface(window);
+        on_top::set_bounds_on_display(window, &display, layout.rect, cx);
+        on_top::set(window, settings::prefs().sticky_on_top);
+        let requested = Some((display.id(), layout.rect));
+        let bounds = cx.observe_window_bounds(window, |v, window, cx| {
+            let Some((display, rect)) = on_top::window_anchor_on_display(window, cx) else { return; };
+            if v.requested.is_some_and(|(id, r)| id == display.id() && r.near(rect)) { return; }
+            v.begin_settle(window, cx);
+        });
+        window.on_window_should_close(cx, |window, cx| {
+            let id = window.window_handle().window_id();
+            cx.defer(move |cx| {
+                if cx.try_global::<Runtime>().and_then(|r| r.rail).is_some_and(|h| window_id(h) == id) { hide_rail(cx); }
+            });
+            false
+        });
+        Self { display, layout, dock, anchor, requested, settling: None, receipt: None, receipt_timer: None,
+            focus: cx.focus_handle(), selection: 0, _bounds: bounds }
+    }
+
+    fn begin_settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settling.is_some() { return; }
+        cx.defer(|cx| dispatch(Event::DragStarted, cx));
+        self.settling = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(24)).await;
+                if !on_top::primary_mouse_down() { break; }
+            }
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.settle(window, cx);
+                cx.defer(|cx| dispatch(Event::DragEnded, cx));
+            });
+        }));
+    }
+
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settling = None;
+        let Some((d, current)) = on_top::window_anchor_on_display(window, cx) else { return };
+        let (dock, x, y) = scheduler::snap_after_drag(d.area, current);
+        self.display = d;
+        self.dock = dock;
+        self.anchor = (x, y);
+        let mut p = settings::prefs();
+        p.sticky_dock = dock.as_pref().into();
+        p.sticky_y = y;
+        p.sticky_bounds = Some(self.display.legacy_bounds(RectF { x, y, ..current }));
+        let _ = settings::save(&p);
+        sticky_store::mutate(cx, |s| s.rail_anchor = Some(self.display.anchor(RectF { x, y, ..current })));
+        self.apply_layout(window, cx);
+    }
+
+    fn apply_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (total, folded) = sticky_store::with_state(cx, |s| (s.pinned.len(), s.rail_folded));
+        let (w, h) = rail_dims(self.dock, total, folded);
+        self.layout = scheduler::rail_layout_sized(self.display.area, self.dock, self.anchor.1, self.anchor.0,
+            total, folded, w, h);
+        let next = self.layout.rect;
+        if !on_top::window_anchor_on_display(window, cx).is_some_and(|(d, rect)| d.id() == self.display.id() && rect.near(next)) {
+            self.requested = Some((self.display.id(), next));
+            on_top::set_bounds_on_display(window, &self.display, next, cx);
+        }
+        cx.notify();
+    }
+
+    fn placement(&self, target: &Target, cx: &App) -> (DisplayArea, RectF, f32) {
+        let first = cx.global::<Runtime>().scheduler.first_visible;
+        let index = match target {
+            Target::Master => 0,
+            Target::Note(id) => sticky_store::with_state(cx, |s| {
+                s.pinned.iter().position(|p| p.doc_id == id.as_ref())
+                    .and_then(|i| i.checked_sub(first)).filter(|i| *i < self.layout.visible_slots).map_or(0, |i| i + 1)
+            }),
+        };
+        let rail = self.layout.rect;
+        let rect = scheduler::preview_rect(self.display.area, rail, self.layout.slot(index), self.dock, 350., 404.);
+        let facing = if rect.x >= rail.x + rail.w { 1. } else { -1. };
+        (DisplayArea::new(self.display.display.clone()), rect, facing)
+    }
+}
+
+fn rail_dims(dock: DockSide, total: usize, folded: bool) -> (f32, f32) {
+    if folded && dock != DockSide::Float { (RETRACTED_W, RETRACTED_H) }
+    else if folded { (152., MASTER_H) }
+    else if total > 0 { (208., MASTER_H) }
+    else { (188., MASTER_H) }
+}
+
+/// Crisp, high-contrast floating surface background and rim border that stay legible over both white and dark desktop windows.
+pub fn surface_chrome(opacity_pct: u8) -> (Hsla, Hsla) {
+    let dark = crate::theme::dark();
+    let raw = f32::from(opacity_pct.clamp(55, 100)) / 100.;
+    let op = if raw >= 0.80 { 0.94 + (raw - 0.80) * 0.30 } else { raw };
+    let bg = if dark {
+        alpha(rgb(0x1E1D1B).into(), op.min(1.))
+    } else {
+        alpha(rgb(0xFCFBFA).into(), op.min(1.))
+    };
+    let rim = if dark {
+        alpha(rgb(0xFFFFFF).into(), 0.16)
+    } else {
+        alpha(rgb(0x18181B).into(), 0.15)
+    };
+    (bg, rim)
+}
+
+pub fn sticky_accent(doc_id: &str, dark: bool) -> (Hsla, Hsla) {
+    const PALETTE: [(u32, u32, u32); 6] = [
+        (0xE5B832, 0xFAF0C8, 0x2A2519),
+        (0x5B738C, 0xE6EDF5, 0x1E242B),
+        (0xC29B47, 0xF3E7CC, 0x28231A),
+        (0x3FB384, 0xDAF3E7, 0x1B2722),
+        (0xE26389, 0xFBE4EC, 0x2B1E23),
+        (0x8466E8, 0xEDE7FC, 0x221E2D),
+    ];
+    let hash = doc_id.bytes().fold(2166136261u32, |h, b| h.wrapping_mul(16777619) ^ u32::from(b));
+    let (bar, light_bg, dark_bg) = PALETTE[(hash as usize) % PALETTE.len()];
+    (rgb(bar).into(), rgb(if dark { dark_bg } else { light_bg }).into())
+}
+
+fn ensure_rail(cx: &mut App) -> bool {
+    init(cx);
+    if cx.global::<Runtime>().rail.is_some() { return true; }
+    if crate::devtools::scripted() || cfg!(target_family = "wasm") { return false; }
+    let p = settings::prefs();
+    let (n, folded, saved) = sticky_store::with_state(cx, |s| (s.pinned.len(), s.rail_folded, s.rail_anchor.clone()));
+    let Some(d) = on_top::resolve_display(cx, saved.as_ref(), p.sticky_bounds) else { return false };
+    let matched = saved.filter(|a| d.anchor(RectF::default()).display_uuid == a.display_uuid);
+    let (x, y) = matched.map(|a| (a.x, a.y)).unwrap_or_else(|| p.sticky_bounds.map_or((0., p.sticky_y), |b| d.legacy_local(b)));
+    let dock = DockSide::from_pref(&p.sticky_dock);
+    let (w, h) = rail_dims(dock, n, folded);
+    let layout = scheduler::rail_layout_sized(d.area, dock, y, x, n, folded, w, h);
+    match cx.open_window(popup(&d, layout.rect, false), |window, cx| cx.new(|cx| StickyNoteView::new(d, layout, dock, (x, y), window, cx))) {
+        Ok(h) => {
+            let rt = cx.global_mut::<Runtime>();
+            rt.rail = Some(h);
+            rt.scheduler.rail_instance = window_id(h).as_u64();
+            true
+        }
+        Err(e) => { report_error(&e.to_string(), cx); false }
+    }
+}
+
+pub fn toggle(cx: &mut App) {
+    if cx.try_global::<Runtime>().is_some_and(|r| r.rail.is_some()) { hide_rail(cx); }
+    else if ensure_rail(cx) { notify_workspace_views(cx); }
+}
+
+pub fn hide_rail(cx: &mut App) {
+    dispatch(Event::RailHidden, cx);
+    if let Some(h) = cx.global_mut::<Runtime>().rail.take() {
+        let _ = h.update(cx, |_, w, _| w.remove_window());
+        notify_workspace_views(cx);
+    }
+}
+
+pub fn open_overview(menu: bool, cx: &mut App) {
+    if !ensure_rail(cx) { return; }
+    dispatch(Event::OpenExplicit { target: Target::Master, held: true }, cx);
+    if let Some(h) = cx.global::<Runtime>().preview {
+        let _ = h.update(cx, |v, w, cx| {
+            if menu { v.open_menu(cx); }
+            w.activate_window();
+            v.focus(w, cx);
+        });
+    }
+}
+
+pub fn preview_event(instance: WindowId, event: Event, cx: &mut App) {
+    if cx.try_global::<Runtime>().and_then(|r| r.preview).is_some_and(|h| window_id(h) == instance) {
+        dispatch(event, cx);
+    }
+}
+
+pub fn dispatch(event: Event, cx: &mut App) {
+    init(cx);
+    let effects = scheduler::reduce(&mut cx.global_mut::<Runtime>().scheduler, event);
+    for effect in effects {
+        match effect {
+            Effect::ShowOrRetarget { target, held } => {
+                if !show_preview(target, held, cx) { dispatch(Event::EscapePressed, cx); }
+            }
+            Effect::DismissPreview => {
+                if let Some(h) = cx.global_mut::<Runtime>().preview.take() {
+                    let _ = h.update(cx, |_, w, _| w.remove_window());
+                }
+            }
+            Effect::ArmTimer { ticket, delay_ms } => {
+                let task = cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                    cx.update(|cx| dispatch(Event::TimerFired { ticket }, cx));
+                });
+                cx.global_mut::<Runtime>().timer = Some(task);
+            }
+            Effect::CancelTimer => { cx.global_mut::<Runtime>().timer = None; }
+            Effect::InvalidateRail => update_rail(cx),
+            Effect::InvalidatePreview => invalidate_preview(cx),
+        }
+    }
+}
+
+fn show_preview(target: Target, held: bool, cx: &mut App) -> bool {
+    if let Target::Note(id) = &target { sticky_content::ensure(id, cx); }
+    let Some(rail) = cx.global::<Runtime>().rail else { return false };
+    let Ok((d, rect, facing)) = rail.update(cx, |v, _, cx| v.placement(&target, cx)) else { return false };
+    if rect.w < 1. || rect.h < 1. { return false; }
+    cx.global_mut::<Runtime>().scheduler.toward_preview = facing;
+    if let Some(h) = cx.global::<Runtime>().preview {
+        if h.update(cx, |v, w, cx| v.retarget(target.clone(), held, &d, rect, w, cx)).is_ok() { return true; }
+        cx.global_mut::<Runtime>().preview = None;
+    }
+    match cx.open_window(popup(&d, rect, false), |w, cx| cx.new(|cx| CapsulePreviewView::new(target, held, &d, rect, w, cx))) {
+        Ok(h) => {
+            let rt = cx.global_mut::<Runtime>();
+            rt.preview = Some(h);
+            rt.scheduler.preview_instance = window_id(h).as_u64();
+            true
+        }
+        Err(e) => { report_error(&e.to_string(), cx); false }
+    }
+}
+
+pub fn invalidate_preview(cx: &mut App) {
+    if let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.preview) {
+        let held = matches!(cx.global::<Runtime>().scheduler.preview, PreviewState::Showing { held: true, .. });
+        let _ = h.update(cx, |v, w, cx| v.invalidate(held, w, cx));
+    }
+}
+
+fn update_rail(cx: &mut App) {
+    if let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.rail) {
+        if let Ok(visible) = h.update(cx, |v, w, cx| {
+            if v.settling.is_none() { v.apply_layout(w, cx); }
+            v.layout.visible_slots
+        }) {
+            let total = sticky_store::with_state(cx, |s| s.pinned.len());
+            let first = &mut cx.global_mut::<Runtime>().scheduler.first_visible;
+            *first = (*first).min(total.saturating_sub(visible));
+        }
+        if let PreviewState::Showing { target, held } = cx.global::<Runtime>().scheduler.preview.clone() {
+            show_preview(target, held, cx);
+        }
+    }
+}
+
+pub fn show_receipt(text: String, cx: &mut App) {
+    if let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.rail) {
+        let _ = h.update(cx, |v, _, cx| {
+            v.receipt = Some(text);
+            v.receipt_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(2600)).await;
+                let _ = this.update(cx, |v, cx| { v.receipt = None; cx.notify(); });
+            }));
+            cx.notify();
+        });
+    }
+}
+
+pub fn refresh_labels(cx: &mut App) {
+    if let Some(rt) = cx.try_global::<Runtime>() {
+        let rail = rt.rail;
+        let cards = rt.cards.values().copied().collect::<Vec<_>>();
+        if let Some(h) = rail { let _ = h.update(cx, |_, _, cx| cx.notify()); }
+        for h in cards { let _ = h.update(cx, |v, _, cx| v.invalidate(cx)); }
+        invalidate_preview(cx);
+    }
+}
+
+pub fn refresh_doc(id: &str, cx: &mut App) {
+    sticky_content::refresh_doc(id, cx);
+    let id = id.to_string();
+    cx.defer(move |cx| {
+        if let Some(rt) = cx.try_global::<Runtime>() {
+            if let Some(h) = rt.cards.get(&id).copied() { let _ = h.update(cx, |v, _, cx| v.invalidate(cx)); }
+            if let Some(h) = cx.global::<Runtime>().rail { let _ = h.update(cx, |_, _, cx| cx.notify()); }
+            invalidate_preview(cx);
+        }
+    });
+}
+
+pub fn refresh(cx: &mut App) {
+    if let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.rail) {
+        let p = settings::prefs();
+        let _ = h.update(cx, |v, w, cx| {
+            v.dock = DockSide::from_pref(&p.sticky_dock);
+            on_top::set(w, p.sticky_on_top);
+            cx.notify();
+        });
+        update_rail(cx);
+    }
+    if let Some(rt) = cx.try_global::<Runtime>() {
+        let cards = rt.cards.values().copied().collect::<Vec<_>>();
+        let preview = rt.preview;
+        for h in cards { let _ = h.update(cx, |v, _, cx| v.invalidate(cx)); }
+        if let Some(h) = preview { let _ = h.update(cx, |_, w, _| on_top::set(w, settings::prefs().sticky_on_top)); }
+    }
+    invalidate_preview(cx);
+}
+
+pub fn on_library_listed(cx: &mut App) {
+    init(cx);
+    if let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() {
+        if store.loading() { return; }
+        let ids = sticky_store::with_state(cx, |s| s.pinned.iter().map(|p| p.doc_id.clone()).collect::<Vec<_>>());
+        use fdl_core::vfs::PathExt;
+        let missing = store.listed(|groups| {
+            let listed: std::collections::HashSet<_> = groups.iter().flat_map(|(_, rows)| rows).map(|e| e.id.as_str()).collect();
+            ids.iter().filter(|id| !listed.contains(id.as_str())).collect::<Vec<_>>()
+        });
+        let mut deleted = std::collections::HashSet::new();
+        store.each(|s| {
+            if !s.top_dir().join(crate::store::INTERNAL).join("format.json").fs_is_file() { return; }
+            for id in &missing {
+                if s.confirmed_deleted(id) { deleted.insert(id.as_str()); }
+            }
+        });
+        for id in sticky_store::mutate(cx, |s| s.reconcile(true, |id| deleted.contains(id))) {
+            remove_runtime_pin(&id, cx);
+        }
+    }
+    sticky_content::listing_changed(cx);
+    for h in cx.global::<Runtime>().cards.values().copied().collect::<Vec<_>>() {
+        let _ = h.update(cx, |v, _, cx| v.invalidate(cx));
+    }
+    queue_changed(cx);
+}
+
+pub fn maybe_auto_open(cx: &mut App) {
+    init(cx);
+    if crate::devtools::scripted() || cfg!(target_family = "wasm") { return; }
+    sticky_store::mutate_in_memory(cx, |s| s.rail_folded = true);
+    let p = settings::prefs();
+    if (p.sticky_auto_open || sticky_store::with_state(cx, |s| !s.pinned.is_empty())) && ensure_rail(cx)
+        && p.sticky_auto_open && p.sticky_pinned && !p.sticky_collapsed
+    {
+        dispatch(Event::OpenExplicit { target: Target::Master, held: true }, cx);
+    }
+    restore_cards(cx);
+}
+
+pub fn is_pinned_to_desktop(id: &str, cx: &App) -> bool { sticky_store::with_state(cx, |s| s.is_pinned(id)) }
+pub fn desktop_stickies_hidden(cx: &App) -> bool { sticky_store::with_state(cx, |s| s.desktop_hidden) }
+pub fn rail_visible(cx: &App) -> bool { cx.try_global::<Runtime>().is_some_and(|r| r.rail.is_some()) }
+
+fn report_error(error: &str, cx: &mut App) {
+    log::error!("desktop stickies: {error}");
+    cx.global_mut::<Runtime>().error = Some(settings::diagnostic(error));
+    if let Some(h) = cx.global::<Runtime>().rail { let _ = h.update(cx, |_, _, cx| cx.notify()); }
+    invalidate_preview(cx);
+}
+
+pub fn error(cx: &App) -> Option<String> { cx.try_global::<Runtime>().and_then(|r| r.error.clone()) }
+
+fn open_card(id: &str, focus: bool, cx: &mut App) -> bool {
+    if crate::devtools::scripted() || cfg!(target_family = "wasm") { return true; }
+    if let Some(handle) = cx.global::<Runtime>().cards.get(id).copied() {
+        if handle.update(cx, |_, w, _| if focus { w.activate_window(); }).is_ok() {
+            if focus { cx.activate(true); }
+            return true;
+        }
+        cx.global_mut::<Runtime>().cards.remove(id);
+    }
+    let Some(pin) = sticky_store::with_state(cx, |s| s.get_pinned(id).cloned()) else { return false };
+    let Some(d) = on_top::resolve_display(cx, pin.anchor.as_ref(), pin.bounds) else {
+        report_error(tr("无法打开桌面便签", "Could not open desktop card"), cx);
+        return false;
+    };
+    let area = Bounds::new(point(px(0.), px(0.)), size(px(d.area.width), px(d.area.height)));
+    let [x, y, w, h] = if let Some(b) = pin.bounds {
+        let (x, y) = pin.anchor.filter(|a| d.anchor(RectF::default()).display_uuid == a.display_uuid)
+            .map(|a| (a.x, a.y)).unwrap_or_else(|| d.legacy_local(b));
+        sticky_store::clamp_card_bounds([x, y, b[2], b[3]], area)
+    } else {
+        sticky_store::with_state(cx, |s| sticky_store::next_cascade_bounds(&s.pinned[..s.pinned.iter().position(|p| p.doc_id == id).unwrap_or(0)], area))
+    };
+    let rect = RectF { x, y, w, h }.clamped(d.area);
+    let doc_id = id.to_string();
+    sticky_content::ensure(id, cx);
+    match cx.open_window(popup(&d, rect, focus), |w, cx| cx.new(|cx| StickyCardView::new(doc_id, &d, rect, pin.on_top, w, cx))) {
+        Ok(h) => {
+            let rt = cx.global_mut::<Runtime>();
+            rt.cards.insert(id.into(), h);
+            rt.error = None;
+            if focus { cx.activate(true); }
+            true
+        }
+        Err(e) => { report_error(&e.to_string(), cx); false }
+    }
+}
+
+fn close_card(id: &str, capture: bool, cx: &mut App) {
+    if let Some(h) = cx.global_mut::<Runtime>().cards.remove(id) {
+        let _ = h.update(cx, |v, w, cx| {
+            if capture { v.finish_geometry(w, cx); }
+            w.remove_window();
+        });
+    }
+}
+
+fn capture_placements(cx: &mut App) {
+    if let Some(rt) = cx.try_global::<Runtime>() {
+        for h in rt.cards.values().copied().collect::<Vec<_>>() {
+            let _ = h.update(cx, |v, w, cx| v.finish_geometry(w, cx));
+        }
+    }
+}
+
+pub fn pin_to_desktop(id: String, cx: &mut App) {
+    init(cx);
+    let p = settings::prefs();
+    sticky_store::mutate(cx, |s| {
+        if !s.is_pinned(&id) { s.pin(id.clone(), p.sticky_opacity, p.sticky_on_top).mode = StickyDisplayMode::Docked; }
+    });
+    sticky_content::ensure(&id, cx);
+    ensure_rail(cx);
+    if open_card(&id, true, cx) {
+        let was_hidden = desktop_stickies_hidden(cx);
+        sticky_store::mutate(cx, |s| {
+            if let Some(p) = s.get_pinned_mut(&id) { p.mode = StickyDisplayMode::PoppedOut; }
+            s.desktop_hidden = false;
+        });
+        if was_hidden { restore_cards(cx); }
+    }
+    queue_changed(cx);
+}
+
+fn queue_changed(cx: &mut App) {
+    update_rail(cx);
+    invalidate_preview(cx);
+    notify_workspace_views(cx);
+}
+
+fn notify_workspace_views(cx: &mut App) {
+    let windows = cx.windows().into_iter().filter_map(|h| h.downcast::<crate::app::Workspace>()).collect::<Vec<_>>();
+    for h in windows { let _ = h.update(cx, |_, _, cx| cx.notify()); }
+}
+
+pub fn focus_or_open_sticky(id: String, cx: &mut App) { pin_to_desktop(id, cx); }
+
+pub fn fold_card_instance(id: &str, instance: WindowId, cx: &mut App) {
+    if is_card_instance(id, instance, cx) { fold_card(id, cx); }
+}
+
+pub fn fold_card(id: &str, cx: &mut App) {
+    init(cx);
+    if !is_pinned_to_desktop(id, cx) || !ensure_rail(cx) { return; }
+    close_card(id, true, cx);
+    sticky_store::mutate(cx, |s| if let Some(p) = s.get_pinned_mut(id) { p.mode = StickyDisplayMode::Docked; });
+    let (folded, pos) = sticky_store::with_state(cx, |s| (s.rail_folded, s.pinned.iter().position(|p| p.doc_id == id).unwrap_or(0)));
+    if folded { show_receipt(tr("已收回胶囊", "Docked in capsule").into(), cx); }
+    else {
+        let rail = cx.global::<Runtime>().rail;
+        if let Some(h) = rail && let Ok(visible) = h.update(cx, |v, _, _| v.layout.visible_slots) {
+            let rt = cx.global_mut::<Runtime>();
+            let first = &mut rt.scheduler.first_visible;
+            if pos < *first { *first = pos; }
+            else if pos >= *first + visible { *first = (pos + 1).saturating_sub(visible); }
+        }
+    }
+    queue_changed(cx);
+}
+
+fn remove_runtime_pin(id: &str, cx: &mut App) {
+    close_card(id, false, cx);
+    sticky_content::evict(id, cx);
+    dispatch(Event::TargetRemoved(Target::Note(Arc::from(id))), cx);
+}
+
+pub fn unpin_from_desktop(id: &str, cx: &mut App) {
+    init(cx);
+    sticky_store::mutate(cx, |s| { s.unpin(id); });
+    remove_runtime_pin(id, cx);
+    queue_changed(cx);
+}
+
+pub fn toggle_pin_to_desktop(id: String, cx: &mut App) -> bool {
+    if is_pinned_to_desktop(&id, cx) { unpin_from_desktop(&id, cx); false }
+    else { pin_to_desktop(id, cx); true }
+}
+
+pub fn set_desktop_stickies_hidden(hidden: bool, cx: &mut App) {
+    init(cx);
+    if hidden {
+        for id in cx.global::<Runtime>().cards.keys().cloned().collect::<Vec<_>>() { close_card(&id, true, cx); }
+    }
+    sticky_store::mutate(cx, |s| s.desktop_hidden = hidden);
+    if !hidden { restore_cards(cx); }
+    queue_changed(cx);
+}
+
+pub fn toggle_desktop_stickies_visible(cx: &mut App) { set_desktop_stickies_hidden(!desktop_stickies_hidden(cx), cx); }
+
+fn restore_cards(cx: &mut App) {
+    let pins = sticky_store::with_state(cx, |s| s.pinned.clone());
+    for p in &pins { sticky_content::ensure(&p.doc_id, cx); }
+    if !desktop_stickies_hidden(cx) {
+        for p in pins.into_iter().filter(|p| p.mode == StickyDisplayMode::PoppedOut) { open_card(&p.doc_id, false, cx); }
+    }
+}
+
+fn toggle_queue(cx: &mut App) {
+    let folded = sticky_store::mutate(cx, |s| { s.rail_folded = !s.rail_folded; s.rail_folded });
+    dispatch(Event::QueueToggled { folded }, cx);
+}
+
+#[derive(Clone, Copy)]
+pub enum SlotState { OnDesktop, Hidden, Docked }
+
+impl SlotState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OnDesktop => tr("已在桌面", "On desktop"),
+            Self::Hidden => tr("桌面已隐藏", "Desktop card hidden"),
+            Self::Docked => tr("已收回胶囊", "Docked in capsule"),
+        }
+    }
+    fn glyph(self) -> &'static str {
+        match self { Self::OnDesktop => "layer-front", Self::Hidden => "minus", Self::Docked => "pin" }
+    }
+}
+
+pub fn slot_state(mode: StickyDisplayMode, hidden: bool) -> SlotState {
+    match mode {
+        StickyDisplayMode::Docked => SlotState::Docked,
+        StickyDisplayMode::PoppedOut if hidden => SlotState::Hidden,
+        StickyDisplayMode::PoppedOut => SlotState::OnDesktop,
+    }
+}
+
+pub fn slot_row(id: impl Into<ElementId>, doc_id: &str, title: String, _snippet: &str, deadline: Option<i64>, pending: usize, state: SlotState, selected: bool) -> Stateful<Div> {
+    let dark = crate::theme::dark();
+    let (accent, _) = sticky_accent(doc_id, dark);
+    let urgent_dot = match deadline {
+        Some(t) if t < crate::time::now_ms() as i64 => Some(color::destructive()),
+        Some(_) => Some(rgb(0xF5C528).into()),
+        None => None,
+    };
+    div().id(id).w_full().h(px(SLOT_H)).px(px(6.)).py(px(3.)).flex_none().flex().items_center().cursor_pointer()
+        .child(
+            div().w_full().h_full().px(px(7.)).rounded(px(8.)).flex().items_center().gap(px(7.))
+                .text_size(px(12.5)).when(selected, |d| d.bg(color::accent_hover())).hover(|d| d.bg(color::accent_hover()))
+                .child(div().w(px(3.)).h(px(14.)).flex_none().rounded_full().bg(accent))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .children(urgent_dot.map(|c| div().size(px(5.)).flex_none().rounded_full().bg(c)))
+                .when(pending > 0, |d| d.child(count_badge(pending)))
+                .child(icon(state.glyph(), 11.5, color::muted_foreground())),
+        )
+}
+
+fn count_badge(count: usize) -> Div {
+    div().flex_none().px(px(5.)).py(px(1.)).rounded_full().bg(color::muted())
+        .text_size(px(10.)).font_weight(FontWeight::MEDIUM).text_color(color::muted_foreground()).child(count.to_string())
+}
+
+pub fn retracted_pill(id: impl Into<ElementId>, urgent: bool, active: bool, receipt: bool) -> Stateful<Div> {
+    let dark = crate::theme::dark();
+    let body = if dark { rgb(0x23201E) } else { rgb(0x2C2724) };
+    let glow = if receipt { rgb(0x22C55E) }
+        else if urgent { rgb(0xEF5350) }
+        else if active { rgb(0xF5C528) }
+        else { rgb(0x8A837A) };
+    div().id(id).w(px(RETRACTED_W)).h(px(RETRACTED_H)).rounded_full().overflow_hidden()
+        .bg(body).border_1().border_color(alpha(rgb(0xFFFFFF).into(), 0.16))
+        .flex().flex_col().items_center().justify_center().cursor_pointer()
+        .child(div().w(px(10.)).h(px(22.)).rounded_full().bg(glow))
+}
+
+pub fn master_face(label: String, tasks: usize, folded_notes: usize, urgent: bool, receipt: bool) -> Stateful<Div> {
+    let dot: Hsla = if receipt { rgb(0x22C55E).into() } else if urgent { rgb(0xEF5350).into() }
+        else if tasks > 0 { rgb(0xF5C528).into() } else { color::muted_foreground() };
+    div().id("capsule-master-face").min_w_0().flex_1().h(px(28.)).px(px(6.)).rounded(px(8.))
+        .flex().items_center().gap(px(5.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM)
+        .cursor_pointer().hover(|d| d.bg(color::accent_hover()))
+        .child(div().w(px(5.)).h(px(11.)).flex_none().rounded_full().bg(dot))
+        .when(!label.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().child(label)))
+        .when(tasks > 0, |d| d.child(count_badge(tasks)))
+        .when(folded_notes > 0, |d| d.child(div().flex().flex_none().items_center().gap(px(2.))
+            .child(icon("sticky-note", 10., color::muted_foreground())).child(count_badge(folded_notes))))
+}
+
+fn hover_surface(
+    element: Stateful<Div>, target: Target, instance: u64, cx: &Context<StickyNoteView>,
+) -> Stateful<Div> {
+    let moving = target.clone();
+    element.on_hover(cx.listener(move |_, enter: &bool, window, cx| {
+        let p = window.mouse_position();
+        let target = target.clone();
+        let event = if *enter { Event::RailSlotEnter { target, instance, pointer_x: p.x.into(), pointer_y: p.y.into() } }
+            else { Event::RailSlotLeave { target, instance } };
+        cx.defer(move |cx| dispatch(event, cx));
+    })).on_mouse_move(cx.listener(move |_, ev: &MouseMoveEvent, _, cx| {
+        let event = Event::RailSlotMove { target: moving.clone(), instance, pointer_x: ev.position.x.into(), pointer_y: ev.position.y.into() };
+        cx.defer(move |cx| dispatch(event, cx));
+    }))
+}
+
 impl Render for StickyNoteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now_ms = crate::time::now_ms() as i64;
-        let dark = crate::theme::dark();
-        let all = reminder_service::all_items(cx);
-        let surface_alpha = (f32::from(self.opacity) / 100.).clamp(0.55, 1.);
-
-        let outer_pad = |d: Div, expanded: bool| -> Div {
-            let d = d.pt(px(GUTTER_TOP)).pb(px(GUTTER_BOT));
-            match (self.dock, expanded) {
-                (DockSide::Right, false) => d.pl(px(GUTTER_X)).pr(px(0.)).justify_end(),
-                (DockSide::Right, true) => d.pl(px(GUTTER_X)).pr(px(CARD_EDGE_GAP)).justify_end(),
-                (DockSide::Left, false) => d.pl(px(0.)).pr(px(GUTTER_X)).justify_start(),
-                (DockSide::Left, true) => d.pl(px(CARD_EDGE_GAP)).pr(px(GUTTER_X)).justify_start(),
-                (DockSide::Float, _) => d.px(px(GUTTER_X)).justify_center(),
-            }
-        };
-
-        if !self.is_expanded() {
-            let (tone, summary, count, quiet_bookmark, inner_w) =
-                capsule_summary(&all, self.dock, self.receipt.as_ref().map(|r| r.0.as_str()), now_ms);
-            let pill = render_capsule_pill("st-pill-face", self.dock, tone, &summary, count, quiet_bookmark, inner_w, surface_alpha)
-                .on_hover(cx.listener(|v, hovered: &bool, window, cx| v.on_hover_changed(*hovered, window, cx)))
-                .on_click(cx.listener(|v, _, window, cx| v.expand_and_pin(window, cx)));
-
-            return outer_pad(div().size_full().flex().items_start(), false)
-                .font_family(crate::theme::ui_family())
-                .child(pill)
-                .into_any_element();
+        let p = settings::prefs();
+        let rt = cx.global::<Runtime>();
+        let instance = window.window_handle().window_id().as_u64();
+        let first = rt.scheduler.first_visible;
+        let master = sticky_content::master(cx);
+        let earliest = master.pending.first().and_then(|t| t.reminder);
+        let (label, urgent) = if let Some(receipt) = self.receipt.clone() { (receipt, false) }
+            else if let Some(error) = rt.error.as_ref() { (error.clone(), true) }
+            else if let Some(r) = earliest { compact_time_label(r.expire, r.whole_day, crate::time::now_ms() as i64) }
+            else if master.pending.is_empty() { (String::new(), false) }
+            else { (tr("待办", "Todos").into(), false) };
+        let (total, folded, hidden, pins) = sticky_store::with_state(cx, |s| (
+            s.pinned.len(), s.rail_folded, s.desktop_hidden,
+            s.pinned.iter().skip(first).take(self.layout.visible_slots).map(|p| (p.doc_id.clone(), p.mode)).collect::<Vec<_>>(),
+        ));
+        let retracted = folded && self.dock != DockSide::Float;
+        let op = f32::from(p.sticky_opacity.clamp(55, 100)) / 100.;
+        if retracted {
+            let dark = crate::theme::dark();
+            let body: Hsla = if dark { rgb(0x23201E).into() } else { rgb(0x2C2724).into() };
+            let glow: Hsla = if self.receipt.is_some() { rgb(0x22C55E).into() }
+                else if urgent { rgb(0xEF5350).into() }
+                else if !master.pending.is_empty() || total > 0 { rgb(0xF5C528).into() }
+                else { rgb(0x8A837A).into() };
+            let drag = div().id("capsule-mini-grip").w_full().h(px(16.)).flex_none().flex().items_center().justify_center().gap(px(2.))
+                .cursor_move()
+                .child(div().size(px(2.)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.32)))
+                .child(div().size(px(2.)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.32)));
+            let drag = if cfg!(target_os = "windows") {
+                drag.title_bar().on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, w, cx| v.begin_settle(w, cx)))
+            } else {
+                drag.on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| {
+                    if ev.click_count == 1 { v.begin_settle(w, cx); w.start_window_move(); }
+                }))
+            };
+            let core = div().id("capsule-mini-face").w_full().flex_1().flex().items_center().justify_center().pb(px(5.)).cursor_pointer()
+                .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.defer(|cx| open_overview(true, cx))))
+                .on_click(cx.listener(|v, _, w, cx| { v.selection = 0; v.focus.focus(w, cx); cx.defer(toggle_queue); }))
+                .child(div().w(px(10.)).h(px(22.)).rounded_full().bg(glow));
+            let core = hover_surface(core, Target::Master, instance, cx);
+            return div().id("capsule-rail").size_full().rounded_full().overflow_hidden()
+                .bg(alpha(body, op.max(0.88))).border_1().border_color(alpha(rgb(0xFFFFFF).into(), 0.16))
+                .flex().flex_col().items_center().track_focus(&self.focus)
+                .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "enter" if ev.keystroke.modifiers.shift => cx.defer(|cx| open_overview(false, cx)),
+                        "enter" => cx.defer(toggle_queue),
+                        "escape" => cx.defer(|cx| dispatch(Event::EscapePressed, cx)),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(drag)
+                .child(core);
         }
 
-        // Expanded working card (332 × 396px, R+4 = 16px, affectUI 0.5pt ring + soft drop shadow)
-        let active_items = filter_items(&all, TodoFilter::All, now_ms);
-        let done_items = filter_items(&all, TodoFilter::Done, now_ms);
-        let active_count = active_items.len();
-        let done_count = done_items.len();
-        let sticky_state = crate::sticky_store::state(cx);
-        let pinned_count = sticky_state.pinned.len();
-        let stickies_hidden = sticky_state.desktop_hidden;
-        let is_todos = self.mode == Mode::Todos;
-
-        // Compact Vega Segmented Control (outer 10px, inner 7px; elevated active thumb in dark mode per 偏差 C)
-        let seg_track_bg: Hsla = rgb(if dark { 0x1e1e1e } else { 0xf2f2f0 }).into();
-        let seg_active_bg: Hsla = rgb(if dark { 0x3a3a3a } else { 0xffffff }).into();
-        let seg_tab = |id: &'static str, label: &'static str, badge: Option<usize>, active: bool, mode: Mode| {
-            div()
-                .id(id)
-                .h(px(24.))
-                .px(px(9.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(if active { color::foreground() } else { color::muted_foreground() })
-                .when(active, |d| d.bg(seg_active_bg).shadow(shadow::frame()))
-                .when(!active, |d| d.hover(|s| s.text_color(color::foreground())))
-                .child(label)
-                .when_some(badge, |d, n| {
-                    d.child(div().text_size(px(11.5)).text_color(color::muted_foreground()).child(n.to_string()))
-                })
-                .on_click(cx.listener(move |v, _, window, cx| v.set_mode(mode, window, cx)))
-        };
-
-        let fold_icon = if self.dock == DockSide::Left { "chevron-left" } else { "chevron-right" };
-        let pin_tip = if self.pinned {
-            tr("已钉住常驻（点击切为悬停自动收起）", "Pinned open (click for hover auto-collapse)")
+        let dark = crate::theme::dark();
+        let (surface_bg, surface_rim) = surface_chrome(p.sticky_opacity);
+        let grip_col = if dark { alpha(rgb(0xFFFFFF).into(), 0.24) } else { alpha(rgb(0x18181B).into(), 0.22) };
+        let header_tint = if dark { alpha(rgb(0xFFFFFF).into(), 0.04) } else { alpha(rgb(0x18181B).into(), 0.03) };
+        let grip = div().id("capsule-grip").w(px(12.)).h_full().flex_none().flex().items_center().justify_center()
+            .cursor_move()
+            .child(div().w(px(2.5)).h(px(14.)).rounded_full().bg(grip_col));
+        let grip = if cfg!(target_os = "windows") {
+            grip.title_bar().on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, w, cx| v.begin_settle(w, cx)))
         } else {
-            tr("钉住展开（关闭后指针移开自动缩回贴边）", "Pin open (auto-collapses when pointer leaves)")
+            grip.on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| {
+                if ev.click_count == 1 { v.begin_settle(w, cx); w.start_window_move(); }
+            }))
         };
-
-        let header = div()
-            .h(px(44.))
-            .px(px(10.))
-            .pt(px(4.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(30.))
-                    .p(px(3.))
-                    .rounded(px(10.))
-                    .bg(seg_track_bg)
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(seg_tab("st-tab-todos", tr("待办", "Todos"), Some(active_count), is_todos, Mode::Todos))
-                    .child(seg_tab("st-tab-note", tr("便签", "Stickies"), (pinned_count > 0).then_some(pinned_count), !is_todos, Mode::Note)),
-            )
-            // Quiet drag strip: clean at rest, native window drag anywhere in center
-            .child(div().flex_1().min_w(px(16.)).h(px(28.)).title_bar())
-            .child(
-                div()
-                    .flex_none()
-                    .no_drag()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(
-                        Button::ghost("st-pin")
-                            .sized(ButtonSize::Tool)
-                            .icon(if self.pinned { "pin-filled" } else { "pin" })
-                            .selected(self.pinned)
-                            .tip(pin_tip, None)
-                            .on_click(cx.listener(|v, _, window, cx| v.toggle_pin(window, cx))),
-                    )
-                    .child(
-                        Button::ghost("st-fold")
-                            .sized(ButtonSize::Tool)
-                            .icon(fold_icon)
-                            .tip(tr("收起为贴边胶囊", "Collapse to edge capsule"), None)
-                            .on_click(cx.listener(|v, _, window, cx| v.fold_to_capsule(window, cx))),
-                    )
-                    .child(
-                        Button::ghost("st-more")
-                            .sized(ButtonSize::Tool)
-                            .icon("ellipsis")
-                            .selected(self.menu_open)
-                            .tip(tr("透明度与停靠位置", "Opacity & dock position"), None)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.menu_open = !v.menu_open;
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        // Elevated More Popover Menu (steps UP to #333333 in dark mode per DESIGN_SYSTEM.md 偏差 C)
-        let more_menu = self.menu_open.then(|| {
-            let menu_bg: Hsla = rgb(if dark { 0x333333 } else { 0xffffff }).into();
-            let op_track_bg: Hsla = rgb(if dark { 0x262626 } else { 0xf2f2f0 }).into();
-            let op_active_bg: Hsla = rgb(if dark { 0x474747 } else { 0xffffff }).into();
-            let op_btn = |val: u8, id: &'static str| {
-                let on = match val {
-                    100 => self.opacity >= 95,
-                    90 => (85..=94).contains(&self.opacity),
-                    80 => (72..=84).contains(&self.opacity),
-                    _ => self.opacity < 72,
-                };
-                div()
-                    .id(id)
-                    .flex_1()
-                    .h(px(24.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .text_color(if on { color::foreground() } else { color::muted_foreground() })
-                    .when(on, |d| d.bg(op_active_bg).shadow(shadow::frame()))
-                    .child(format!("{val}%"))
-                    .on_click(cx.listener(move |v, _, window, cx| v.set_opacity(val, window, cx)))
-            };
-
-            div()
-                .id("st-more-popover")
-                .absolute()
-                .top(px(42.))
-                .right(px(8.))
-                .w(px(216.))
-                .p(px(4.))
-                .rounded(px(10.))
-                .bg(menu_bg)
-                .shadow(shadow::popover())
-                .occlude()
-                .flex()
-                .flex_col()
-                .child(MenuLabel::new(tr("窗口不透明度", "Window opacity")))
-                .child(
-                    div()
-                        .mx(px(4.))
-                        .mb(px(4.))
-                        .h(px(28.))
-                        .p(px(2.))
-                        .rounded(px(8.))
-                        .bg(op_track_bg)
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(op_btn(100, "st-op-100"))
-                        .child(op_btn(90, "st-op-90"))
-                        .child(op_btn(80, "st-op-80"))
-                        .child(op_btn(65, "st-op-65")),
-                )
-                .child(MenuSeparator::new())
-                .child(
-                    MenuItem::new("st-dock-r")
-                        .label(tr("贴靠屏幕右侧", "Dock to right edge"))
-                        .checked(self.dock == DockSide::Right)
-                        .on_click(cx.listener(|v, _, window, cx| v.set_dock(DockSide::Right, window, cx))),
-                )
-                .child(
-                    MenuItem::new("st-dock-l")
-                        .label(tr("贴靠屏幕左侧", "Dock to left edge"))
-                        .checked(self.dock == DockSide::Left)
-                        .on_click(cx.listener(|v, _, window, cx| v.set_dock(DockSide::Left, window, cx))),
-                )
-                .child(
-                    MenuItem::new("st-dock-f")
-                        .label(tr("脱离边缘自由悬浮", "Float freely"))
-                        .checked(self.dock == DockSide::Float)
-                        .on_click(cx.listener(|v, _, window, cx| v.set_dock(DockSide::Float, window, cx))),
-                )
-                .child(MenuSeparator::new())
-                .when(pinned_count > 0, |d| {
-                    d.child(
-                        MenuItem::new("st-toggle-cards")
-                            .icon(if stickies_hidden { "eye" } else { "eye-open" })
-                            .label(if stickies_hidden { tr("显示全部桌面便签", "Show all desktop stickies") } else { tr("暂时隐藏全部桌面便签", "Hide all desktop stickies") })
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.menu_open = false;
-                                cx.defer(move |cx| set_desktop_stickies_hidden(!stickies_hidden, cx));
-                            })),
-                    )
-                })
-                .child(
-                    MenuItem::new("st-open-mgr")
-                        .icon("sticky-note")
-                        .label(tr("打开便签管理页", "Open Stickies Manager"))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.menu_open = false;
-                            cx.defer(open_stickies_manager);
-                        })),
-                )
-                .child(MenuSeparator::new())
-                .child(
-                    MenuItem::new("st-ontop")
-                        .icon("layer-front")
-                        .label(tr("始终保持在最前", "Always on top"))
-                        .checked(self.on_top)
-                        .on_click(cx.listener(|v, _, window, cx| v.toggle_on_top(window, cx))),
-                )
-                .child(
-                    MenuItem::new("st-hide")
-                        .label(tr("隐藏桌面便签", "Hide sticky capsule"))
-                        .shortcut(crate::shortcuts::pretty(&crate::shortcuts::sticky_key()))
-                        .on_click(cx.listener(|v, _, window, cx| {
-                            v.save_prefs(window);
-                            cx.defer(|cx| {
-                                if cx.has_global::<StickyHandle>()
-                                    && let Some(h) = cx.global_mut::<StickyHandle>().0.take()
-                                {
-                                    let _ = h.update(cx, |_, window, _| window.remove_window());
-                                }
-                            });
-                        })),
-                )
+        let face = master_face(label, master.pending.len(), if folded { total } else { 0 }, urgent, self.receipt.is_some())
+            .on_click(cx.listener(|v, _, w, cx| { v.selection = 0; v.focus.focus(w, cx); cx.defer(toggle_queue); }));
+        let face = hover_surface(face, Target::Master, instance, cx);
+        let fold_icon = match self.dock {
+            DockSide::Right => "chevron-right",
+            DockSide::Left => "chevron-left",
+            DockSide::Float => if folded { "chevron-down" } else { "minus" },
+        };
+        let visible = self.layout.visible_slots;
+        let pager = self.layout.pager.then(|| {
+            let paging = |delta| cx.listener(move |_, _, _, cx| cx.defer(move |cx| dispatch(Event::ScrollSlots { delta, total, max_visible: visible }, cx)));
+            div().h(px(PAGER_H)).border_t_1().border_color(color::border()).px(px(6.)).flex_none().flex().items_center().justify_between()
+                .child(Button::ghost("rail-prev").sized(ButtonSize::Xs).label("↑").disabled(first == 0).on_click(paging(-1)))
+                .child(div().text_size(px(11.)).text_color(color::muted_foreground()).child(format!("+{}", total.saturating_sub(visible))))
+                .child(Button::ghost("rail-next").sized(ButtonSize::Xs).label("↓").disabled(first + visible >= total).on_click(paging(1)))
         });
-
-        let body: AnyElement = if is_todos {
-            let focused = self.input.read(cx).is_focused(window);
-            let has_text = !self.input.read(cx).text.trim().is_empty();
-            let (rose_bg, rose_fg) = chip::colors(4);
-
-            let mut list = div().flex().flex_col().gap(px(2.)).px(px(8.)).pt(px(2.)).pb(px(10.));
-            if active_items.is_empty() && (!self.show_done || done_items.is_empty()) {
-                list = list.child(
-                    div()
-                        .py(px(40.))
-                        .px(px(20.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .rounded_full()
-                                .bg(color::muted())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("check", 16., color::muted_foreground())),
-                        )
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(tr("待办已全部完成", "All tasks completed")))
-                        .child(
-                            div()
-                                .max_w(px(236.))
-                                .text_center()
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(color::muted_foreground())
-                                .child(tr("收起后缩为 42px 边缘静默窄签，新提醒到点再自动亮起", "Collapses into a quiet 42px edge bookmark until the next reminder")),
-                        ),
-                );
-            } else {
-                let render_row = |ix: usize, it: TodoReminderItem, is_done_section: bool, cx: &mut Context<Self>| -> Stateful<Div> {
-                    let doc_id = it.doc_id.clone();
-                    let block_ref = it.block_ref.clone();
-                    let doc_jump = doc_id.clone();
-                    let ref_jump = block_ref.clone();
-                    let doc_snz = doc_id.clone();
-                    let ref_snz = block_ref.clone();
-                    let doc_del = doc_id.clone();
-                    let ref_del = block_ref.clone();
-                    let done = it.done;
-                    let is_todo = it.is_todo;
-                    let text = if it.text.is_empty() { tr("（无内容）", "(Empty)").to_string() } else { it.text.clone() };
-                    let time_el = (!done).then_some(it.reminder).flatten().map(|r| {
-                        let (label, overdue) = compact_time_label(r.expire, r.whole_day, now_ms);
-                        if overdue {
-                            div()
-                                .flex_none()
-                                .h(px(20.))
-                                .px(px(7.))
-                                .rounded_full()
-                                .bg(rose_bg)
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rose_fg)
-                                .child(label)
-                                .into_any_element()
-                        } else {
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(px(12.))
-                                .text_color(color::muted_foreground())
-                                .child("·")
-                                .child(label)
-                                .into_any_element()
-                        }
-                    });
-                    let row_key = if is_done_section { 10000 + ix } else { ix };
-                    let group_name = SharedString::from(format!("st-row-{row_key}"));
-
-                    div()
-                        .id(("st-row", row_key))
-                        .group(group_name.clone())
-                        .px(px(8.))
-                        .py(px(7.))
-                        .rounded(px(8.))
-                        .flex()
-                        .items_start()
-                        .gap(px(9.))
-                        .hover(|s| s.bg(color::accent_hover()))
-                        .child(if is_todo {
-                            let d_chk = doc_id.clone();
-                            let r_chk = block_ref.clone();
-                            div()
-                                .id(("st-chk", row_key))
-                                .pt(px(2.))
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let d = d_chk.clone();
-                                    let r = r_chk.clone();
-                                    let next_done = !done;
-                                    if let Ok(res) = reminder_service::toggle_todo(&d, &r, next_done, cx)
-                                        && res.done
-                                    {
-                                        v.trigger_undo(tr("已勾完", "Done"), UndoAction::CheckTodo { doc_id: d, block_ref: res.new_ref }, window, cx);
-                                    }
-                                }))
-                                .child(Checkbox::new(done))
-                                .into_any_element()
-                        } else {
-                            div().pt(px(2.)).child(icon("ft-date", 14., color::muted_foreground())).into_any_element()
-                        })
-                        .child(
-                            div()
-                                .id(("st-main", row_key))
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    let d = doc_jump.clone();
-                                    let r = ref_jump.clone();
-                                    cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .line_height(px(19.))
-                                        .text_color(if done { color::muted_foreground() } else { color::foreground() })
-                                        .when(done, |d| d.line_through())
-                                        .child(text),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(div().max_w(px(148.)).truncate().text_size(px(12.)).text_color(color::muted_foreground()).child(it.doc_title.clone()))
-                                        .children(time_el),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .invisible()
-                                .group_hover(group_name, |s| s.visible())
-                                .when(!done, |d| {
-                                    d.child(
-                                        Button::outline(("st-1h", row_key))
-                                            .sized(ButtonSize::Xs)
-                                            .label("+1h")
-                                            .tip(tr("推迟 1 小时", "Snooze 1 hour"), None)
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                let d = doc_snz.clone();
-                                                let r = ref_snz.clone();
-                                                let base = it.reminder.map_or(now_ms, |rem| rem.expire.max(now_ms));
-                                                let t = base + HOUR_MS;
-                                                cx.defer(move |cx| {
-                                                    let rem = tasks::make_reminder(t, false, None, None);
-                                                    let _ = reminder_service::set_item_reminder(&d, &r, Some(rem), cx);
-                                                });
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::ghost(("st-del", row_key))
-                                        .sized(ButtonSize::Xs)
-                                        .icon("x")
-                                        .tip(tr("删除此条", "Delete"), None)
-                                        .on_click(cx.listener(move |v, _, window, cx| {
-                                            let d = doc_del.clone();
-                                            let r = ref_del.clone();
-                                            if let Ok(removed) = reminder_service::delete_todo(&d, &r, cx) {
-                                                v.trigger_undo(tr("已删除", "Deleted"), UndoAction::DeleteTodo { doc_id: d, block: removed }, window, cx);
-                                            }
-                                        })),
-                                ),
-                        )
-                };
-
-                for (ix, it) in active_items.into_iter().enumerate() {
-                    list = list.child(render_row(ix, it, false, cx));
+        let key_pins = pins.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let slots = pins.into_iter().enumerate().map(|(ix, (id, mode))| {
+            let cache = sticky_content::card(&id, cx);
+            let (title, snippet, deadline, pending) = cache.as_ref().map_or_else(|| (tr("文档暂不可用", "Document unavailable").into(), "", None, 0),
+                |c| (c.title.clone(), c.snippet.as_str(), c.deadline.map(|d| d.expire), c.pending));
+            let state = slot_state(mode, hidden);
+            let row = slot_row(("capsule-slot", first + ix), &id, title, snippet, deadline, pending, state,
+                self.selection == ix + 1 && self.focus.is_focused(window));
+            let row = hover_surface(row, Target::Note(Arc::from(id.as_str())), instance, cx);
+            row.on_click(cx.listener(move |_, _, _, cx| { let id = id.clone(); cx.defer(move |cx| focus_or_open_sticky(id, cx)); }))
+        }).collect::<Vec<_>>();
+        div().id("capsule-rail").size_full().flex().flex_col().overflow_hidden().relative()
+            .when(folded, |d| d.rounded_full())
+            .when(!folded && self.dock == DockSide::Right, |d| d.rounded_l(px(14.)))
+            .when(!folded && self.dock == DockSide::Left, |d| d.rounded_r(px(14.)))
+            .when(!folded && self.dock == DockSide::Float, |d| d.rounded(px(14.)))
+            .border_1().border_color(surface_rim)
+            .bg(surface_bg)
+            .text_color(color::foreground()).font_family(crate::theme::ui_family()).track_focus(&self.focus)
+            .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, _, cx| {
+                match ev.keystroke.key.as_str() {
+                    "up" if v.selection == 1 && first > 0 => cx.defer(move |cx| dispatch(Event::ScrollSlots { delta: -1, total, max_visible: visible }, cx)),
+                    "up" => v.selection = v.selection.saturating_sub(1),
+                    "down" if v.selection >= visible && first + visible < total && !folded =>
+                        cx.defer(move |cx| dispatch(Event::ScrollSlots { delta: 1, total, max_visible: visible }, cx)),
+                    "down" => v.selection = (v.selection + 1).min(visible),
+                    "enter" if v.selection == 0 && ev.keystroke.modifiers.shift => cx.defer(|cx| open_overview(false, cx)),
+                    "enter" if v.selection == 0 => cx.defer(toggle_queue),
+                    "enter" => if let Some(id) = key_pins.get(v.selection - 1).cloned() { cx.defer(move |cx| focus_or_open_sticky(id, cx)); },
+                    "escape" => cx.defer(|cx| dispatch(Event::EscapePressed, cx)),
+                    _ => return,
                 }
-                if self.show_done && !done_items.is_empty() {
-                    list = list.child(
-                        div()
-                            .px(px(8.))
-                            .pt(px(8.))
-                            .pb(px(4.))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color::muted_foreground())
-                            .child(tr("已完成事项", "Completed")),
-                    );
-                    for (ix, it) in done_items.into_iter().enumerate() {
-                        list = list.child(render_row(ix, it, true, cx));
-                    }
-                }
-            }
-
-            let scope_label = format!("{} {} {done_count}", if self.show_done { "▾" } else { "▸" }, tr("已完成", "Done"));
-            let undo_view = self.undo.as_ref().and_then(|(lbl, act, _)| {
-                matches!(act, UndoAction::CheckTodo { .. } | UndoAction::DeleteTodo { .. }).then(|| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(px(12.))
-                        .text_color(color::muted_foreground())
-                        .child(lbl.clone())
-                        .child(
-                            Button::secondary("st-undo-todo")
-                                .sized(ButtonSize::Xs)
-                                .label(tr("撤销", "Undo"))
-                                .on_click(cx.listener(|v, _, _, cx| v.run_undo(cx))),
-                        )
-                })
-            });
-            let op_hint = (self.opacity < 100 && undo_view.is_none()).then(|| {
-                div().text_size(px(12.)).text_color(color::muted_foreground()).child(format!("{}%", self.opacity))
-            });
-
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    div().px(px(10.)).pt(px(4.)).pb(px(6.)).flex_none().child(
-                        Field::new("st-todo-field")
-                            .sized(FieldSize::Sm)
-                            .focused(focused)
-                            .pr(px(4.))
-                            .child(div().flex_1().min_w_0().child(self.input.clone()))
-                            .child(
-                                Button::primary("st-todo-add")
-                                    .sized(ButtonSize::Xs)
-                                    .disabled(!has_text)
-                                    .label(tr("添加", "Add"))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        let f = v.input.clone();
-                                        v.submit_todo(&f, cx);
-                                    })),
-                            ),
-                    ),
-                )
-                .child(
-                    div()
-                        .id("st-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .child(list)
-                        .child(crate::design::scroll::bar("st-scroll", &self.scroll, 0.)),
-                )
-                .child(Separator::new())
-                .child(
-                    div()
-                        .h(px(34.))
-                        .px(px(10.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            Button::ghost("st-scope-done")
-                                .sized(ButtonSize::Xs)
-                                .label(scope_label)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.show_done = !v.show_done;
-                                    if v.show_done {
-                                        v.scroll.scroll_to_bottom();
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .children(undo_view)
-                        .children(op_hint),
-                )
-                .into_any_element()
-        } else {
-            let focused = self.note_input.read(cx).is_focused(window);
-            let has_text = !self.note_input.read(cx).text.trim().is_empty();
-            let default_label = crate::sticky_store::default_sticky_label(cx);
-            let entries = cx
-                .try_global::<crate::shared_store::SharedStore>()
-                .map(|s| s.listed_rows())
-                .unwrap_or_default();
-
-            let mut list = div().flex().flex_col().gap(px(4.)).px(px(10.)).pt(px(4.)).pb(px(10.));
-            if sticky_state.pinned.is_empty() {
-                list = list.child(
-                    div()
-                        .py(px(28.))
-                        .px(px(14.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .rounded_full()
-                                .bg(color::muted())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("sticky-note", 16., color::muted_foreground())),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color::foreground())
-                                .child(tr("桌面上还没有贴出便签", "No stickies pinned to desktop")),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(236.))
-                                .text_center()
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(color::muted_foreground())
-                                .child(tr("可在主窗「便签」页勾选要贴到桌面的便签，或直接新建一张贴出。", "Pin any note from the Stickies view, or create a new desktop sticky below.")),
-                        )
-                        .child(
-                            Button::outline("st-new-sticky-empty")
-                                .sized(ButtonSize::Xs)
-                                .icon("plus")
-                                .label(tr("新建并贴到桌面", "New Desktop Sticky"))
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.defer(|cx| {
-                                        if let Ok(id) = crate::sticky_store::create_sticky_note(None, None, cx) {
-                                            pin_to_desktop(id, cx);
-                                        }
-                                    });
-                                })),
-                        ),
-                );
-            } else {
-                for (ix, pin_rec) in sticky_state.pinned.iter().enumerate() {
-                    let doc_id = pin_rec.doc_id.clone();
-                    let entry = entries.iter().find(|e| e.id == doc_id && e.meta.folder.is_none());
-                    let title = entry
-                        .map(|e| fdl_core::model::display_title(&e.title))
-                        .unwrap_or_else(|| tr("未命名便签", "Untitled Sticky").to_string());
-                    let source = entry.and_then(|e| crate::sticky_store::external_source_label(&entries, e, &sticky_state.folder_id));
-                    let snippet = entry
-                        .map(|e| e.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string())
-                        .unwrap_or_default();
-                    let is_def = sticky_state.default_doc_id == doc_id;
-                    let group_name = SharedString::from(format!("st-pin-{ix}"));
-                    let id_focus = doc_id.clone();
-                    let id_open = doc_id.clone();
-                    let id_unpin = doc_id.clone();
-
-                    list = list.child(
-                        div()
-                            .id(("st-pin-row", ix))
-                            .group(group_name.clone())
-                            .px(px(9.))
-                            .py(px(7.))
-                            .rounded(px(8.))
-                            .bg(color::accent_hover())
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .id(("st-pin-main", ix))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        let id = id_focus.clone();
-                                        cx.defer(move |cx| focus_or_open_sticky(id, cx));
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(color::foreground()).child(title))
-                                            .when(is_def, |d| {
-                                                let (sky_bg, sky_fg) = chip::colors(8);
-                                                d.child(div().flex_none().px(px(5.)).h(px(16.)).rounded(px(4.)).bg(sky_bg).flex().items_center().text_size(px(10.)).text_color(sky_fg).child(tr("默认", "Default")))
-                                            }),
-                                    )
-                                    .when(!snippet.is_empty() || source.is_some(), |d| {
-                                        let meta_line = match source {
-                                            Some(src) if !snippet.is_empty() => format!("{src} · {snippet}"),
-                                            Some(src) => src,
-                                            None => snippet,
-                                        };
-                                        d.child(div().truncate().text_size(px(11.5)).text_color(color::muted_foreground()).child(meta_line))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .invisible()
-                                    .group_hover(group_name, |s| s.visible())
-                                    .child(
-                                        Button::ghost(("st-pin-open", ix))
-                                            .sized(ButtonSize::Xs)
-                                            .icon("doc")
-                                            .tip(tr("在主窗中打开", "Open in PawMD"), None)
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                let id = id_open.clone();
-                                                cx.defer(move |cx| reminder_service::jump_to_item(id, String::new(), cx));
-                                            })),
-                                    )
-                                    .child(
-                                        Button::ghost(("st-pin-unpin", ix))
-                                            .sized(ButtonSize::Xs)
-                                            .icon("x")
-                                            .tip(tr("取消贴到桌面", "Unpin from desktop"), None)
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                let id = id_unpin.clone();
-                                                cx.defer(move |cx| unpin_from_desktop(&id, cx));
-                                            })),
-                                    ),
-                            ),
-                    );
-                }
-            }
-
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    div().px(px(10.)).pt(px(4.)).pb(px(6.)).flex_none().child(
-                        Field::new("st-note-field")
-                            .sized(FieldSize::Sm)
-                            .focused(focused)
-                            .pr(px(4.))
-                            .child(div().flex_1().min_w_0().child(self.note_input.clone()))
-                            .child(
-                                Button::primary("st-note-add")
-                                    .sized(ButtonSize::Xs)
-                                    .disabled(!has_text)
-                                    .label(tr("记录", "Add"))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        let f = v.note_input.clone();
-                                        v.submit_note(&f, cx);
-                                    })),
-                            ),
-                    ),
-                )
-                .child(
-                    div()
-                        .px(px(10.))
-                        .pb(px(4.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color::muted_foreground())
-                                .child(if stickies_hidden && pinned_count > 0 {
-                                    crate::localized_format!("已贴桌面 ({pinned_count} · 已隐藏)", "Pinned ({pinned_count} · hidden)")
-                                } else {
-                                    crate::localized_format!("已贴桌面 ({pinned_count})", "Pinned on desktop ({pinned_count})")
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .when(pinned_count > 0, |d| {
-                                    d.child(
-                                        Button::ghost("st-hub-vis")
-                                            .sized(ButtonSize::Xs)
-                                            .label(if stickies_hidden { tr("显示全部", "Show all") } else { tr("隐藏全部", "Hide all") })
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.defer(move |cx| set_desktop_stickies_hidden(!stickies_hidden, cx));
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::outline("st-hub-new")
-                                        .sized(ButtonSize::Xs)
-                                        .icon("plus")
-                                        .tip(tr("新建便签并贴到桌面", "New desktop sticky"), None)
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.defer(|cx| {
-                                                if let Ok(id) = crate::sticky_store::create_sticky_note(None, None, cx) {
-                                                    pin_to_desktop(id, cx);
-                                                }
-                                            });
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("st-note-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.note_scroll)
-                        .child(list)
-                        .child(crate::design::scroll::bar("st-note-scroll", &self.note_scroll, 0.)),
-                )
-                .child(Separator::new())
-                .child(
-                    div()
-                        .h(px(34.))
-                        .px(px(10.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(color::muted_foreground())
-                                .child(crate::localized_format!("速记 → {default_label}", "Quick → {default_label}")),
-                        )
-                        .child(
-                            Button::ghost("st-open-mgr-foot")
-                                .sized(ButtonSize::Xs)
-                                .label(tr("管理便签 ↗", "Manage ↗"))
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.defer(open_stickies_manager);
-                                })),
-                        ),
-                )
-                .into_any_element()
-        };
-
-        let card = div()
-            .id("st-card-face")
-            .relative()
-            .w(px(CARD_W))
-            .h(px(CARD_H))
-            .rounded(px(16.))
-            .bg(alpha(color::popover(), surface_alpha))
-            .shadow(shadow::popover())
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .text_color(color::foreground())
-            .on_hover(cx.listener(|v, hovered: &bool, window, cx| v.on_hover_changed(*hovered, window, cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| {
-                if v.menu_open {
-                    v.menu_open = false;
-                    cx.notify();
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .on_scroll(cx.listener(move |_, ev: &ScrollEvent, _, cx| {
+                if folded || visible == 0 || total <= visible { return; }
+                let y = ev.delta.pixel_delta(px(SLOT_H)).y;
+                if y != px(0.) {
+                    let delta = if y < px(0.) { 1 } else { -1 };
+                    cx.defer(move |cx| dispatch(Event::ScrollSlots { delta, total, max_visible: visible }, cx));
+                    cx.stop_propagation();
                 }
             }))
-            .child(header)
-            .child(body)
-            .children(more_menu);
-
-        outer_pad(div().size_full().flex().items_start(), true)
-            .font_family(crate::theme::ui_family())
-            .child(card)
-            .into_any_element()
+            .child(div().id("capsule-master").h(px(MASTER_H)).px(px(6.)).flex_none().flex().items_center().gap(px(2.))
+                .when(!slots.is_empty(), |d| d.bg(header_tint).border_b_1().border_color(color::border()))
+                .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.defer(|cx| open_overview(true, cx))))
+                .child(grip)
+                .child(face)
+                .child(Button::ghost("capsule-fold-btn").sized(ButtonSize::Xs).icon(fold_icon)
+                    .on_click(cx.listener(|_, _, _, cx| cx.defer(toggle_queue))))
+                .child(Button::ghost("capsule-more").sized(ButtonSize::Xs).icon("ellipsis")
+                    .on_click(cx.listener(|_, _, _, cx| cx.defer(|cx| open_overview(true, cx))))))
+            .children(slots).children(pager)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CARD_EDGE_GAP, CARD_W, DockSide, GUTTER_X, MINUTE_MS, PillTone, QUIET_BOOKMARK_W, capsule_summary, compute_window_bounds};
-    use fdl_core::model::{InlineReminder, TodoReminderItem};
-    use gpui::{Bounds, point, px, size};
+    use super::{Runtime, SlotState, StickyCardView, slot_state, window_id};
+    use crate::sticky_store::{StickyDesktopState, StickyDisplayMode};
+    use gpui::{WindowHandle, WindowId};
 
-    fn sample_item(text: &str, expire: Option<i64>, done: bool) -> TodoReminderItem {
-        TodoReminderItem {
-            top: "t".into(),
-            doc_id: "d".into(),
-            doc_title: "清单".into(),
-            block_ref: "#1~aaaa".into(),
-            text: text.into(),
-            is_todo: true,
-            done,
-            reminder: expire.map(|e| InlineReminder { expire: e, notify: e, should_notify: true, whole_day: false, repeat: None }),
-        }
+    #[test]
+    fn late_close_cannot_remove_replacement_for_same_note() {
+        let mut rt = Runtime::default();
+        let old = WindowId::from(1_u64);
+        let replacement = WindowId::from(2_u64);
+        rt.cards.insert("a".into(), WindowHandle::<StickyCardView>::new(old));
+        rt.cards.insert("a".into(), WindowHandle::new(replacement));
+        rt.closed(old);
+        assert_eq!(window_id(rt.cards["a"]), replacement);
+        rt.closed(replacement);
+        assert!(rt.cards.is_empty());
     }
 
     #[test]
-    fn capsule_summary_picks_earliest_quiet_bookmark_and_receipt() {
-        let now = crate::time::local_to_unix(2026, 12, 6, 14, 20) * 1000;
-        let overdue = now - 40 * MINUTE_MS;
-        let later = now + 40 * MINUTE_MS;
-
-        // Clear docked -> quiet 42px bookmark
-        let (tone, _, count, quiet, w) = capsule_summary(&[], DockSide::Right, None, now);
-        assert!(tone == PillTone::Clear && count == 0 && quiet && (w - QUIET_BOOKMARK_W).abs() < 0.1);
-
-        // Overdue wins over later upcoming item
-        let items = vec![
-            sample_item("稍后", Some(later), false),
-            sample_item("逾期项", Some(overdue), false),
-        ];
-        let (tone, _, count, quiet, w) = capsule_summary(&items, DockSide::Left, None, now);
-        assert!(tone == PillTone::Overdue && count == 2 && !quiet && w >= 140.);
-
-        // Transient receipt overrides pending summary
-        let (tone, label, count, quiet, _) = capsule_summary(&items, DockSide::Right, Some("已记待办 · 18:30"), now);
-        assert!(tone == PillTone::Receipt && label == "已记待办 · 18:30" && count == 2 && !quiet);
-    }
-
-    #[test]
-    fn compute_window_bounds_anchors_flush_to_screen_edges() {
-        let area = Bounds { origin: point(px(0.), px(0.)), size: size(px(1920.), px(1040.)) };
-        let r = compute_window_bounds(DockSide::Right, false, 116., 120., None, area);
-        assert_eq!(f32::from(r.right()), 1920.);
-        assert_eq!(f32::from(r.size.width), 116. + GUTTER_X);
-
-        let l = compute_window_bounds(DockSide::Left, false, 142., 120., None, area);
-        assert_eq!(f32::from(l.origin.x), 0.);
-        assert_eq!(f32::from(l.size.width), 142. + GUTTER_X);
-
-        let exp = compute_window_bounds(DockSide::Right, true, 116., 120., None, area);
-        assert_eq!(f32::from(exp.right()), 1920.);
-        assert_eq!(f32::from(exp.size.width), CARD_W + GUTTER_X + CARD_EDGE_GAP);
+    fn folding_and_hiding_keep_membership_and_order_until_unpin() {
+        let mut state = StickyDesktopState::default();
+        state.pin("a".into(), 94, true);
+        state.pin("b".into(), 80, false);
+        let a = state.pin("a".into(), 70, false);
+        a.mode = StickyDisplayMode::Docked;
+        a.set_placement([-200., 60., 310., 360.], None);
+        state.desktop_hidden = true;
+        assert!(matches!(slot_state(state.pinned[0].mode, true), SlotState::Docked));
+        assert!(matches!(slot_state(state.pinned[1].mode, true), SlotState::Hidden));
+        state.desktop_hidden = false;
+        let a = state.pin("a".into(), 70, false);
+        a.mode = StickyDisplayMode::PoppedOut;
+        assert_eq!((a.opacity, a.bounds.unwrap()[2]), (94, 310.));
+        assert_eq!(state.pinned.iter().map(|p| p.doc_id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(state.unpin("a"));
+        assert_eq!(state.pinned[0].doc_id, "b");
     }
 }

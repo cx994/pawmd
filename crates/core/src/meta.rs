@@ -381,6 +381,10 @@ impl Merged {
             .filter_map(|(id, f)| Some((id.clone(), f.get("trashed").map(|w| &w.v).filter(|v| !v.is_null())?.clone()))).collect()
     }
 
+    pub(crate) fn has_tombstone(&self, id: &str) -> bool {
+        self.items.get(id).and_then(tomb).is_some()
+    }
+
     /// The pages deleted outside the app (`gone` their tombstone) since
     /// `since` (a stamp), by the path each was at (its `from`); the latest
     /// for a path. Not one in the 回收站.

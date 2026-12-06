@@ -268,13 +268,13 @@ pub struct Preferences {
     /// Remembered sticky note window bounds `[x, y, w, h]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_bounds: Option<[f32; 4]>,
-    /// Whether the sticky note is collapsed to its compact edge capsule.
+    /// Whether the Master preview was explicitly closed.
     #[serde(default)]
     pub sticky_collapsed: bool,
     /// Sticky note dock side: `"right"`, `"left"`, or `"float"`.
     #[serde(default = "default_sticky_dock")]
     pub sticky_dock: String,
-    /// Whether the expanded sticky note stays open when the pointer leaves.
+    /// Whether the Master preview was explicitly pinned.
     #[serde(default)]
     pub sticky_pinned: bool,
     /// Remembered vertical offset along the screen edge (`px`).
@@ -1948,21 +1948,21 @@ impl Workspace {
                         }, cx),
                     ).into_any_element()),
                 ].into_iter().flatten().collect()))
-                .child(group("group-sticky", Some(tr("桌面便签与速记框", "Desktop Sticky Capsule & Quick Capture")), vec![
+                .child(group("group-sticky", Some(tr("桌面便签与贴边胶囊", "Desktop Stickies & Edge Capsule")), vec![
                     row(
-                        tr("桌面贴边便签胶囊", "Edge-docking sticky capsule"),
-                        desc(tr("贴靠屏幕边缘收起为轻量胶囊，悬停或点击展开今日待办与已贴桌面便签总控；也可以通过托盘菜单或全局快捷键切换。", "Edge-docked capsule that expands on hover or click for today’s todos and desktop stickies control.")),
+                        tr("贴边胶囊与全局速记框", "Edge Capsule & Quick Capture"),
+                        desc(tr("悬停预览，点击胶囊展开或收起便签队列。托盘菜单和全局快捷键可单独显示或隐藏胶囊。", "Hover to preview, or click the capsule to fold or expand the note queue. Toggle the capsule from the tray or global shortcut.")),
                         div().flex().items_center().gap(px(8.))
                             .child(
                                 crate::design::Button::outline("pref-sticky-toggle")
                                     .sized(crate::design::ButtonSize::Sm)
-                                    .label(tr("显示 / 隐藏胶囊", "Toggle Capsule"))
+                                    .label(if crate::sticky_note::rail_visible(cx) { tr("隐藏贴边胶囊", "Hide edge capsule") } else { tr("显示贴边胶囊", "Show edge capsule") })
                                     .on_click(cx.listener(|_, _, _, cx| cx.defer(crate::sticky_note::toggle))),
                             )
                             .child(
                                 crate::design::Button::outline("pref-capture-toggle")
                                     .sized(crate::design::ButtonSize::Sm)
-                                    .label(tr("底部速记框", "Quick Capture"))
+                                    .label(tr("全局速记框", "Quick Capture"))
                                     .on_click(cx.listener(|_, _, _, cx| cx.defer(crate::quick_capture::toggle))),
                             ),
                     ).into_any_element(),
@@ -1984,8 +1984,8 @@ impl Workspace {
                             ),
                     ).into_any_element(),
                     row(
-                        tr("默认停靠位置", "Default dock edge"),
-                        desc(tr("选择桌面便签收起时贴靠屏幕右侧、左侧，或自由悬浮在桌面。", "Choose whether the sticky capsule docks to the right edge, left edge, or floats freely.")),
+                        tr("胶囊默认停靠位置", "Capsule default dock edge"),
+                        desc(tr("选择将胶囊停靠在屏幕左侧、右侧，或自由悬浮。", "Choose whether the edge capsule docks to the right edge, left edge, or floats freely.")),
                         segmented(
                             "pref-sticky-dock",
                             &[tr("贴靠右侧", "Right"), tr("贴靠左侧", "Left"), tr("自由悬浮", "Float")],
@@ -1999,8 +1999,8 @@ impl Workspace {
                         ),
                     ).into_any_element(),
                     row(
-                        tr("便签透明度", "Sticky opacity"),
-                        desc(tr("调节桌面便签胶囊与展开卡片的表面不透明度。", "Adjust the floating sticky capsule and card surface opacity.")),
+                        tr("默认不透明度", "Default opacity"),
+                        desc(tr("调节贴边胶囊与新贴出桌面便签卡片的表面不透明度。", "Adjust surface opacity for the edge capsule and newly pinned desktop stickies.")),
                         segmented("pref-sticky-opacity", &["65%", "80%", "90%", "100%"], opacity_sel, |w, i, cx| {
                             let v = [65u8, 80, 90, 100][i];
                             w.set_pref(|p| p.sticky_opacity = v, cx);
@@ -2008,16 +2008,16 @@ impl Workspace {
                         }, cx),
                     ).into_any_element(),
                     row(
-                        tr("默认置顶显示", "Keep sticky note on top"),
-                        desc(tr("使桌面便签悬浮在其他应用窗口之上。", "Keep the sticky note above other windows.")),
+                        tr("默认窗口置顶", "Keep on top by default"),
+                        desc(tr("使贴边胶囊与新贴出的桌面便签悬浮在其他应用窗口之上。", "Keep the edge capsule and newly pinned desktop stickies above other windows.")),
                         switch("pref-sticky-ontop", p.sticky_on_top).on_click(cx.listener(|w, _, _, cx| {
                             w.set_pref(|p| p.sticky_on_top = !p.sticky_on_top, cx);
                             cx.defer(crate::sticky_note::refresh);
                         })),
                     ).into_any_element(),
                     row(
-                        tr("启动时自动打开桌面便签", "Open sticky note on launch"),
-                        desc(tr("启动 PawMD 时自动恢复桌面悬浮便签窗口。", "Automatically show the floating sticky note when PawMD starts.")),
+                        tr("启动时自动显示贴边胶囊", "Show edge capsule on launch"),
+                        desc(tr("启动 PawMD 时自动显示屏幕边缘的贴边胶囊（已贴桌面的便签会自动恢复）。", "Automatically show the edge capsule when PawMD starts (pinned desktop stickies always restore).")),
                         switch("pref-sticky-auto", p.sticky_auto_open).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.sticky_auto_open = !p.sticky_auto_open, cx))),
                     ).into_any_element(),
                 ]))

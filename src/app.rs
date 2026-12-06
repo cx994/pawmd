@@ -247,6 +247,8 @@ pub fn bind_keys(cx: &mut App) {
     // Ctrl+Shift+D there (written cmd-shift-d, mapped by `pc_binding`): Ctrl+Alt reads as AltGr on Windows (#290).
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([KeyBinding::new("cmd-shift-d", ToggleDarkMode, None)]);
+    #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+    cx.bind_keys([KeyBinding::new("ctrl-w", CloseWindow, Some("StickyCard"))]);
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -1036,6 +1038,7 @@ impl Workspace {
             self.entries.set(self.store.listed_rows());
             self.sort();
             cx.defer(crate::settings::top_switched);
+            cx.defer(crate::sticky_note::on_library_listed);
         }
         // back: listed as a folder just opened is (here when quick, else in the background)
         for k in &back {
@@ -1059,6 +1062,7 @@ impl Workspace {
             let _ = this.update(cx, |w, cx| {
                 let _s = crate::devtools::span("relist-adopt");
                 let entries = w.store.end_relist(done);
+                cx.defer(crate::sticky_note::on_library_listed);
                 // Not mid-rename: the row under the field would be rebuilt; the next look brings it.
                 if w.rename.is_some() || w.move_dlg.is_some() { return }
                 w.entries.set(entries);
@@ -1556,7 +1560,7 @@ impl Workspace {
                 if !stayed.is_empty() { w.store.put_back(stayed); w.tops_changed(cx); }
                 if !taken.is_empty() { w.file_change_took_tops(token, taken); }
                 w.sync_sub_pages(cx);
-                crate::sticky_note::refresh(cx);
+                cx.defer(crate::sticky_note::on_library_listed);
                 let mut errors = done.errors;
                 errors.extend(listed.warnings.iter().map(|s| crate::settings::diagnostic(s)));
                 if errors.is_empty() { w.show_toast(crate::settings::text("删除成功"), cx); }
@@ -1615,7 +1619,7 @@ impl Workspace {
         if view == View::Stickies {
             cx.defer(|cx| {
                 let _ = crate::sticky_store::ensure_sticky_folder(cx);
-                crate::sticky_note::refresh(cx);
+                cx.defer(crate::sticky_note::on_library_listed);
             });
         }
         self.view = view;
@@ -1890,8 +1894,15 @@ impl Workspace {
             }
         }
         for ed in crate::table::note_editors(id, None) { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
+        self.store.update_listed(id, |e| {
+            e.title = core.doc.title.text.clone();
+            e.body = core.doc.plain_text().into();
+            e.reminders = core.doc.reminders();
+            e.tasks = core.doc.tasks_and_reminders();
+            e.links = core.doc.doc_links();
+        });
         crate::reminder_service::poke(cx);
-        crate::sticky_note::refresh(cx);
+        crate::sticky_note::refresh_doc(id, cx);
     }
 
     /// Write the open document to disk if it has unsaved changes. False when
@@ -1923,10 +1934,21 @@ impl Workspace {
             Ok((meta, name_due)) => {
                 // The file's name follows the new title off this thread (links to it are rewritten, a 正文's folder moves).
                 if name_due { self.queue_tree_write(crate::tree_writes::TreeWrite::Rename(crate::tree_writes::PendingRename { id: id.clone(), title: title.trim().to_string(), gesture: None }), cx); }
+                let body_arc: std::sync::Arc<str> = body.into();
+                self.store.update_listed(&id, |e| {
+                    e.title = title.clone();
+                    e.icon = icon.clone();
+                    e.body = body_arc.clone();
+                    e.reminders = reminders.clone();
+                    e.tasks = tasks.clone();
+                    e.links = links.clone();
+                    e.meta.rel = meta.rel.clone();
+                    e.meta.modified = meta.modified;
+                });
                 if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == id) {
                     e.title = title;
                     e.icon = icon;
-                    e.body = body.into();
+                    e.body = body_arc;
                     e.reminders = reminders;
                     e.tasks = tasks;
                     e.links = links;
@@ -1969,7 +1991,7 @@ impl Workspace {
                 self.unsaved = false;
                 self.sort();
                 crate::reminder_service::poke(cx);
-                crate::sticky_note::refresh(cx);
+                crate::sticky_note::refresh_doc(&id, cx);
             }
             Err(e) => self.status = SaveStatus::Failed(crate::localized_format!("保存失败：{}", "Could not save: {}", crate::settings::diagnostic(&e.to_string()))),
         }
@@ -2916,6 +2938,13 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
             }
             windows.push((handle, id));
         }
+        let conflict = &windows[0].1;
+        assert!(crate::sticky_store::append_line_to_doc(conflict, "must not be written", cx).is_err());
+        assert_eq!(store.load(conflict).unwrap().title.text, "disk-A");
+        windows[0].0.update(cx, |ws, _, cx| {
+            assert!(ws.unsaved);
+            assert_eq!(ws.editor.as_ref().unwrap().read(cx).core.doc.title.text, "local-A");
+        }).unwrap();
         quit(cx);
         for (handle, _) in &windows[..2] {
             handle.update(cx, |ws, _, _| assert!(ws.unsaved && matches!(ws.confirm, Some(Confirm::SaveFailed)))).unwrap();

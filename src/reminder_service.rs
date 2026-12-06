@@ -17,7 +17,7 @@ use std::time::Duration;
 const CATCHUP_WINDOW_MS: i64 = 7 * DAY_MS;
 
 /// Local-only persisted scheduler state (`quiet-md/reminder_state.json`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ReminderState {
     pub last_checked_ms: i64,
@@ -187,29 +187,32 @@ pub fn all_items_with_live(
     cx: &App,
 ) -> Vec<TodoReminderItem> {
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else { return vec![] };
-    let entries = store.listed_rows();
-    let mut out = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for e in &entries {
-        if e.meta.folder.is_some() || !seen_ids.insert(e.id.clone()) { continue; }
-        if let Some((id, ref title, ref tasks)) = extra && e.id == id {
-            for t in tasks {
-                out.push(TodoReminderItem {
-                    top: e.top.clone(),
-                    doc_id: e.id.clone(),
-                    doc_title: title.clone(),
-                    block_ref: t.block_ref.clone(),
-                    text: t.text.clone(),
-                    is_todo: t.is_todo,
-                    done: t.done,
-                    reminder: t.reminder,
-                });
+    store.listed(|groups| {
+        let mut out = Vec::new();
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        for (_, entries) in groups {
+            for e in entries {
+                if e.meta.folder.is_some() || !seen_ids.insert(e.id.as_str()) { continue; }
+                if let Some((id, ref title, ref tasks)) = extra && e.id == id {
+                    for t in tasks {
+                        out.push(TodoReminderItem {
+                            top: e.top.clone(),
+                            doc_id: e.id.clone(),
+                            doc_title: title.clone(),
+                            block_ref: t.block_ref.clone(),
+                            text: t.text.clone(),
+                            is_todo: t.is_todo,
+                            done: t.done,
+                            reminder: t.reminder,
+                        });
+                    }
+                } else {
+                    out.extend(e.todo_items());
+                }
             }
-        } else {
-            out.extend(e.todo_items());
         }
-    }
-    out
+        out
+    })
 }
 
 /// Collect all cross-document tasks & reminders from the store cache.
@@ -221,8 +224,7 @@ pub fn all_items(cx: &App) -> Vec<TodoReminderItem> {
 /// Collect all tasks & reminders for the background scheduler, safely overlaying
 /// any open `Workspace` windows via `update` (which skips windows on the stack).
 fn all_items_live(cx: &mut App) -> Vec<TodoReminderItem> {
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else { return vec![] };
-    let entries = store.listed_rows();
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else { return vec![] };
     let mut live: HashMap<String, (String, Vec<fdl_core::model::DocTask>)> = HashMap::new();
     for handle in cx.windows() {
         if let Some(ws) = handle.downcast::<crate::app::Workspace>()
@@ -235,28 +237,32 @@ fn all_items_live(cx: &mut App) -> Vec<TodoReminderItem> {
             live.insert(id, (title, tasks));
         }
     }
-    let mut out = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for e in &entries {
-        if e.meta.folder.is_some() || !seen_ids.insert(e.id.clone()) { continue; }
-        if let Some((title, tasks)) = live.get(&e.id) {
-            for t in tasks {
-                out.push(TodoReminderItem {
-                    top: e.top.clone(),
-                    doc_id: e.id.clone(),
-                    doc_title: title.clone(),
-                    block_ref: t.block_ref.clone(),
-                    text: t.text.clone(),
-                    is_todo: t.is_todo,
-                    done: t.done,
-                    reminder: t.reminder,
-                });
+    store.listed(|groups| {
+        let mut out = Vec::new();
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        for (_, entries) in groups {
+            for e in entries {
+                if e.meta.folder.is_some() || !seen_ids.insert(e.id.as_str()) { continue; }
+                if let Some((title, tasks)) = live.get(&e.id) {
+                    for t in tasks {
+                        out.push(TodoReminderItem {
+                            top: e.top.clone(),
+                            doc_id: e.id.clone(),
+                            doc_title: title.clone(),
+                            block_ref: t.block_ref.clone(),
+                            text: t.text.clone(),
+                            is_todo: t.is_todo,
+                            done: t.done,
+                            reminder: t.reminder,
+                        });
+                    }
+                } else {
+                    out.extend(e.todo_items());
+                }
             }
-        } else {
-            out.extend(e.todo_items());
         }
-    }
-    out
+        out
+    })
 }
 
 /// Current pending alerts for the strong reminder window.
@@ -356,7 +362,8 @@ pub fn init(cx: &mut App) {
     cx.set_global(ReminderService { state, pending: vec![], signal: signal.clone(), generation: 1 });
     if cfg!(target_family = "wasm") { return; }
 
-    // Background disk watcher for headless/tray residency so CLI/MCP writes trigger immediate recalculation.
+    // Background disk watcher for headless/tray residency so CLI/MCP writes trigger recalculation
+    // without hammering the UI thread while a Workspace window is already watching the library.
     let disk_sig = signal.clone();
     cx.spawn(async move |cx| {
         let mut watch = crate::disk_watch::Watch::default();
@@ -368,14 +375,18 @@ pub fn init(cx: &mut App) {
             });
             watch.follow(targets);
             watch.wait((!watch.covers()).then_some(Duration::from_secs(10)), cx.background_executor()).await;
-            cx.update(|cx| {
-                // If no workspace window is open to relist on disk change, refresh store entries directly.
+            cx.background_executor().timer(Duration::from_millis(450)).await;
+            let headless = cx.update(|cx| {
                 let has_ws = cx.windows().iter().any(|w| w.downcast::<crate::app::Workspace>().is_some());
                 if !has_ws && let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() {
                     let _ = store.list();
+                    crate::sticky_note::on_library_listed(cx);
                 }
+                !has_ws
             });
-            disk_sig.fire();
+            if headless {
+                disk_sig.fire();
+            }
         }
     }).detach();
 
@@ -401,9 +412,19 @@ fn tick(cx: &mut App) -> u64 {
     let (fired, active, next_wake) = {
         if !cx.has_global::<ReminderService>() { return 60_000; }
         let svc = cx.global_mut::<ReminderService>();
+        let prev_checked = svc.state.last_checked_ms;
+        let prev_ack = svc.state.acknowledged.clone();
+        let prev_snooze = svc.state.snoozed_until.clone();
+        let prev_nags = svc.state.nags.clone();
         let res = evaluate_due(&items, &mut svc.state, now_ms, prefs.reminder_nag_minutes, prefs.reminder_nag_max, dnd);
         svc.pending = res.1.clone();
-        save_state(&svc.state);
+        let state_changed = svc.state.acknowledged != prev_ack
+            || svc.state.snoozed_until != prev_snooze
+            || svc.state.nags != prev_nags
+            || now_ms.saturating_sub(prev_checked) >= 5 * MINUTE_MS;
+        if state_changed {
+            save_state(&svc.state);
+        }
         res
     };
 
@@ -428,6 +449,7 @@ fn tick(cx: &mut App) -> u64 {
         crate::reminder_alert::refresh(cx);
     }
 
+    crate::sticky_note::refresh_labels(cx);
     next_wake.map_or(60_000, |t| (t - now_ms).clamp(250, 60_000) as u64)
 }
 
@@ -459,7 +481,7 @@ fn sync_after_mutation(doc_id: &str, cx: &mut App) {
     }
     poke(cx);
     crate::reminder_alert::refresh(cx);
-    crate::sticky_note::refresh(cx);
+    crate::sticky_note::refresh_doc(doc_id, cx);
 }
 
 /// Complete (or toggle) a to-do item and write back to its `.md`/`.xml` file.
@@ -467,16 +489,7 @@ pub fn toggle_todo(doc_id: &str, block_ref: &str, done: bool, cx: &mut App) -> a
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
-    // Flush if any open window has unsaved changes for this doc so we don't overwrite them.
-    for handle in cx.windows() {
-        if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-            let _ = ws.update(cx, |w, _, cx| {
-                if w.unsaved && w.current.as_deref().is_some_and(|c| w.store.same_file(c, doc_id)) {
-                    w.flush(cx);
-                }
-            });
-        }
-    }
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let res = store.with(Some(doc_id), |s| tasks::store_set_todo_done(s, doc_id, block_ref, done))?;
     if done {
         let now_ms = crate::time::now_ms() as i64;
@@ -500,6 +513,7 @@ pub fn toggle_todo(doc_id: &str, block_ref: &str, done: bool, cx: &mut App) -> a
 
 /// Snooze a reminder to `target_ms` (unix ms), writing back to both state and document.
 pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) -> anyhow::Result<()> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
@@ -524,6 +538,7 @@ pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) 
 
 /// Set or replace a reminder on `(doc_id, block_ref)`.
 pub fn set_item_reminder(doc_id: &str, block_ref: &str, reminder: Option<InlineReminder>, cx: &mut App) -> anyhow::Result<String> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
@@ -531,6 +546,27 @@ pub fn set_item_reminder(doc_id: &str, block_ref: &str, reminder: Option<InlineR
     if cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
         svc.state.snoozed_until.remove(&item_key(doc_id, block_ref));
+        save_state(&svc.state);
+    }
+    sync_after_mutation(doc_id, cx);
+    Ok(new_ref)
+}
+
+/// Remove a specific reminder (matched by `target_expire`, or the first one) on `(doc_id, block_ref)`.
+pub fn clear_item_reminder(doc_id: &str, block_ref: &str, target_expire: Option<i64>, cx: &mut App) -> anyhow::Result<String> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let new_ref = store.with(Some(doc_id), |s| tasks::store_clear_reminder(s, doc_id, block_ref, target_expire))?;
+    if cx.has_global::<ReminderService>() {
+        let svc = cx.global_mut::<ReminderService>();
+        let ikey = item_key(doc_id, block_ref);
+        svc.state.snoozed_until.remove(&ikey);
+        let prefix = format!("{doc_id}|{block_ref}|");
+        let matching: Vec<String> = svc.pending.iter().filter(|a| a.key.starts_with(&prefix)).map(|a| a.key.clone()).collect();
+        for k in matching { svc.state.nags.remove(&k); }
+        svc.pending.retain(|a| !a.key.starts_with(&prefix));
         save_state(&svc.state);
     }
     sync_after_mutation(doc_id, cx);
@@ -614,28 +650,31 @@ pub fn quick_add_todo_opts(raw_text: &str, parse_time: bool, cx: &mut App) -> an
         (raw_text.to_string(), None)
     };
     let doc_id = ensure_inbox_doc(cx)?;
+    let new_ref = append_todo(&doc_id, &clean, rem, cx)?;
+    Ok((doc_id, new_ref))
+}
+
+pub fn append_todo_to_doc(doc_id: &str, text: &str, cx: &mut App) -> anyhow::Result<String> {
+    let (text, reminder) = tasks::extract_natural_reminder(text, crate::time::now_ms() as i64);
+    append_todo(doc_id, &text, reminder, cx)
+}
+
+fn append_todo(doc_id: &str, text: &str, reminder: Option<InlineReminder>, cx: &mut App) -> anyhow::Result<String> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
-    let new_ref = store.with(Some(&doc_id), |s| tasks::store_append_todo(s, &doc_id, &clean, rem))?;
-    sync_after_mutation(&doc_id, cx);
-    Ok((doc_id, new_ref))
+    let new_ref = store.with(Some(doc_id), |s| tasks::store_append_todo(s, doc_id, text, reminder))?;
+    sync_after_mutation(doc_id, cx);
+    Ok(new_ref)
 }
 
 /// Delete a to-do block from `(doc_id, block_ref)`, returning the removed `Block` for in-card Undo.
 pub fn delete_todo(doc_id: &str, block_ref: &str, cx: &mut App) -> anyhow::Result<fdl_core::model::Block> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
-    for handle in cx.windows() {
-        if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-            let _ = ws.update(cx, |w, _, cx| {
-                if w.unsaved && w.current.as_deref().is_some_and(|c| w.store.same_file(c, doc_id)) {
-                    w.flush(cx);
-                }
-            });
-        }
-    }
     let removed = store.with(Some(doc_id), |s| tasks::store_delete_block(s, doc_id, block_ref))?;
     let now_ms = crate::time::now_ms() as i64;
     if cx.has_global::<ReminderService>() {
@@ -657,6 +696,7 @@ pub fn delete_todo(doc_id: &str, block_ref: &str, cx: &mut App) -> anyhow::Resul
 
 /// Restore a previously deleted to-do block back into `doc_id`.
 pub fn restore_todo(doc_id: &str, block: fdl_core::model::Block, cx: &mut App) -> anyhow::Result<String> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };

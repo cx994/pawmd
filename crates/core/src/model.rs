@@ -1384,7 +1384,7 @@ impl Document {
                 .collect();
             if !is_todo && rs.is_empty() { continue; }
             let block_ref = crate::block_ref::pin(&it);
-            let text = crate::block_ref::text_of(it.block).trim().to_string();
+            let text = task_summary_text(it.block, is_todo);
             if rs.is_empty() {
                 out.push(DocTask { block_ref, text, is_todo, done, reminder: None });
             } else {
@@ -1467,6 +1467,36 @@ impl Document {
         });
         out
     }
+}
+
+fn format_inline_reminder(r: InlineReminder) -> String {
+    let (_, mo, d, h, mi) = crate::time::civil(r.expire.max(0) as u64 / 1000);
+    if r.whole_day { format!("{mo}月{d}日") } else { format!("{mo}月{d}日 {h:02}:{mi:02}") }
+}
+
+fn task_summary_text(block: &Block, is_todo: bool) -> String {
+    if !block.text.text.contains('\u{fffc}') {
+        return crate::block_ref::text_of(block).trim().to_string();
+    }
+    let spans: Vec<_> = block.text.spans().collect();
+    let mut out = String::new();
+    for (idx, (r, m)) in spans.iter().enumerate() {
+        if let Some(l) = m.inline.as_ref().and_then(Inline::doc_link) {
+            out.push_str(&l.title);
+        } else if let Some(rem) = m.inline.as_ref().and_then(Inline::reminder) {
+            let has_after = spans[idx + 1..].iter().any(|(nr, nm)| {
+                nm.inline.is_some() || !block.text.text[nr.clone()].trim().is_empty()
+            });
+            if has_after || !is_todo {
+                out.push_str(&format_inline_reminder(*rem));
+            }
+        } else {
+            let mut one = RichText::default();
+            one.push(&block.text.text[r.clone()], (*m).clone());
+            out.push_str(&one.plain_text());
+        }
+    }
+    out.trim().to_string()
 }
 
 #[cfg(test)]

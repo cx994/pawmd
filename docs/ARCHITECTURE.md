@@ -190,6 +190,12 @@ Whiteboard and history modules in core:
 | `catalogue.rs` / `find.rs` / `reading.rs` / `scrollbar.rs` / `caption.rs` | Contents, find/replace, reading mode and info line, scrollbar, code block names and image captions |
 | `vim.rs` | Vim 编辑模式 (off by default): keys into core's state machine, `j`/`k` by laid-out rows, Flash labels, the mode badge and which-key card |
 
+### Desktop stickies
+
+The pin queue is a local, ordered list. A note can be docked in the edge rail or popped out into its own desktop card. Hiding all cards keeps their modes and placements; folding a card only changes its mode. A missing row does not remove a pin: reconciliation waits for an authoritative listing and evidence of deletion from the owning library.
+
+The rail owns the Master Capsule and the visible queue. A pure reducer in `capsule_scheduler.rs` controls a single shared preview window and its hover timers. The rail and preview are separate native windows with six logical pixels of desktop between them. Placement is local to the target work area; `on_top.rs` converts it to native screen coordinates. The shared content cache in `sticky_content.rs` loads outside render and move callbacks. Each card or preview body has its own input and virtual list.
+
 ## Interface languages
 
 `settings::Lang` supports Simplified Chinese, Traditional Chinese, English, Japanese, Korean, Spanish, French, Arabic, Turkish and Vietnamese. `Preferences::language` stores the choice. Older files fall back to `Preferences::english`, which the app still writes so older versions show English for other languages. Use `settings::text` / `label` for mapped static strings, `settings::tr` for paired strings and `localized_format!` for parameterized strings. Menu tables keep stable source labels and translate on display. Search matches both English labels and original keywords. Inputs retain their original placeholders and translate when rendered. Switching languages refreshes all windows. Arabic strings are translated, with the UI layout still left-to-right.

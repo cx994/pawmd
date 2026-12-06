@@ -500,8 +500,8 @@ pub fn rows(cx: &App) -> Vec<(String, String, String)> {
         ("global".to_string(), tr("全局快速新建笔记窗口", "Quick note from anywhere").to_string(), global_key()),
         (LAST_ID.to_string(), tr("打开上次使用的文档", "Open last used document").to_string(), key_of(cx, LAST_ID)),
         (TOGGLE_ID.to_string(), tr("显示 / 隐藏 PawMD", "Show / hide PawMD").to_string(), key_of(cx, TOGGLE_ID)),
-        (STICKY_ID.to_string(), tr("显示 / 隐藏桌面便签", "Show / hide Sticky Note").to_string(), key_of(cx, STICKY_ID)),
-        (CAPTURE_ID.to_string(), tr("底部快速记录框", "Quick capture bar").to_string(), key_of(cx, CAPTURE_ID)),
+        (STICKY_ID.to_string(), tr("显示 / 隐藏贴边胶囊", "Show / hide Edge Capsule").to_string(), key_of(cx, STICKY_ID)),
+        (CAPTURE_ID.to_string(), tr("全局速记框", "Quick Capture Bar").to_string(), key_of(cx, CAPTURE_ID)),
     ]
         .into_iter().filter(|_| cfg!(any(target_os = "macos", target_os = "windows")))
         .chain(rows.into_iter().map(|(_, id, t, k)| (id, t, k))).collect()

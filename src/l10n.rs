@@ -203,6 +203,12 @@ mod tests {
     /// Every key must still be a Chinese string somewhere in the source;
     /// a typo or an upstream rewording would otherwise go unnoticed.
     #[test]
+    fn capsule_visibility_labels_are_distinct_in_traditional_chinese() {
+        assert_ne!(get(Lang::ZhTw, "已收回胶囊"), get(Lang::ZhTw, "桌面已隐藏"));
+        assert_eq!(get(Lang::ZhTw, "打开总览"), Some("開啟總覽"));
+    }
+
+    #[test]
     fn every_key_is_in_the_source() {
         fn walk(dir: &std::path::Path, out: &mut String) {
             for entry in fdl_core::vfs::read_dir(dir).unwrap() {

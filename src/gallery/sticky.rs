@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::quick_capture::{CaptureMode, render_capture_shell};
-use crate::sticky_note::{DockSide, PillTone, render_capsule_pill};
+use crate::sticky_note::{SlotState, master_face, retracted_pill, slot_row};
 
 type Cx<'a> = Context<'a, Gallery>;
 
@@ -41,47 +41,25 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         }),
     );
 
-    let bezel = |align_right: bool, align_left: bool, pill: Stateful<Div>| {
-        div()
-            .w(px(280.))
-            .h(px(64.))
-            .rounded(px(10.))
-            .bg(color::muted())
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .when(align_right, |d| d.justify_end())
-            .when(align_left, |d| d.justify_start())
-            .when(!align_right && !align_left, |d| d.justify_center())
-            .child(pill)
-    };
-
-    let pills = row()
-        .child(item(
-            "右贴边 · 最近提醒（116×36）",
-            bezel(true, false, render_capsule_pill("g-pill-r", DockSide::Right, PillTone::Due, "15:00", 2, false, 116., 1.).on_click(says(cx, "展开右贴边胶囊"))),
-        ))
-        .child(item(
-            "左贴边 · 逾期警示（142×36）",
-            bezel(false, true, render_capsule_pill("g-pill-l", DockSide::Left, PillTone::Overdue, "已逾期 40m", 3, false, 142., 1.).on_click(says(cx, "展开左贴边胶囊"))),
-        ))
-        .child(item(
-            "自由悬浮 · 完整药丸（248×36）",
-            bezel(false, false, render_capsule_pill("g-pill-f", DockSide::Float, PillTone::Overdue, "已逾期 40m · 核对透明圆角", 3, false, 248., 1.).on_click(says(cx, "展开悬浮药丸"))),
-        ))
-        .child(item(
-            "贴边 · 清空静默窄签（42×36）",
-            bezel(true, false, render_capsule_pill("g-pill-q", DockSide::Right, PillTone::Clear, "", 0, true, 42., 1.).on_click(says(cx, "展开静默窄签"))),
-        ))
-        .child(item(
-            "提交后 · 2.6s 胶囊就地回执",
-            bezel(true, false, render_capsule_pill("g-pill-ok", DockSide::Right, PillTone::Receipt, "已记待办 · 18:30", 4, false, 178., 1.).on_click(says(cx, "查看最新待办"))),
-        ));
+    let folded = g.is(("rail-folded", 0));
+    let mini = row()
+        .child(item("收起态 · 常规提醒（24×60）", retracted_pill("g-mini-amber", false, true, false).on_click(says(cx, "展开胶囊"))))
+        .child(item("收起态 · 逾期警示（24×60）", retracted_pill("g-mini-red", true, true, false).on_click(says(cx, "展开逾期胶囊"))))
+        .child(item("收起态 · 静默空闲（24×60）", retracted_pill("g-mini-quiet", false, false, false).on_click(says(cx, "展开静默胶囊"))));
+    let pills = div().w(px(194.)).flex().flex_col().rounded_l(px(14.)).overflow_hidden().border_1().border_color(color::border()).bg(color::popover())
+        .child(div().h(px(38.)).px(px(6.)).flex().items_center().border_b_1().border_color(color::border())
+            .child(master_face("15:00".into(), 2, if folded { 3 } else { 0 }, false, false)
+                .on_click(tap(cx, |g, _, _| g.flip(("rail-folded", 0))))))
+        .when(!folded, |d| d
+            .child(slot_row("g-rail-docked", "demo-docked", "已收回胶囊".into(), "写一点，再弹出到桌面", None, 0, SlotState::Docked, false))
+            .child(slot_row("g-rail-desktop", "demo-desktop", "已在桌面".into(), "下一项任务", Some(i64::MAX), 2, SlotState::OnDesktop, false))
+            .child(slot_row("g-rail-hidden", "demo-hidden", "桌面已隐藏".into(), "固定但暂不可见", None, 0, SlotState::Hidden, false)));
 
     div()
         .flex()
         .flex_col()
         .gap(px(32.))
         .child(group("底部速记框（Alt+Q，可输入并切换待办 / 便签）", div().py(px(12.)).child(capture_bar)))
-        .child(group("1:1 贴边胶囊各形态", pills))
+        .child(group("贴边胶囊 · 收起态（Kitty 竖向微胶囊）", mini))
+        .child(group("贴边胶囊 · 展开态（圆角队列）", pills))
 }

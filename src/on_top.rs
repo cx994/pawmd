@@ -4,6 +4,9 @@
 //! everything is easy to forget, so it is turned on each time.
 use crate::app::Workspace;
 use gpui::*;
+use crate::capsule_scheduler::{RectF, WorkArea};
+use crate::sticky_store::MonitorAnchor;
+use std::rc::Rc;
 
 /// The menu row's glyph, a layer in front of others (Nucleo LayerFront): the
 /// pin is 置顶's, which pins a document, not the window.
@@ -104,36 +107,21 @@ pub fn make_borderless_transparent(window: &Window) {
     }
     #[cfg(target_os = "macos")]
     unsafe {
-        use objc::runtime::{NO, Object};
+        use objc::runtime::{YES, Object};
         use objc::{msg_send, sel, sel_impl};
         let win: *mut Object = msg_send![handle as *mut Object, window];
-        if !win.is_null() {
-            let _: () = msg_send![win, setHasShadow: NO];
-        }
+        if !win.is_null() { let _: () = msg_send![win, setHasShadow: YES]; }
     }
 }
 
-/// Read the true logical screen bounds of `window` (bypassing stale non-client border offsets on `WS_POPUP`).
-pub fn window_rect(window: &Window) -> Option<Bounds<Pixels>> {
-    #[cfg(target_os = "windows")]
-    {
-        let handle = crate::printing::parent_of(window);
-        if handle != 0 {
-            use windows::Win32::Foundation::{HWND, RECT};
-            use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-            let mut r = RECT::default();
-            if unsafe { GetWindowRect(HWND(handle as *mut std::ffi::c_void), &mut r) }.is_ok() {
-                let s = window.scale_factor().max(0.5);
-                return Some(Bounds {
-                    origin: point(px(r.left as f32 / s), px(r.top as f32 / s)),
-                    size: size(px((r.right - r.left) as f32 / s), px((r.bottom - r.top) as f32 / s)),
-                });
-            }
-        }
-    }
-    match window.window_bounds() {
-        WindowBounds::Windowed(b) => Some(b),
-        _ => None,
+pub fn make_sticky_surface(window: &Window) {
+    make_borderless_transparent(window);
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use objc::runtime::{NO, Object};
+        use objc::{msg_send, sel, sel_impl};
+        let win: *mut Object = msg_send![crate::printing::parent_of(window) as *mut Object, window];
+        if !win.is_null() { let _: () = msg_send![win, setHasShadow: NO]; }
     }
 }
 
@@ -188,6 +176,228 @@ pub fn set_bounds(window: &mut Window, origin: Point<Pixels>, size: Size<Pixels>
     }
 }
 
+pub struct DisplayArea {
+    pub display: Rc<dyn PlatformDisplay>,
+    pub area: WorkArea,
+    global_x: f32,
+    global_y: f32,
+}
+
+impl DisplayArea {
+    pub fn id(&self) -> DisplayId { self.display.id() }
+
+    pub fn new(display: Rc<dyn PlatformDisplay>) -> Self {
+        let b = display.visible_bounds();
+        #[cfg(target_os = "macos")]
+        let (global_x, global_y) = mac_work_frame(display.id()).map(|(frame, primary_top)| {
+            (frame.origin.x as f32, (primary_top - frame.origin.y - frame.size.height) as f32)
+        }).unwrap_or((b.origin.x.into(), b.origin.y.into()));
+        #[cfg(not(target_os = "macos"))]
+        let (global_x, global_y) = (b.origin.x.into(), b.origin.y.into());
+        Self { display, area: WorkArea { width: b.size.width.into(), height: b.size.height.into() }, global_x, global_y }
+    }
+
+    pub fn anchor(&self, rect: RectF) -> MonitorAnchor {
+        MonitorAnchor { display_uuid: self.display.uuid().map(|id| id.to_string()).unwrap_or_default(), x: rect.x, y: rect.y }
+    }
+
+    pub fn legacy_bounds(&self, rect: RectF) -> [f32; 4] {
+        [self.global_x + rect.x, self.global_y + rect.y, rect.w, rect.h]
+    }
+
+    pub fn legacy_local(&self, rect: [f32; 4]) -> (f32, f32) {
+        (rect[0] - self.global_x, rect[1] - self.global_y)
+    }
+
+    pub fn initial_bounds(&self, rect: RectF) -> WindowBounds {
+        #[cfg(target_os = "macos")]
+        let (x, y) = {
+            let b = self.display.visible_bounds();
+            (f32::from(b.origin.x) + rect.x, f32::from(b.origin.y) + rect.y)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (x, y) = (self.global_x + rect.x, self.global_y + rect.y);
+        WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(rect.w), px(rect.h))))
+    }
+}
+
+pub fn resolve_display(cx: &App, saved: Option<&MonitorAnchor>, legacy: Option<[f32; 4]>) -> Option<DisplayArea> {
+    let displays = cx.displays().into_iter().map(DisplayArea::new).collect();
+    pick_display(displays, cx.primary_display().map(|d| d.id()), saved, legacy)
+}
+
+fn pick_display(mut displays: Vec<DisplayArea>, primary: Option<DisplayId>, saved: Option<&MonitorAnchor>, legacy: Option<[f32; 4]>) -> Option<DisplayArea> {
+    let saved = saved.filter(|s| !s.display_uuid.is_empty()).and_then(|s| {
+        displays.iter().position(|d| d.display.uuid().is_ok_and(|id| id.to_string() == s.display_uuid))
+    });
+    let plausible = || {
+        let b = legacy?;
+        displays.iter().position(|d| {
+            let (x, y) = d.legacy_local(b);
+            let (x, y) = (x + b[2] / 2., y + b[3] / 2.);
+            x >= 0. && x < d.area.width && y >= 0. && y < d.area.height
+        })
+    };
+    let index = saved.or_else(plausible).or_else(|| displays.iter().position(|d| Some(d.id()) == primary))?;
+    Some(displays.swap_remove(index))
+}
+
+#[cfg(target_os = "windows")]
+fn native_rect(local: RectF, left: i32, top: i32, scale: f32) -> (i32, i32, i32, i32) {
+    let px = |value: f32| (value * scale).round() as i32;
+    (left + px(local.x), top + px(local.y), px(local.w).max(1), px(local.h).max(1))
+}
+
+#[cfg(target_os = "windows")]
+fn local_rect(native: windows::Win32::Foundation::RECT, work: windows::Win32::Foundation::RECT, scale: f32) -> RectF {
+    RectF { x: (native.left - work.left) as f32 / scale, y: (native.top - work.top) as f32 / scale,
+        w: (native.right - native.left) as f32 / scale, h: (native.bottom - native.top) as f32 / scale }
+}
+
+#[cfg(target_os = "windows")]
+fn win_display_metrics(id: DisplayId) -> Option<(windows::Win32::Foundation::RECT, f32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let monitor = HMONITOR(u64::from(id) as _);
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let (mut x, mut y) = (0, 0);
+    unsafe {
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() { return None; }
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+    }
+    Some((info.rcWork, (x as f32 / 96.).max(0.5)))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_work_frame(id: DisplayId) -> Option<(core_graphics::geometry::CGRect, f64)> {
+    use core_graphics::geometry::CGRect;
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let screens: *mut Object = msg_send![class!(NSScreen), screens];
+        let count: usize = msg_send![screens, count];
+        if count == 0 { return None; }
+        let primary: *mut Object = msg_send![screens, objectAtIndex: 0usize];
+        let main: CGRect = msg_send![primary, frame];
+        let key: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSScreenNumber".as_ptr()];
+        for i in 0..count {
+            let screen: *mut Object = msg_send![screens, objectAtIndex: i];
+            let desc: *mut Object = msg_send![screen, deviceDescription];
+            let number: *mut Object = msg_send![desc, objectForKey: key];
+            let raw: u32 = msg_send![number, unsignedIntValue];
+            if u64::from(raw) == u64::from(id) {
+                return Some((msg_send![screen, visibleFrame], main.origin.y + main.size.height));
+            }
+        }
+        None
+    }
+}
+
+pub fn window_anchor_on_display(window: &Window, cx: &App) -> Option<(DisplayArea, RectF)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let hwnd = HWND(crate::printing::parent_of(window) as _);
+        let mut b = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut b) }.ok()?;
+        let id = DisplayId::new(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as u64);
+        let (work, scale) = win_display_metrics(id)?;
+        let d = cx.displays().into_iter().find(|d| d.id() == id)?;
+        let rect = local_rect(b, work, scale);
+        Some((DisplayArea::new(d), rect))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use core_graphics::geometry::CGRect;
+        use objc::runtime::Object;
+        use objc::{msg_send, sel, sel_impl};
+        let d = DisplayArea::new(window.display(cx)?);
+        let (work, _) = mac_work_frame(d.id())?;
+        let view = crate::printing::parent_of(window) as *mut Object;
+        unsafe {
+            let win: *mut Object = msg_send![view, window];
+            if win.is_null() { return None; }
+            let b: CGRect = msg_send![win, frame];
+            let rect = RectF { x: (b.origin.x - work.origin.x) as f32,
+                y: (work.origin.y + work.size.height - b.origin.y - b.size.height) as f32,
+                w: b.size.width as f32, h: b.size.height as f32 };
+            Some((d, rect))
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let d = DisplayArea::new(window.display(cx)?);
+        let WindowBounds::Windowed(b) = window.window_bounds() else { return None };
+        let rect = RectF { x: f32::from(b.origin.x) - d.global_x, y: f32::from(b.origin.y) - d.global_y,
+            w: b.size.width.into(), h: b.size.height.into() };
+        Some((d, rect))
+    }
+}
+
+pub fn set_bounds_on_display(window: &mut Window, d: &DisplayArea, rect: RectF, cx: &App) {
+    #[cfg(target_os = "windows")]
+    if let Some((work, scale)) = win_display_metrics(d.id()) {
+        let handle = window.window_handle();
+        let raw = crate::printing::parent_of(window);
+        if raw != 0 {
+            let (x, y, w, h) = native_rect(rect, work.left, work.top, scale);
+            cx.spawn(async move |cx| {
+                if !cx.update(|cx| cx.windows().contains(&handle)) { return; }
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+                let hwnd = HWND(raw as _);
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+                }
+            }).detach();
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((work, _)) = mac_work_frame(d.id()) {
+        let handle = window.window_handle();
+        let raw = crate::printing::parent_of(window);
+        if raw != 0 {
+            let x = work.origin.x + f64::from(rect.x);
+            let y = work.origin.y + work.size.height - f64::from(rect.y + rect.h);
+            let w = f64::from(rect.w);
+            let h = f64::from(rect.h);
+            cx.spawn(async move |cx| {
+                if !cx.update(|cx| cx.windows().contains(&handle)) { return; }
+                use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+                use objc::runtime::{NO, Object};
+                use objc::{msg_send, sel, sel_impl};
+                unsafe {
+                    let win: *mut Object = msg_send![raw as *mut Object, window];
+                    if !win.is_null() {
+                        let b = CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+                        let _: () = msg_send![win, setFrame: b display: NO animate: NO];
+                    }
+                }
+            }).detach();
+            return;
+        }
+    }
+    let _ = (d, cx);
+    window.resize(size(px(rect.w), px(rect.h)));
+}
+
+pub fn primary_mouse_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
+    }
+    #[cfg(target_os = "macos")]
+    { use objc::{class, msg_send, sel, sel_impl}; let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] }; buttons & 1 != 0 }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { false }
+}
+
 /// Capture the currently active OS foreground window handle before popping up a transient HUD.
 pub fn capture_foreground() -> usize {
     #[cfg(target_os = "windows")]
@@ -234,5 +444,52 @@ impl Workspace {
         self.on_top = on;
         set(window, on);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{DisplayArea, MonitorAnchor, RectF, WorkArea, pick_display};
+    use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, point, px, size};
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct Display(u64);
+    impl PlatformDisplay for Display {
+        fn id(&self) -> DisplayId { DisplayId::new(self.0) }
+        fn uuid(&self) -> anyhow::Result<uuid::Uuid> { Ok(uuid::Uuid::from_u128(self.0.into())) }
+        fn bounds(&self) -> Bounds<Pixels> { Bounds::new(point(px(0.), px(0.)), size(px(900.), px(700.))) }
+        fn refresh_interval(&self) -> Option<std::time::Duration> { None }
+    }
+
+    #[test]
+    fn restore_prefers_uuid_then_legacy_negative_origin_then_primary() {
+        let displays = || vec![
+            DisplayArea { display: Rc::new(Display(1)), area: WorkArea { width: 900., height: 700. }, global_x: 0., global_y: 0. },
+            DisplayArea { display: Rc::new(Display(2)), area: WorkArea { width: 1300., height: 900. }, global_x: -1300., global_y: -40. },
+        ];
+        let primary = Some(DisplayId::new(1));
+        let secondary = uuid::Uuid::from_u128(2).to_string();
+        let anchor = MonitorAnchor { display_uuid: secondary, x: 10., y: 20. };
+        assert_eq!(pick_display(displays(), primary, Some(&anchor), Some([0., 0., 308., 340.])).unwrap().id(), DisplayId::new(2));
+        let negative = [-900., -20., 308., 340.];
+        assert_eq!(pick_display(displays(), primary, None, Some(negative)).unwrap().id(), DisplayId::new(2));
+        let removed = displays().into_iter().take(1).collect();
+        let chosen = pick_display(removed, primary, Some(&anchor), Some(negative)).unwrap();
+        assert_eq!(chosen.id(), DisplayId::new(1));
+        assert_eq!(RectF { x: -900., y: -20., w: 308., h: 340. }.clamped(chosen.area).x, 0.);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn placement_uses_destination_dpi_with_negative_origin_and_taskbar() {
+        use super::{native_rect, local_rect};
+        use windows::Win32::Foundation::RECT;
+        let local = RectF { x: 30., y: 10., w: 300., h: 340. };
+        assert_eq!(native_rect(local, 0, 0, 1.), (30, 10, 300, 340));
+        let work = RECT { left: -1870, top: -40, right: 0, bottom: 1040 };
+        let (x, y, w, h) = native_rect(local, work.left, work.top, 1.5);
+        assert_eq!((x, y, w, h), (-1825, -25, 450, 510));
+        assert_eq!(local_rect(RECT { left: x, top: y, right: x + w, bottom: y + h }, work, 1.5), local);
     }
 }

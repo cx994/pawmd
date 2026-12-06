@@ -10,7 +10,7 @@
 //!   directly inside the edge-docked sticky capsule; press `Shift+Enter` to save and stay open
 //! - Press `Esc` or click outside to dismiss cleanly without stealing workflow focus
 
-use crate::design::{Button, ButtonSize, Kbd, chip, color, icon, shadow};
+use crate::design::{Button, ButtonSize, Kbd, chip, color, icon};
 use crate::input::{TextField, TextFieldEvent};
 use crate::reminder_service;
 use crate::settings::tr;
@@ -20,9 +20,9 @@ use gpui::*;
 const BAR_W: f32 = 520.;
 const BAR_H: f32 = 48.;
 const BOTTOM_OFFSET: f32 = 48.;
-const GUTTER_X: f32 = 24.;
-const GUTTER_TOP: f32 = 16.;
-const GUTTER_BOT: f32 = 32.;
+const GUTTER_X: f32 = 0.;
+const GUTTER_TOP: f32 = 0.;
+const GUTTER_BOT: f32 = 0.;
 
 struct CaptureHandle(Option<WindowHandle<QuickCaptureView>>);
 impl Global for CaptureHandle {}
@@ -185,7 +185,8 @@ pub fn render_capture_shell(
         .p(px(6.))
         .rounded(px(16.))
         .bg(color::popover())
-        .shadow(shadow::dialog())
+        .border_1()
+        .border_color(color::border())
         .flex()
         .items_center()
         .gap(px(8.))
@@ -302,33 +303,40 @@ impl QuickCaptureView {
             None
         };
 
-        self.input.update(cx, |f, cx| f.set_text("", cx));
-        self.suppress_time_for = None;
-
-        cx.defer(move |cx| match mode {
-            CaptureMode::Todo => {
-                if reminder_service::quick_add_todo_opts(&raw, parse_time, cx).is_ok() {
-                    let msg = match parsed_label {
+        let handle = window.window_handle().downcast::<QuickCaptureView>();
+        cx.defer(move |cx| {
+            let result = match mode {
+                CaptureMode::Todo => reminder_service::quick_add_todo_opts(&raw, parse_time, cx).map(|_| {
+                    match parsed_label {
                         Some(t) => crate::localized_format!("已记待办 · {t}", "Saved · {t}"),
                         None => tr("已记入待办", "Saved to todos").to_string(),
-                    };
+                    }
+                }),
+                CaptureMode::Note => crate::sticky_note::append_sticky_line(&raw, cx)
+                    .map(|()| tr("已记入便签", "Saved to note").to_string()),
+            };
+            match result {
+                Ok(msg) => {
                     crate::sticky_note::show_receipt(msg, cx);
+                    if let Some(handle) = handle {
+                        let _ = handle.update(cx, |v, window, cx| {
+                            v.input.update(cx, |f, cx| f.set_text("", cx));
+                            v.suppress_time_for = None;
+                            if keep_open {
+                                let focus_h = v.input.read(cx).focus_handle(cx);
+                                window.focus(&focus_h, cx);
+                                cx.notify();
+                            } else {
+                                v.dismiss(window, cx);
+                            }
+                        });
+                    }
                 }
-            }
-            CaptureMode::Note => {
-                if crate::sticky_note::append_sticky_line(&raw, cx).is_ok() {
-                    crate::sticky_note::show_receipt(tr("已记入便签", "Saved to note").to_string(), cx);
+                Err(e) => {
+                    crate::sticky_note::show_receipt(crate::settings::diagnostic(&e.to_string()), cx);
                 }
             }
         });
-
-        if keep_open {
-            let focus_h = self.input.read(cx).focus_handle(cx);
-            window.focus(&focus_h, cx);
-            cx.notify();
-        } else {
-            self.dismiss(window, cx);
-        }
     }
 }
 

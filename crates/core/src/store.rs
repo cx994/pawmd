@@ -1650,6 +1650,11 @@ impl Store {
     /// The folder this library is.
     pub fn top_dir(&self) -> &Path { &self.top_dir }
 
+    /// Positive evidence of deletion. An absent listing row alone is not a deletion.
+    pub fn confirmed_deleted(&mut self, id: &str) -> bool {
+        self.trashed(id) || (self.v6 && self.merged.borrow().has_tombstone(id))
+    }
+
     /// Whether `id` is in this library's 回收站, as the disk has it: a
     /// writer of its own (`tree_writer`) may have put it there meanwhile.
     pub fn trashed(&mut self, id: &str) -> bool {
@@ -6681,12 +6686,15 @@ mod tests {
         crate::vfs::remove_file(&file).unwrap();
         assert!(!a.list().iter().any(|e| e.id == x));
         assert!(gone_of(&lib, "aaaa", &x) && view(&lib)[&x]["path"].0.is_null());
+        assert!(a.confirmed_deleted(&x));
+        assert!(!a.confirmed_deleted("never-listed"));
         assert!(!b.list().iter().any(|e| e.id == x), "the other device leaves it out too");
         assert!(!lib.index().values().any(|e| e.id == x));
         // Written again later (its file back): here again.
         meta::commit(&lib.0, &dev("bbbb"), &Default::default(), vec![(x.clone(), "path".into(), "甲.xml".into())], &mut vec![]).unwrap();
         crate::vfs::write(&file, &text).unwrap();
         assert!(a.list().iter().any(|e| e.id == x));
+        assert!(!a.confirmed_deleted(&x));
         assert!(b.list().iter().any(|e| e.id == x));
     }
 

@@ -8,10 +8,11 @@ use crate::design::{Button, ButtonSize, Card, Checkbox, Field, FieldSize, Segmen
 use crate::input::{TextField, TextFieldEvent};
 use crate::reminder_service;
 use crate::settings::tr;
-use crate::ui::TitleBarExt;
-use fdl_core::model::TodoReminderItem;
-use fdl_core::tasks::{self, HOUR_MS};
+use crate::ui::{TipExt, TitleBarExt};
+use fdl_core::model::{BlockKind, Inline, TodoReminderItem};
+use fdl_core::tasks::{self, HOUR_MS, MINUTE_MS};
 use gpui::{prelude::FluentBuilder, *};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TodoFilter {
@@ -23,17 +24,27 @@ pub enum TodoFilter {
     Done,
 }
 
+#[derive(Default)]
+struct AttentionCache {
+    entries_gen: u64,
+    doc_id: Option<String>,
+    editor_gen: u64,
+    minute_bucket: i64,
+    counts: (usize, usize),
+}
+
 pub struct TodosState {
     pub filter: TodoFilter,
     pub input: Entity<TextField>,
     pub scroll: ScrollHandle,
+    attention_cache: AttentionCache,
     _sub: Subscription,
 }
 
 impl TodosState {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| {
-            let mut f = TextField::new("快速添加待办（支持 15:00 / 明天 9:00）…", cx);
+            let mut f = TextField::new(tr("快速添加待办（支持 15:00 / 明天 9:00）…", "Quick add to-do (e.g. 15:00 / tomorrow 9:00)…"), cx);
             f.size = 13.;
             f.line_height = 20.;
             f
@@ -49,7 +60,7 @@ impl TodosState {
                 }
             }
         });
-        Self { filter: TodoFilter::Today, input, scroll: ScrollHandle::new(), _sub: sub }
+        Self { filter: TodoFilter::Today, input, scroll: ScrollHandle::new(), attention_cache: AttentionCache::default(), _sub: sub }
     }
 }
 
@@ -67,42 +78,117 @@ pub fn filter_items(items: &[TodoReminderItem], filter: TodoFilter, now_ms: i64)
     out
 }
 
-/// Count of overdue + today pending items for the sidebar badge.
-pub fn attention_count_for(ws: &Workspace, cx: &App) -> (usize, usize) {
+/// Count of overdue + today pending items for the sidebar badge, cached by
+/// `(entries_gen, current_doc, editor_gen, minute_bucket)` so per-frame sidebar renders are O(1).
+pub fn attention_count_for(ws: &mut Workspace, cx: &App) -> (usize, usize) {
     let now_ms = crate::time::now_ms() as i64;
+    let minute_bucket = now_ms / MINUTE_MS;
+    let entries_gen = ws.entries.generation();
+    let editor_gen = ws.editor.as_ref().map_or(0, |ed| ed.read(cx).core.generation);
+    let cache = &ws.todos.attention_cache;
+    if cache.entries_gen == entries_gen
+        && cache.editor_gen == editor_gen
+        && cache.minute_bucket == minute_bucket
+        && cache.doc_id == ws.current
+    {
+        return cache.counts;
+    }
+
     let today = tasks::local_day(now_ms);
-    let live = ws.current.as_deref().zip(ws.editor.as_ref()).map(|(id, ed)| {
-        let doc = &ed.read(cx).core.doc;
-        (id, fdl_core::model::display_title(&doc.title.text), doc.tasks_and_reminders())
-    });
-    let items = reminder_service::all_items_with_live(live, cx);
     let mut overdue = 0usize;
     let mut today_n = 0usize;
-    for it in &items {
-        if it.done { continue; }
-        if let Some(r) = it.reminder {
-            if r.expire < now_ms { overdue += 1; }
-            else if tasks::local_day(r.expire) == today { today_n += 1; }
+    let current_id = ws.current.as_deref();
+
+    if let Some(ed) = &ws.editor {
+        let doc = &ed.read(cx).core.doc;
+        doc.for_each_block(|b| {
+            let done = matches!(b.kind, BlockKind::Todo { done: true });
+            if done { return; }
+            for run in &b.text.runs {
+                if let Some(r) = run.marks.inline.as_ref().and_then(Inline::reminder) {
+                    if r.expire < now_ms {
+                        overdue += 1;
+                    } else if tasks::local_day(r.expire) == today {
+                        today_n += 1;
+                    }
+                }
+            }
+        });
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    for e in ws.entries.iter() {
+        if e.meta.folder.is_some() || !seen.insert(e.id.as_str()) { continue; }
+        if current_id == Some(e.id.as_str()) && ws.editor.is_some() { continue; }
+        for t in &e.tasks {
+            if t.done { continue; }
+            if let Some(r) = t.reminder {
+                if r.expire < now_ms {
+                    overdue += 1;
+                } else if tasks::local_day(r.expire) == today {
+                    today_n += 1;
+                }
+            }
         }
     }
-    (overdue, today_n)
+
+    let counts = (overdue, today_n);
+    ws.todos.attention_cache = AttentionCache {
+        entries_gen,
+        doc_id: ws.current.clone(),
+        editor_gen,
+        minute_bucket,
+        counts,
+    };
+    counts
 }
 
 impl Workspace {
     pub(crate) fn render_todos_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let now_ms = crate::time::now_ms() as i64;
+        let today = tasks::local_day(now_ms);
         let live = self.current.as_deref().zip(self.editor.as_ref()).map(|(id, ed)| {
             let doc = &ed.read(cx).core.doc;
             (id, fdl_core::model::display_title(&doc.title.text), doc.tasks_and_reminders())
         });
         let all = reminder_service::all_items_with_live(live, cx);
         let filter = self.todos.filter;
-        let list = filter_items(&all, filter, now_ms);
-        let overdue_n = filter_items(&all, TodoFilter::Overdue, now_ms).len();
-        let today_n = filter_items(&all, TodoFilter::Today, now_ms).len();
-        let upcoming_n = filter_items(&all, TodoFilter::Upcoming, now_ms).len();
-        let all_n = filter_items(&all, TodoFilter::All, now_ms).len();
-        let done_n = filter_items(&all, TodoFilter::Done, now_ms).len();
+        let (mut overdue_n, mut today_n, mut upcoming_n, mut all_n, mut done_n) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut list = Vec::new();
+        for it in all {
+            if it.done {
+                if it.is_todo {
+                    done_n += 1;
+                    if filter == TodoFilter::Done {
+                        list.push(it);
+                    }
+                }
+                continue;
+            }
+            all_n += 1;
+            let is_overdue = it.reminder.is_some_and(|r| r.expire < now_ms);
+            let is_today = it.reminder.is_some_and(|r| tasks::local_day(r.expire) <= today);
+            let is_upcoming = it.reminder.is_some_and(|r| tasks::local_day(r.expire) > today);
+            if is_overdue { overdue_n += 1; }
+            if is_today { today_n += 1; }
+            if is_upcoming { upcoming_n += 1; }
+            let keep = match filter {
+                TodoFilter::Overdue => is_overdue,
+                TodoFilter::Today => is_today,
+                TodoFilter::Upcoming => is_upcoming,
+                TodoFilter::All => true,
+                TodoFilter::Done => false,
+            };
+            if keep {
+                list.push(it);
+            }
+        }
+        list.sort_by(|a, b| {
+            a.reminder.map_or(i64::MAX, |r| r.expire)
+                .cmp(&b.reminder.map_or(i64::MAX, |r| r.expire))
+                .then_with(|| a.doc_title.cmp(&b.doc_title))
+                .then_with(|| a.block_ref.cmp(&b.block_ref))
+        });
 
         let header = div()
             .h(px(crate::app::HEADER_H))
@@ -120,12 +206,13 @@ impl Workspace {
             )
             .child(
                 div().no_drag().flex().items_center().gap(px(8.))
-                    .when(cfg!(target_os = "windows"), |d| {
+                    .when(!cfg!(target_family = "wasm"), |d| {
                         d.child(
-                            Button::outline("todos-sticky-btn")
+                            Button::ghost("todos-sticky-btn")
                                 .sized(ButtonSize::Tool)
                                 .icon("sticky-note")
-                                .label(tr("桌面便签", "Sticky Note"))
+                                .label(tr("胶囊", "Capsule"))
+                                .tip(tr("显示或隐藏贴边胶囊", "Show or hide edge capsule"), None)
                                 .on_click(cx.listener(|_, _, _, cx| cx.defer(crate::sticky_note::toggle))),
                         )
                     }),
@@ -180,6 +267,9 @@ impl Workspace {
                 let ref_snz = block_ref.clone();
                 let doc_tmr = doc_id.clone();
                 let ref_tmr = block_ref.clone();
+                let doc_clr = doc_id.clone();
+                let ref_clr = block_ref.clone();
+                let rem_expire = it.reminder.map(|r| r.expire);
                 let done = it.done;
                 let is_todo = it.is_todo;
                 let text = if it.text.is_empty() { tr("（无内容）", "(Empty)").to_string() } else { it.text.clone() };
@@ -200,9 +290,12 @@ impl Workspace {
                     div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(tone).child(label)
                 });
 
+                let row_group = SharedString::from(format!("todo-row-{ix}"));
+                let base_ms = it.reminder.map_or(now_ms, |rem| rem.expire.max(now_ms));
+
                 let row = div()
                     .id(("todo-row", ix))
-                    .group("todo-row")
+                    .group(row_group.clone())
                     .px(px(16.))
                     .py(px(12.))
                     .flex()
@@ -212,7 +305,7 @@ impl Workspace {
                     .child(if is_todo {
                         div()
                             .id(("todo-chk", ix))
-                            .cursor_default()
+                            .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
                                 let d = doc_id.clone();
@@ -258,38 +351,72 @@ impl Workspace {
                             ),
                     )
                     .when(!done, |d| {
+                        let clear_btn = rem_expire.map(|exp| {
+                            let d = doc_clr.clone();
+                            let r = ref_clr.clone();
+                            Button::ghost(("todo-clear-rem", ix))
+                                .sized(ButtonSize::Xs)
+                                .icon("x")
+                                .when(!is_todo, |b| b.label(tr("清除提醒", "Clear")))
+                                .tip(tr("清除日期提醒", "Clear reminder"), None)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let d = d.clone();
+                                    let r = r.clone();
+                                    cx.defer(move |cx| { let _ = reminder_service::clear_item_reminder(&d, &r, Some(exp), cx); });
+                                }))
+                        });
                         d.child(
                             div().flex_none().flex().items_center().gap(px(2.))
-                                .invisible()
-                                .group_hover("todo-row", |s| s.visible())
                                 .child(
-                                    Button::ghost(("todo-1h", ix))
-                                        .sized(ButtonSize::Xs)
-                                        .label("+1h")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            let d = doc_snz.clone();
-                                            let r = ref_snz.clone();
-                                            let t = now_ms + HOUR_MS;
-                                            cx.defer(move |cx| {
-                                                let rem = tasks::make_reminder(t, false, None, None);
-                                                let _ = reminder_service::set_item_reminder(&d, &r, Some(rem), cx);
-                                            });
-                                        })),
+                                    div().flex().items_center().gap(px(2.))
+                                        .invisible()
+                                        .group_hover(row_group, |s| s.visible())
+                                        .child(
+                                            Button::ghost(("todo-1h", ix))
+                                                .sized(ButtonSize::Xs)
+                                                .label("+1h")
+                                                .tip(tr("推迟 1 小时", "Snooze 1 hour"), None)
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    let d = doc_snz.clone();
+                                                    let r = ref_snz.clone();
+                                                    let t = base_ms + HOUR_MS;
+                                                    cx.defer(move |cx| {
+                                                        let rem = tasks::make_reminder(t, false, None, None);
+                                                        let _ = reminder_service::set_item_reminder(&d, &r, Some(rem), cx);
+                                                    });
+                                                })),
+                                        )
+                                        .child(
+                                            Button::ghost(("todo-tmr", ix))
+                                                .sized(ButtonSize::Xs)
+                                                .label(tr("明早", "Tmr"))
+                                                .tip(tr("推迟到明早 09:00", "Snooze to tomorrow 09:00"), None)
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    let d = doc_tmr.clone();
+                                                    let r = ref_tmr.clone();
+                                                    let t = reminder_service::tomorrow_morning_ms(now_ms);
+                                                    cx.defer(move |cx| {
+                                                        let rem = tasks::make_reminder(t, false, None, None);
+                                                        let _ = reminder_service::set_item_reminder(&d, &r, Some(rem), cx);
+                                                    });
+                                                })),
+                                        )
+                                        .when(is_todo, |d| d.children(clear_btn.as_ref().map(|_| {
+                                            let d = doc_clr.clone();
+                                            let r = ref_clr.clone();
+                                            let exp = rem_expire;
+                                            Button::ghost(("todo-clr-hover", ix))
+                                                .sized(ButtonSize::Xs)
+                                                .icon("x")
+                                                .tip(tr("清除日期提醒", "Clear reminder"), None)
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    let d = d.clone();
+                                                    let r = r.clone();
+                                                    cx.defer(move |cx| { let _ = reminder_service::clear_item_reminder(&d, &r, exp, cx); });
+                                                }))
+                                        }))),
                                 )
-                                .child(
-                                    Button::ghost(("todo-tmr", ix))
-                                        .sized(ButtonSize::Xs)
-                                        .label(tr("明早", "Tmr"))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            let d = doc_tmr.clone();
-                                            let r = ref_tmr.clone();
-                                            let t = reminder_service::tomorrow_morning_ms(now_ms);
-                                            cx.defer(move |cx| {
-                                                let rem = tasks::make_reminder(t, false, None, None);
-                                                let _ = reminder_service::set_item_reminder(&d, &r, Some(rem), cx);
-                                            });
-                                        })),
-                                ),
+                                .when(!is_todo, |d| d.children(clear_btn)),
                         )
                     });
 

@@ -34,6 +34,7 @@ mod os {
     const TRAY_ID: u32 = 1;
 
     const CMD_OPEN: usize = 1001;
+    const CMD_OVERVIEW: usize = 1008;
     const CMD_STICKY: usize = 1002;
     const CMD_DESKTOP_STICKIES: usize = 1007;
     const CMD_CAPTURE: usize = 1006;
@@ -42,7 +43,7 @@ mod os {
     const CMD_QUIT: usize = 1005;
 
     #[derive(Clone, Copy, Debug)]
-    enum Action { OpenMain, ToggleSticky, ToggleDesktopStickies, QuickCapture, QuickNote, ToggleDnd, Quit }
+    enum Action { OpenMain, OpenOverview, ToggleSticky, ToggleDesktopStickies, QuickCapture, QuickNote, ToggleDnd, Quit }
 
     #[derive(Default)]
     struct Queue {
@@ -133,9 +134,10 @@ mod os {
             let _ = unsafe { AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr())) };
         };
         add(CMD_OPEN, MF_STRING, if zh { "打开 PawMD 主窗口" } else { "Open PawMD" });
-        add(CMD_STICKY, MF_STRING, if zh { "显示 / 隐藏桌面便签胶囊" } else { "Show / Hide Sticky Capsule" });
-        add(CMD_DESKTOP_STICKIES, MF_STRING, if zh { "显示 / 隐藏全部桌面便签" } else { "Show / Hide Desktop Stickies" });
-        add(CMD_CAPTURE, MF_STRING, if zh { "底部快速记录框 (Alt+Q)" } else { "Quick Capture Bar (Alt+Q)" });
+        add(CMD_STICKY, MF_STRING, if zh { "显示 / 隐藏贴边胶囊" } else { "Show / Hide Edge Capsule" });
+        add(CMD_OVERVIEW, MF_STRING, crate::settings::tr("打开总览", "Open overview"));
+        add(CMD_DESKTOP_STICKIES, MF_STRING, if zh { "显示 / 隐藏桌面便签" } else { "Show / Hide Desktop Stickies" });
+        add(CMD_CAPTURE, MF_STRING, if zh { "全局速记框 (Alt+Q)" } else { "Quick Capture (Alt+Q)" });
         add(CMD_QUICK_NOTE, MF_STRING, if zh { "新建快速笔记" } else { "New Quick Note" });
         add(CMD_DND, MF_STRING | if dnd { MF_CHECKED } else { MF_UNCHECKED }, if zh { "暂停提醒（免打扰）" } else { "Pause Reminders (DND)" });
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
@@ -166,6 +168,7 @@ mod os {
                 if let Some(q) = QUEUE.get() {
                     match cmd {
                         CMD_OPEN => q.push(Action::OpenMain),
+                        CMD_OVERVIEW => q.push(Action::OpenOverview),
                         CMD_STICKY => q.push(Action::ToggleSticky),
                         CMD_DESKTOP_STICKIES => q.push(Action::ToggleDesktopStickies),
                         CMD_CAPTURE => q.push(Action::QuickCapture),
@@ -249,6 +252,7 @@ mod os {
                                 cx.activate(true);
                             }
                         }
+                        Action::OpenOverview => crate::sticky_note::open_overview(false, cx),
                         Action::ToggleSticky => {
                             crate::sticky_note::toggle(cx);
                         }

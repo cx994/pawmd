@@ -216,6 +216,18 @@ impl TextField {
         cx.notify();
     }
 
+    pub(crate) fn cancel_composition(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.marked8().is_none() { return false; }
+        self.marked = None;
+        if let Some(before) = self.history.undo.pop() {
+            (self.text, self.sel, self.reversed) = (before.text, before.sel, before.reversed);
+        }
+        self.history.typing_at = None;
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
+        true
+    }
+
     /// New text from outside (a cell opened, a field reset): what was typed before is no longer undone.
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
         self.text = s.to_string();
@@ -671,7 +683,7 @@ impl EntityInputHandler for TextField {
         // a composition begins: one step for all of it
         if self.marked8().is_none() {
             let r = compose_range(&self.text, &self.sel, self.marked.clone(), range.clone());
-            self.remember(r.start, r.is_empty());
+            self.remember(r.start, false);
         }
         let (sel, marked) = compose(&mut self.text, &self.sel, self.marked.clone(), range, s, new_sel);
         (self.sel, self.marked) = (sel, marked);
