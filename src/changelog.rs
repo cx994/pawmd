@@ -16,6 +16,13 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.4", &[
+        ("开放自定义 Markdown 主题 CSS（支持编辑、复制、打开主题目录），新增并默认启用「陶土 / Clay」主题", "Custom CSS document themes are now enabled (Edit CSS, Duplicate, Open Folder) with the new Clay theme as default"),
+        ("桌面便签总览失焦/折叠自动丝滑收回，新增副屏多显示器切换（「所在屏幕 / 移动到屏幕」）", "Desktop sticky overview auto-retracts smoothly on blur/fold, with multi-monitor display switching for capsule and sticky cards"),
+        ("新增「自动删除空行」开关（粘贴与保存自动清理空白段落，保留代码块空行）及「编辑 / 文档菜单 › 清理空行」", "New Auto-remove empty lines setting (on paste & save, preserving code blocks) plus one-click Remove Empty Lines in Edit and document menus"),
+        ("新文档默认改为 Markdown (.md)，明确区分富文本文档 (.xml)，在 .md 中解锁高亮块与公式", "New notes now default to Markdown (.md) with clearer labels vs Rich Document (.xml), and Callouts & Formulas work in .md files"),
+        ("侧栏隐藏重复的「便签/」目录行（保留顶部便签入口），移除云同步并更新关于与 Agent 配置", "Hide duplicate Sticky Notes folder from sidebar tree, remove cloud sync, and update About & Agent (CLI / Skill / MCP) for PawMD"),
+    ]),
     ("0.2.0", &[
         ("侧栏按顶层文件夹分组，文件夹页就是起点；标题栏按钮重新排列", "The sidebar groups your top-level folders, each folder's page is where you start, and the header buttons are rearranged"),
         ("数据库正式开放：从新建菜单、/ 菜单或 CSV 新建", "Databases are here: make one from the New menu, the / menu or a CSV file"),

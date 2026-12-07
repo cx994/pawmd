@@ -30,21 +30,8 @@ try {
     # The dist profile (Cargo.toml), minus `strip`: MSVC keeps symbols out of
     # the exe anyway, and stripping would drop the .pdb kept below.
     $env:CARGO_PROFILE_DIST_STRIP = 'none'
-    # Google sign-in's desktop client secret is built in (crates/core/src/remote/cloud/signin.rs); 0.2.2 shipped without it
-    # and couldn't sign in. Required outside CI; checked in both exes.
-    $google = $env:PAWMD_GOOGLE_DESKTOP_SECRET
-    if (!$google -and !$env:CI) { throw 'Set PAWMD_GOOGLE_DESKTOP_SECRET (Google sign-in) before packaging a release' }
     & cargo build --profile dist --locked
     if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
-    if ($google) {
-        foreach ($exe in 'pawmd.exe', 'paw.exe') {
-            # Every 8-byte piece, not the whole string: an x86_64 build may make it from 8-byte immediates.
-            $bytes = [IO.File]::ReadAllBytes((Resolve-Path "target/dist/$exe")); $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
-            for ($i = 0; $i -lt $google.Length; $i += 8) {
-                if (!$text.Contains($google.Substring($i, [Math]::Min(8, $google.Length - $i)))) { throw "$exe was built without the Google sign-in secret (stale build cache?)" }
-            }
-        }
-    }
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item target/dist/pawmd.exe, target/dist/paw.exe $stage -Force
