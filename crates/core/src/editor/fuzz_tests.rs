@@ -388,7 +388,7 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
 fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(34) {
+    match rng.below(35) {
         0 => {
             c.delete_to_start();
             "delete_to_start".into()
@@ -725,6 +725,11 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             }
             c.clear_block_sel();
             name
+        }
+        33 => {
+            let keep = if rng.chance(50) { Some(c.sel.head.block) } else { None };
+            let n = c.remove_empty_lines_except(keep);
+            format!("remove_empty_lines_except({keep:?}) = {n}")
         }
         _ => {
             // Tab in a table's last cell, or ⌘⏎ to leave a code block: the caret goes to the start.

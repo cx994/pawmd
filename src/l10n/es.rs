@@ -580,7 +580,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("自动检查更新", "Buscar actualizaciones automáticamente"),
     ("只读取一份版本信息，不发送任何数据；新版本由你决定何时下载安装。", "Solo lee un archivo de versión y no envía ningún dato; tú decides cuándo descargar e instalar."),
     ("快捷新建默认类型", "Tipo de creación rápida"),
-    ("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "Lo que crea ⌘N; «Último usado» repite el tipo que elegiste por última vez en el menú Nuevo."),
     ("记住上次", "Último usado"),
     ("选中文字后「网页搜索」用哪个网站。", "Sitio en el que «Búsqueda web» abre el texto seleccionado."),
     ("百度", "Baidu"),

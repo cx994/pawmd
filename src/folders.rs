@@ -299,8 +299,8 @@ impl Workspace {
     /// The kinds the 新建 menu makes, in order: id, illustration, label, what it makes.
     fn create_list() -> Vec<(&'static str, &'static str, &'static str, Make)> {
         vec![
-            ("create-document", "doc", tr("文档", "Document"), Make::Doc),
-            ("create-markdown", "markdown", "Markdown", Make::Markdown),
+            ("create-markdown", "markdown", "Markdown (.md)", Make::Markdown),
+            ("create-document", "doc", tr("富文本文档 (.xml)", "Rich Document (.xml)"), Make::Doc),
             // 数据库 above 画板 (the maintainer, 2026-11-25: the more finished of the two first).
             ("create-table", "datatable", crate::settings::text("数据库"), Make::Table),
             ("create-board", "board", crate::settings::text("画板"), Make::Board),
@@ -417,7 +417,7 @@ impl Workspace {
             .when(page, |d| d.child(row("fr-batch", "batch", crate::settings::text("批量管理"))
                 .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.batch = Some(vec![]); w.batch_top = None; w.folder_page.view_menu = false; cx.notify(); }))))
             .when(create, |d| d
-                .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child(&doc, window, cx); })))
+                .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; let md = w.quick_markdown(Some(&doc)); w.create_doc(md, Some(doc.clone()), window, cx); })))
                 .child(row("fr-new-folder", "folder", tr("新建文件夹", "New folder")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_folder(Some(folder.clone()), window, cx); }))))
             // as a page's row menu has it (after 新建, before the rest): its page in a window of its own
             .when(!cfg!(target_family = "wasm"), |d| d.child(row("fr-window", "copy", crate::settings::text("在新窗口中打开")).on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(win.clone(), window, cx)))))

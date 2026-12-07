@@ -102,6 +102,7 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
                     MenuItem::os_action(tr("全选", "Select All"), k::SelectAll, OsAction::SelectAll),
                     MenuItem::separator(),
                     MenuItem::action(tr("整理本文空格", "Add Spaces Between Chinese and English"), k::SpaceCjk),
+                    MenuItem::action(tr("清理空行", "Remove Empty Lines"), k::RemoveEmptyLines),
                 ]
             },
             disabled: false,
@@ -1905,6 +1906,9 @@ impl Workspace {
         // A rename or move on its way lands first: this save then goes where the file is.
         self.settle_tree_writes(cx);
         self.follow_moved_links(cx);
+        if crate::settings::auto_remove_empty_lines() {
+            ed.update(cx, |e, cx| { e.auto_remove_empty_lines_on_save(cx); });
+        }
         let doc = &ed.read(cx).core.doc;
         let (title, icon, body, reminders, tasks, links) = (doc.title.text.clone(), doc.icon.clone(), doc.plain_text(), doc.reminders(), doc.tasks_and_reminders(), doc.doc_links());
         // When the oldest unsaved edit was made: a change on disk from before it was never taken in.

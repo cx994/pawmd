@@ -1067,11 +1067,14 @@ impl Editor {
         // random one).
         let s = super::emoji::callout_setting();
         let mut k = menus::callout(s.emoji.as_deref());
-        if let BlockKind::Callout { bg: b, border: bo, .. } = &mut k
-            && (s.bg.is_some() || s.border.is_some())
-        {
-            *b = s.bg.map(ColorName);
-            *bo = s.border.map(ColorName);
+        if let BlockKind::Callout { bg: b, border: bo, md, .. } = &mut k {
+            if s.bg.is_some() || s.border.is_some() {
+                *b = s.bg.map(ColorName);
+                *bo = s.border.map(ColorName);
+            }
+            if self.markdown && md.is_none() {
+                *md = Some("tip".into());
+            }
         }
         k
     }
@@ -2222,6 +2225,39 @@ impl Editor {
         self.changed_preserving_viewport(window, cx);
     }
 
+    /// 清理空行: remove blank paragraph lines throughout the document in one undo step.
+    pub fn remove_empty_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
+        let n = self.core.remove_empty_lines();
+        if n == 0 {
+            return self.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::tr("文档中没有多余空行", "No empty lines to remove"), cx);
+        }
+        self.toast_kind(crate::editor_ui::ToastKind::Success, &crate::localized_count!(n, "已清理 {} 个空行", "Removed {} empty line", "Removed {} empty lines", n), cx);
+        self.changed_preserving_viewport(window, cx);
+    }
+
+    fn on_remove_empty_lines(&mut self, _: &k::RemoveEmptyLines, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) { return; }
+        self.remove_empty_lines(window, cx);
+    }
+
+    /// Auto-clean blank paragraph lines on save without disturbing the line holding the caret
+    /// or active IME composition, and without re-dirtying the document during flush.
+    pub fn auto_remove_empty_lines_on_save(&mut self, cx: &mut Context<Self>) -> usize {
+        if self.read_only || self.marked.is_some() { return 0; }
+        let keep = Some(self.core.sel.head.block);
+        let n = self.core.remove_empty_lines_except(keep);
+        if n > 0 {
+            self.core.dirty = false;
+            self.caret_row_end = None;
+            self.refresh_find(false, cx);
+            cx.notify();
+        }
+        n
+    }
+
     fn on_copy(&mut self, _: &k::Copy, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
@@ -2322,15 +2358,17 @@ impl Editor {
             }
             _ => false,
         };
+        let strip_empty = rich_target && crate::settings::auto_remove_empty_lines();
+        let clean = |b: Vec<Block>| if strip_empty { fdl_core::editor::core::strip_empty_lines(b) } else { b };
         if plain {
             // ⌘⇧V: 原样粘贴. Markdown markers stay literal here — `# title`
             // pastes as text, not as a heading. Anything that should become
             // structure goes through ⌘V, which is the parsing path.
             if let Some(s) = text.filter(|s| !s.is_empty()) {
-                self.core.paste_text(&s);
+                self.core.paste_text_opts(&s, strip_empty);
             }
         } else if let Some(b) = internal {
-            self.core.paste_blocks(b);
+            self.core.paste_blocks(clean(b));
         } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty() && !f.iter().all(|p| super::image::is_local_image_file(p))) {
             // Files besides pictures (a PDF copied in the Finder; any file pasted on the web):
             // in as a drop puts them, the pictures first and the rest as attachments after them.
@@ -2338,6 +2376,7 @@ impl Editor {
             self.slash = None;
             return self.insert_files(&files, target, window, cx);
         } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
+            let b = clean(b);
             let remote = super::image::pasted_remote(&b);
             self.core.paste_blocks(b);
             self.adopt_pasted(remote, cx);
@@ -2379,7 +2418,7 @@ impl Editor {
                     self.core.paste_blocks(blocks);
                 }
             } else if let Some(s) = text.filter(|s| !s.is_empty()) {
-                self.core.paste_markdown(&s);
+                self.core.paste_markdown_opts(&s, strip_empty);
             }
         }
         if let Some(msg) = self.core.notice.take() {
@@ -2635,6 +2674,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_copy))
             .on_action(guard(cx, Self::on_copy_markdown))
             .on_action(guard(cx, Self::on_space_cjk))
+            .on_action(guard(cx, Self::on_remove_empty_lines))
             .on_action(guard(cx, Self::on_cut))
             .on_action(guard(cx, Self::on_paste))
             .on_action(guard(cx, Self::on_paste_plain))

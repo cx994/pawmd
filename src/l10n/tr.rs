@@ -596,7 +596,6 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("自动检查更新", "Güncellemeleri otomatik denetle"),
     ("只读取一份版本信息，不发送任何数据；新版本由你决定何时下载安装。", "Yalnızca sürüm dosyasını okur ve hiçbir veri göndermez. Ne zaman indirip kuracağınıza siz karar verirsiniz."),
     ("快捷新建默认类型", "Varsayılan yeni öğe türü"),
-    ("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "⌘N kısayolunun ne oluşturacağı. “Son kullanılan” Yeni menüsünden son seçilen türü kullanır."),
     ("记住上次", "Son kullanılan"),
     ("选中文字后「网页搜索」用哪个网站。", "Seçili metni “Web'de Ara” ile açmak için kullanılacak site."),
     ("百度", "Baidu"),

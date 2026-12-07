@@ -22,6 +22,7 @@ static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 static MOTION_HIGH: AtomicBool = AtomicBool::new(false);
 static TYPEWRITER: AtomicBool = AtomicBool::new(false);
 static PARAGRAPH_FOCUS: AtomicBool = AtomicBool::new(false);
+static AUTO_REMOVE_EMPTY_LINES: AtomicBool = AtomicBool::new(false);
 static TITLE_MODE: AtomicU8 = AtomicU8::new(0);
 static PREFS: RwLock<Option<Preferences>> = RwLock::new(None);
 
@@ -58,6 +59,8 @@ pub fn title_mode() -> u8 { TITLE_MODE.load(Ordering::Relaxed) }
 fn title_mode_of(pref: &str) -> u8 { match pref { "small" => 1, "hidden" => 2, _ => 0 } }
 /// 段落聚焦 is on (typewriter.rs).
 pub fn paragraph_focus() -> bool { PARAGRAPH_FOCUS.load(Ordering::Relaxed) }
+/// 自动删除空行 is on: strip blank paragraph lines on paste and save.
+pub fn auto_remove_empty_lines() -> bool { AUTO_REMOVE_EMPTY_LINES.load(Ordering::Relaxed) }
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str { match lang() { Lang::Zh => zh, Lang::En => en, l => crate::l10n::get(l, zh).unwrap_or(en) } }
 /// `localized_format!` for a given language: `zh` / `en` build the two
 /// originals; other languages refill their translation of `template`.
@@ -98,7 +101,11 @@ pub fn browser_at(i: usize) -> String {
 pub fn quick_new_markdown_in(markdown_folder: bool) -> bool { quick_new_markdown(&prefs(), markdown_folder) }
 
 fn quick_new_markdown(p: &Preferences, markdown_folder: bool) -> bool {
-    match p.new_default.as_str() { "markdown" => true, "doc" => false, _ => markdown_folder || p.last_new == "markdown" }
+    match p.new_default.as_str() {
+        "markdown" => true,
+        "doc" => false,
+        _ => if p.last_new.is_empty() { true } else { markdown_folder || p.last_new == "markdown" },
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -192,6 +199,9 @@ pub struct Preferences {
     /// letters or digits. Off by default.
     #[serde(default)]
     pub cjk_spacing: bool,
+    /// 自动删除空行: strip empty paragraph lines on paste and save (preserving code blocks).
+    #[serde(default)]
+    pub auto_remove_empty_lines: bool,
     /// 外观's font lists: 收藏 (both lists share it) and the last families
     /// picked for each, newest first.
     #[serde(default)]
@@ -331,7 +341,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: None, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
+        Preferences { theme: String::new(), feishu: None, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, auto_remove_empty_lines: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
     }
 }
 
@@ -415,6 +425,7 @@ fn apply(p: Preferences) {
     MOTION_HIGH.store(p.motion == "high", Ordering::Relaxed);
     TYPEWRITER.store(p.typewriter, Ordering::Relaxed);
     PARAGRAPH_FOCUS.store(p.paragraph_focus, Ordering::Relaxed);
+    AUTO_REMOVE_EMPTY_LINES.store(p.auto_remove_empty_lines, Ordering::Relaxed);
     TITLE_MODE.store(title_mode_of(&p.title_size), Ordering::Relaxed);
     VIM.store(p.vim, Ordering::Relaxed);
     VIM_IME.store(p.vim_ime, Ordering::Relaxed);
@@ -2067,6 +2078,8 @@ impl Workspace {
                     switch("pref-backspace-title", p.backspace_to_title).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.backspace_to_title = !p.backspace_to_title, cx)))).into_any_element(),
                 row(tr("中英文之间自动加空格", "Space between Chinese and English"), desc(cjk),
                     switch("pref-cjk-spacing", p.cjk_spacing).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.cjk_spacing = !p.cjk_spacing, cx)))).into_any_element(),
+                row(tr("自动删除空行", "Auto-remove empty lines"), desc(tr("粘贴及保存文档时自动清除空白段落行，保留代码块内空行。也可随时使用「编辑 › 清理空行」或文档菜单一键清理。", "Automatically removes blank paragraph lines on paste and save while keeping blank lines inside code blocks. Also available via Edit › Remove Empty Lines.")),
+                    switch("pref-auto-remove-empty-lines", p.auto_remove_empty_lines).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.auto_remove_empty_lines = !p.auto_remove_empty_lines, cx)))).into_any_element(),
             ].into_iter().chain((!ios).then(|| {
                 row(tr("Vim 编辑模式", "Vim mode"), Some(tr("在正文里使用 Vim 的按键：普通、插入和可视模式，按 Esc 回到普通模式。按 ⌘⇧J 随时开关。", "Use Vim keys in the document: Normal, Insert and Visual modes; Esc returns to Normal. ⌘⇧J turns it on and off.").replace("⌘⇧J", vim_key).into()),
                     switch("pref-vim", p.vim).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.vim = !p.vim, cx)))).into_any_element()
@@ -2076,10 +2089,10 @@ impl Workspace {
             })).collect()))
             .when(!ios, |d| d.child(group("group-new", Some(tr("新建", "New")), vec![
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
-                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "What ⌘N creates; “Last used” repeats the type you last picked from the New menu.").replace("⌘N", new_key).into()), {
-                    let sel = match p.new_default.as_str() { "doc" => 1, "markdown" => 2, _ => 0 };
-                    self.select("quick-new", vec![tr("记住上次", "Last used"), tr("文档", "Document"), "Markdown"], sel,
-                        |w, i, cx| w.set_pref(|p| p.new_default = ["", "doc", "markdown"][i].into(), cx), cx)
+                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；默认推荐 Markdown (.md) 通用纯文本格式，富文本文档 (.xml) 支持分栏、文字配色与子页面。", "What ⌘N creates. Markdown (.md) is portable plain text (recommended default); Rich Document (.xml) adds columns, text colors and sub-pages.").replace("⌘N", new_key).into()), {
+                    let sel = match p.new_default.as_str() { "markdown" => 1, "doc" => 2, _ => 0 };
+                    self.select("quick-new", vec![tr("记住上次", "Last used"), "Markdown (.md)", tr("富文本文档 (.xml)", "Rich Document (.xml)")], sel,
+                        |w, i, cx| w.set_pref(|p| p.new_default = ["", "markdown", "doc"][i].into(), cx), cx)
                 }).into_any_element(),
             ]))
             // the web has no note windows and no global shortcut
@@ -3402,10 +3415,12 @@ mod prefs_tests {
         assert!(super::quick_new_markdown(&back, false), "a fixed Markdown default wins over the last one made");
         let doc: Preferences = serde_json::from_str("{\"new_default\":\"doc\"}").unwrap();
         assert!(!super::quick_new_markdown(&doc, true), "a fixed 文档 default holds even in a Markdown folder");
+        let last_doc: Preferences = serde_json::from_str("{\"last_new\":\"doc\"}").unwrap();
+        assert!(!super::quick_new_markdown(&last_doc, false), "no fixed type: remembers Rich Document when picked last");
         let last: Preferences = serde_json::from_str("{\"last_new\":\"markdown\"}").unwrap();
         assert!(super::quick_new_markdown(&last, false), "no fixed type: the last one made");
         assert!(super::quick_new_markdown(&Preferences::default(), true), "no fixed type: Markdown in a Markdown folder");
-        assert!(!super::quick_new_markdown(&Preferences::default(), false));
+        assert!(super::quick_new_markdown(&Preferences::default(), false), "fresh install defaults to Markdown");
     }
 
     /// #510: preferences from before the sidebar was remembered open it; a hidden one is read back.

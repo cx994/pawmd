@@ -193,7 +193,10 @@ pub fn keepable(blocks: Vec<Block>) -> Vec<Block> {
     let mut out = vec![];
     for mut b in blocks {
         match &mut b.kind {
-            BlockKind::Callout { .. } | BlockKind::Grid | BlockKind::Column { .. } => {
+            BlockKind::Callout { md, .. } => {
+                if md.is_none() { *md = Some("tip".into()); }
+            }
+            BlockKind::Grid | BlockKind::Column { .. } => {
                 if !b.text.text.is_empty() { out.push(Block { kind: BlockKind::Text, children: vec![], ..b.clone() }); }
                 out.extend(keepable(b.children));
                 continue;
@@ -2300,11 +2303,14 @@ mod tests {
         assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Countdown(_))), "{:?}", doc.blocks);
         let kept = keepable(doc.blocks);
         let out = crate::docxml::serialize(&Document { blocks: kept.clone(), ..Default::default() });
-        assert!(out.contains("<time") && !out.contains("<button") && !out.contains("<callout") && !out.contains("<grid") && !out.contains("<countdown"), "{out}");
+        assert!(out.contains("<time") && !out.contains("<button") && out.contains("<callout") && out.contains("md-type=\"tip\"") && !out.contains("<grid") && !out.contains("<countdown"), "{out}");
         assert!(out.contains("<p>提示</p>") && out.contains("<p>左</p>") && out.contains("<blockquote>") && out.contains("<latex>x^2</latex>"), "{out}");
         // Saved as Markdown and read back, nothing more goes missing.
         let md = write_file(&Document { blocks: kept.clone(), ..Default::default() }, "", None);
-        assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)).matches("<p>").count(), out.matches("<p>").count(), "{md}");
+        assert!(md.contains("> [!tip]"), "{md}");
+        let back = crate::docxml::serialize(&parse_file(&md, "", None));
+        assert!(back.contains("<callout") && back.contains("提示"), "{back}");
+        assert_eq!(back.matches("<p>").count(), out.matches("<p>").count(), "{md}");
     }
 
     #[test]
