@@ -454,9 +454,7 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, window, cx| w.open_search(window, cx)))))
             .child(div().h(px(TITLE_H)).flex_none().px(px(16.)).text_size(px(34.)).line_height(px(41.)).font_weight(FontWeight::BOLD).text_color(color::foreground()).truncate()
                 .child(ui_text(title.clone())));
-        // Its folder still coming down (a first download): skeleton cards after what is here, not 还是空的.
-        let downloading = self.first_downloading(&fid, cx);
-        if entries.is_empty() && !downloading {
+        if entries.is_empty() {
             column = column.child(div().h(px(vh - top - BAR_H - SEARCH_H - TITLE_H - 80.)).flex().child(crate::trash::empty_state("illus/empty-list.svg", tr("这个文件夹还是空的", "This folder is empty"))));
         }
         let n = entries.len();
@@ -468,15 +466,6 @@ impl Workspace {
         } else { self.phone_cards(&entries, y, vh - top - BAR_H, window, cx) };
         // The previews those cards asked for are built between frames.
         self.pump_thumbs(cx);
-        // as `phone_cards` lays its cards out: two columns, their gap
-        let (rows, rows_h) = if downloading {
-            let vw = f32::from(window.viewport_size().width);
-            let col_w = (vw - 32. - 20.) / 2.;
-            let card_h = (col_w * 1.2).round();
-            let count = if n == 0 { 6 } else { 2 };
-            let skel = self.skeleton_cards(count, n, 2, col_w, card_h, 20., window);
-            (div().flex_none().child(rows).child(div().pt(px(if n == 0 { 8. } else { 0. })).px(px(16.)).child(skel)), rows_h + (count / 2) as f32 * (card_h + 20.) + 8.)
-        } else { (rows, rows_h) };
         // Tall enough to scroll the search field away however short the list; clear of 新建 and the home indicator.
         let fill = (vh - top - BAR_H - TITLE_H - rows_h).max(FAB + 32. + bottom);
         column = column.child(rows).child(div().h(px(fill)).flex_none());

@@ -49,8 +49,6 @@ pub const HELP: &str = "paw — read, search, edit and script a PawMD library
 
   paw folders [add PATH | remove NAME | rename NAME NEW | order NAME…]   the sidebar's top-level folders
   paw open DOC[#REF] | --folder F | --trash | --todos   show it in PawMD, at that block
-  paw sync login|logout|status|devices|on F|off F|now [F]|list-remote|clone LIB DEST|history DOC|restore DOC V|export DEST
-                                         PawMD's cloud sync (`paw help sync`)
 
   paw run [FILE|-] [-e CODE]           a JavaScript script, as one transaction
   paw call OP [JSON]                   any operation by name (what run's lib calls)
@@ -72,12 +70,11 @@ own, paths starting in it), --json (or --format json): output and errors as
 JSON. Exit codes: 0 done; 2 usage, bad_args; 3 not_found, ambiguous, stale_ref;
 4 stale_rev, conflict; 1 the rest (io, confirm, exists, bad_kind…).
 
-paw ships inside PawMD (https://quiet.md). On macOS, Settings › 连接
-Agent › 安装命令行工具 links it into ~/.local/bin (or link
-/Applications/PawMD.app/Contents/MacOS/paw there yourself); brew install
---cask quiet-md and the Windows installer put it on the PATH; on Linux it is bin/quiet
-in the .tar.gz, and the AppImage runs it when called as quiet. The agent
-skill: npx skills add s1dashu/quiet-md.";
+paw ships inside PawMD (https://github.com/cx994/pawmd). On macOS, Settings › Agent
+› 安装命令行工具 links it into ~/.local/bin (or link
+/Applications/PawMD.app/Contents/MacOS/paw there yourself); the Windows installer
+puts it on the PATH; on Linux it is bin/paw in the package, and the AppImage runs
+it when called as paw. The agent skill: npx skills add cx994/pawmd.";
 
 /// (names, usage and notes).
 const COMMANDS: &[(&[&str], &str)] = &[
@@ -444,7 +441,7 @@ app; that is `paw open`).
 
 An MCP server on stdin/stdout with two tools: `paw` (a command line) and
 `paw_run` (a script). For agents that speak MCP but have no shell. E.g. in
-an MCP client's settings: {\"command\": \"quiet\", \"args\": [\"mcp\"]}"),
+an MCP client's settings: {\"command\": \"paw\", \"args\": [\"mcp\"]}"),
     (&["folders"], "paw folders [ls] | paw folders add PATH [--force] | paw folders remove NAME|PATH|KEY
 paw folders rename NAME|PATH|KEY NEW | paw folders order NAME|KEY…
 
@@ -462,30 +459,6 @@ PawMD shows the change within a few seconds. --dry-run checks, writes nothing.
 
   paw folders add ~/Documents/Notes
   paw folders remove Notes"),
-    (&["sync"], "paw sync login [--device] | logout [--everywhere] | status [--json]
-paw sync devices [--json] | devices sign-out ID
-paw sync on FOLDER [--join LIBRARY] | off FOLDER | now [FOLDER] [--merge]
-paw sync list-remote | clone LIBRARY DEST | history DOC | restore DOC VERSION | export DEST
-
-PawMD's cloud sync. This computer's CLI and app are one device: one sign-in
-(kept in the system keychain), one set of synced folders. `login` opens the
-browser to sign in with Google (--device: a code to enter on another device);
-`logout --everywhere` signs every device of the account out first. `devices`
-lists where the account is signed in; `devices sign-out ID` signs one out
-(its folders stay on it).
-`on` uploads a top-level folder (resumable) and keeps it synced; --join links
-it to a library already in the cloud instead of making one. `off` stops; the
-files stay. `now` syncs one folder, or every synced one (one that can't says
-why on its line, the rest still sync); when both the folder and the
-cloud already had files, --merge puts them together. `list-remote` lists the
-cloud's libraries, `clone` downloads one into a new or empty DEST and adds it
-to PawMD's folders. `history` lists a document's cloud versions (DOC as
-FOLDER/path or a path on disk), `restore` puts one back (its number or
-commit) as a new edit. `export` downloads every library into DEST.
-PAWMD_CLOUD_API picks the service (default https://api.pawmd.md).
-
-  paw sync on Notes
-  paw sync history Notes/周报.xml && paw sync restore Notes/周报.xml 2"),
     (&["open"], "paw open DOC[#REF] [--dry-run] | paw open --folder FOLDER | paw open --trash
 
 Shows the document in PawMD, scrolled to the block REF names and with that
@@ -517,7 +490,7 @@ list (`ls --json` says `pinned`). The file itself is not touched.
 paw counts how often its commands run: per day, how many ran and failed and
 which commands (by name), under a random id for this computer. Never the
 library, documents, titles or arguments. Finished days are sent once a day to
-telemetry.pawmd.md, with quiet's version and the system (macos/windows, arm or
+telemetry.pawmd.md, with paw's version and the system (macos/windows, arm or
 x86). `status` shows what is kept and waiting; `off` stops it and forgets the
 id. Nothing is counted while DO_NOT_TRACK or PAWMD_NO_TELEMETRY is set, in CI,
 or while Settings › General › Anonymous usage statistics (设置 › 通用 › 匿名使用统计)
@@ -526,8 +499,8 @@ is off in PawMD (untouched, it follows Check for updates automatically)."),
 paw guide import [--in FOLDER] [--lang zh|en]
 
 The full guide for agents: addressing, every command, the script API,
-examples. It matches this quiet; the agent skill (npx skills add
-s1dashu/quiet-md) carries the same guide as its reference.
+examples. It matches this paw; the agent skill (npx skills add
+cx994/pawmd) carries the same guide as its reference.
 
 `guide import` is Settings › About › Import the latest guide (设置 › 关于 ›
 导入最新的开始指南): the Getting started guide (开始指南) that comes with this

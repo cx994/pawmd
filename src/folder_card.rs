@@ -267,15 +267,6 @@ fn plate_path(o: Point<Pixels>, w: f32, h: f32, lift: f32) -> Option<gpui::Path>
     pb.build().ok()
 }
 
-/// A folder still on its way (iOS's 文件夹 page while the account's folders come down): a folder
-/// card's outline in grey, `lit` (0–1) the light passing over it, as `loading::sidebar_rows`.
-pub(crate) fn folder_skeleton(w: f32, h: f32, lit: f32) -> impl IntoElement {
-    let a = if theme::dark() { 0.10 + 0.08 * lit } else { 0.05 + 0.05 * lit };
-    canvas(|_, _, _| {}, move |b, _, window, _| {
-        if let Some(path) = plate_path(b.origin, w, h, 0.) { window.paint_path(path, ca(craft::N1000, a)); }
-    }).w(px(w)).h(px(h))
-}
-
 /// The frosted front: a sheet whose top steps down from a raised left part,
 /// milky at the top and nearly opaque where the name sits, with a lit edge.
 fn glass(o: Point<Pixels>, p: &Pose, window: &mut Window) {

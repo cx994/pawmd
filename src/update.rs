@@ -269,7 +269,7 @@ pub fn install(cx: &mut App) {
 }
 
 /// Where a copy that cannot update itself gets the new version.
-const WEBSITE: &str = "https://quiet.md";
+const WEBSITE: &str = "https://github.com/cx994/pawmd/releases";
 
 fn install_failed(e: &str, cx: &mut App) {
     use crate::settings::tr;
@@ -778,10 +778,6 @@ struct Proxy { url: String, bypass: String }
 /// The proxy set in macOS's network settings or Windows's Internet Options,
 /// which curl does not read itself. None when the environment names a proxy
 /// (curl takes that one) and on Linux, where the environment is the convention.
-/// The system's proxy as a URL, for cloud sync's own HTTP (which reads only the environment's).
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn proxy_url() -> Option<String> { system_proxy().map(|p| p.url) }
-
 fn system_proxy() -> Option<Proxy> {
     let env = ["https_proxy", "HTTPS_PROXY", "http_proxy", "all_proxy", "ALL_PROXY"];
     if env.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) { return None }

@@ -74,15 +74,14 @@ fn ease(t: f32) -> f32 { let t = t.clamp(0., 1.); t * t * (3. - 2. * t) }
 
 /// The first listing, while it runs and as it fades; or a folder just added
 /// (`over`: what the window shows stays, the layer comes only if it takes a while).
-pub struct Load { started: Instant, done: Option<Instant>, fading: Option<Instant>, frames: u8, progress: Arc<ListProgress>, over: bool, remote: bool }
+pub struct Load { started: Instant, done: Option<Instant>, fading: Option<Instant>, frames: u8, progress: Arc<ListProgress>, over: bool }
 impl Global for Load {}
 
 impl Load {
     pub fn phase(&self) -> Phase { Phase::at(self.started, self.done, self.fading, Instant::now()) }
     /// (documents gone through, of how many; 0 until the folders are scanned).
-    /// The line under the title: how far the listing got, or the web client's download.
+    /// The line under the title: how far the listing got.
     pub fn line(&self) -> String {
-        if self.remote { return tr("正在从云端下载…", "Downloading from the cloud…").to_string() }
         let (done, total) = self.counts();
         progress_line(done, total)
     }
@@ -111,22 +110,8 @@ pub fn t(cx: &App) -> f32 { cx.try_global::<Load>().map_or(0., |l| l.started.ela
 pub fn active(cx: &App) -> bool { phase(cx).loading() }
 /// `Load::cover`.
 pub fn cover(cx: &App) -> f32 { cx.try_global::<Load>().map_or(0., Load::cover) }
-/// The web client's first download (`begin_remote`): the layer says how far it is.
-#[cfg(target_family = "wasm")]
-pub fn remote(cx: &App) -> bool { cx.try_global::<Load>().is_some_and(|l| l.remote) }
 /// A folder being added: the sidebar keeps its rows.
 pub fn adding(cx: &App) -> bool { cx.try_global::<Load>().is_some_and(|l| l.over) }
-
-/// The web client's first download of a library (src/cloud/web.rs): the same layer while it
-/// comes down, and its fade once it is here.
-#[cfg(target_family = "wasm")]
-pub fn begin_remote(cx: &mut App) {
-    cx.set_global(Load { started: Instant::now(), done: None, fading: None, frames: 0, progress: Arc::default(), over: false, remote: true });
-}
-#[cfg(target_family = "wasm")]
-pub fn end_remote(cx: &mut App) {
-    if let Some(l) = cx.try_global::<Load>() && l.done.is_none() { cx.global_mut::<Load>().done = Some(Instant::now()); }
-}
 
 /// The entries a new window starts with: listed here when quick enough,
 /// else none for now (`None`): the listing goes on in the background and
@@ -168,7 +153,7 @@ fn start(store: &mut crate::shared_store::SharedStore, keys: Vec<String>, over: 
         }).collect::<Vec<_>>()
     });
     store.begin_loading();
-    cx.set_global(Load { started, done: None, fading: None, frames: 0, progress, over, remote: false });
+    cx.set_global(Load { started, done: None, fading: None, frames: 0, progress, over });
     // A folder added under what the window shows needs no wait: nothing is blank meanwhile.
     match cx.foreground_executor().block_with_timeout(if over { Duration::ZERO } else { WAIT }, task) {
         Ok(done) => {

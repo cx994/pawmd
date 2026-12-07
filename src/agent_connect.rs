@@ -14,7 +14,7 @@ use gpui::{prelude::FluentBuilder, *};
 use {crate::design::ButtonSize, std::path::PathBuf};
 
 /// What the agent follows to install the skill and the CLI (`docs/AGENT_INSTALL.md`).
-const GUIDE: &str = "https://github.com/s1dashu/quiet-md/blob/main/docs/AGENT_INSTALL.md";
+const GUIDE: &str = "https://github.com/cx994/pawmd/blob/main/docs/AGENT_INSTALL.md";
 
 /// The sentence to paste to the agent.
 fn prompt() -> String {
@@ -22,7 +22,7 @@ fn prompt() -> String {
 }
 
 /// The skill's install line (Vercel's `skills` CLI, the agents' common installer).
-const SKILL_ADD: &str = "npx skills add s1dashu/quiet-md";
+const SKILL_ADD: &str = "npx skills add cx994/pawmd";
 
 /// The `paw` beside the app's own binary (in the .app on macOS, the install
 /// folder on Windows, `bin/` on Linux).
@@ -107,15 +107,18 @@ pub(crate) fn page(cx: &mut Context<Workspace>) -> AnyElement {
             .into_any_element())
     };
     #[cfg(target_os = "windows")]
-    let platform = Some(small(tr("安装程序已把 quiet 加入 PATH，新开的终端里就能用。", "The installer puts quiet on your PATH; open a new terminal to use it.")).into_any_element());
+    let platform = Some(small(tr("安装程序已把 paw 加入 PATH，新开的终端里就能用。", "The installer puts paw on your PATH; open a new terminal to use it.")).into_any_element());
     #[cfg(target_os = "linux")]
-    let platform = Some(small(tr("quiet 在安装包的 bin 文件夹里，和 PawMD 放在一起。", "quiet is in the package's bin folder, beside PawMD.")).into_any_element());
+    let platform = Some(small(tr("paw 在安装包的 bin 文件夹里，和 PawMD 放在一起。", "paw is in the package's bin folder, beside PawMD.")).into_any_element());
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let platform: Option<AnyElement> = None;
-    let cli_body = platform.into_iter().chain([code("copy-cli", tr("paw ls\npaw read 文件夹/文档\npaw help", "paw ls\npaw read Folder/Note\npaw help").into(), cx).into_any_element()]).collect();
-    let cli = part("CLI", None, tr("Skill 配套的命令行工具：在终端里用 quiet 命令列出、读写、搜索文档和数据库。", "The command the skill uses: list, read, write and search documents and databases with quiet."), cli_body);
+    let cli_body = platform.into_iter().chain([code("copy-cli", tr("paw ls\npaw todos --status today\npaw read 文件夹/文档\npaw help", "paw ls\npaw todos --status today\npaw read Folder/Note\npaw help").into(), cx).into_any_element()]).collect();
+    let cli = part("CLI", None, tr("Skill 配套的命令行工具：在终端里用 paw 命令列出、读写、搜索文档、待办与提醒。", "The command the skill uses: list, read, write and search documents, todos and reminders with paw."), cli_body);
+    let mcp = part("MCP", None, tr("给支持 MCP 的客户端（Claude Code、Codex、Cursor 等）直接接入本地文档库和提醒。", "Connect MCP clients (Claude Code, Codex, Cursor, etc.) directly to your local library and reminders."), vec![
+        code("copy-mcp", "{\"command\": \"paw\", \"args\": [\"mcp\"]}".into(), cx).into_any_element(),
+    ]);
     let card = |id: &'static str, part: AnyElement| crate::design::Card::new(id).w_full().overflow_hidden().child(part).into_any_element();
     div().w_full().flex().flex_col().gap(px(geo().section_gap))
-        .child(card("agents-skill", skill)).child(card("agents-ask", ask)).child(card("agents-cli", cli))
+        .child(card("agents-skill", skill)).child(card("agents-ask", ask)).child(card("agents-cli", cli)).child(card("agents-mcp", mcp))
         .into_any_element()
 }

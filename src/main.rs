@@ -31,7 +31,6 @@ mod assets;
 mod changelog;
 mod guides;
 mod clipboard;
-mod cloud;
 #[cfg(feature = "devtools")]
 mod devtools;
 /// Without the `devtools` feature (release builds) nothing reads FDL_SCRIPT;
@@ -116,10 +115,6 @@ mod font_classes;
 mod font_downloads;
 #[cfg(target_os = "ios")]
 mod url_session;
-#[cfg(target_os = "ios")]
-mod ios_auth;
-#[cfg(target_os = "ios")]
-mod ios_apple;
 mod gallery;
 mod shortcuts;
 #[allow(dead_code, unused_imports)]
@@ -250,7 +245,6 @@ fn start(existed: bool, scripted: bool, opening: impl FnOnce() -> fdl_core::top_
     }
     sticky_note::maybe_auto_open(cx);
     update::init(cx);
-    cloud::init(cx);
     usage::init(cx);
     devtools::before_windows();
     // Started to open Markdown files: they may all be outside the library, each in a window of its own (#523).
@@ -315,9 +309,6 @@ fn main() {
     // The store asks the system whether a library is in iCloud through this.
     #[cfg(target_os = "macos")]
     store::set_ubiquity_probe(import_sources::ubiquitous);
-    // Other devices' conflict notes name this one "iPhone" / "iPad", not "iOS 15df".
-    #[cfg(target_os = "ios")]
-    if let Some(m) = ios_auth::device_model() { store::set_device_name(&m) }
     let root = store::Store::legacy_dir();
     let fixed = std::env::var_os("PAWMD_HOME").is_some();
     logging::write(&format!("library {}", root.display()));
@@ -331,10 +322,8 @@ fn main() {
     // opening the top-level folders (the guides come in the current format,
     // so a new library has nothing to upgrade) run beside GPUI's own
     // start-up, which takes longer; `start` waits for them.
-    // iOS holds only the account's cloud folders (`cloud::sync_first`): no library of its own, no guides.
-    let local = !cloud::sync_first() || fixed;
-    let seed = local && (fixed || !existed) && (!scripted || selftest::active());
-    let first = local && !existed && !scripted && !fixed;
+    let seed = (fixed || !existed) && (!scripted || selftest::active());
+    let first = !existed && !scripted && !fixed;
     let chinese = seed && settings::prefs().lang() == settings::Lang::Zh;
     let opening = std::thread::spawn(move || {
         if seed && let Err(err) = guides::initialize(&root, chinese) {

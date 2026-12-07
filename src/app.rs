@@ -356,14 +356,6 @@ pub enum Confirm {
     Migrate(crate::store::ConsentReason),
     /// 从侧栏移除 a top-level folder (key, name): the folder and its files stay.
     RemoveFolder(String, String),
-    /// Cloud sync's 从云端删除 for a top-level folder (key, name): its files here stay.
-    RemoveFromCloud(String, String),
-    /// The web client's session ended (signed out elsewhere, run out, the account deleted) with
-    /// these files not in the cloud: 重新登录 / 下载这些文件 / 清除 this browser's copies.
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    ClearBrowser(Vec<String>),
-    /// Settings › Sync's 注销账号 (the account's email): everything in the cloud is deleted.
-    DeleteAccount(String),
     /// 转换为 Markdown / 转换为 PawMD 文档 when the other format drops something.
     Convert { id: String, markdown: bool, losses: Vec<crate::markdown::Loss> },
     /// Dropped on the sidebar from outside: import it into the library there?
@@ -477,8 +469,6 @@ pub struct Workspace {
     pub create_menu: Option<(Option<String>, Point<Pixels>, SharedString)>,
     /// The 新建 menu's keyboard and 导入 submenu.
     pub create_nav: crate::folders::CreateNav,
-    /// The account row's menu (web client, iOS), open: the row's bounds when it was pressed (`hang` places the menu).
-    pub account_menu: Option<Bounds<Pixels>>,
     /// A breadcrumb's "…" open: the crumbs it folds, where its menu hangs.
     pub crumb_menu: Option<(Vec<crate::folders::Crumb>, Point<Pixels>, Anchor)>,
     pub folder_drag: crate::sidebar_drag::SidebarDrag,
@@ -498,10 +488,6 @@ pub struct Workspace {
     preloaded: Option<(String, anyhow::Result<crate::store::ReadMarkdown>)>,
     pub status: SaveStatus,
     pub row_menu: Option<RowMenu>,
-    /// Cloud sync: the sidebar's amber dot explaining itself (folder key, where it hangs).
-    pub cloud_pop: Option<(String, Point<Pixels>)>,
-    /// The document and its folder's count of conflict records the editor's bars were read for.
-    pub conflicts_for: Option<(String, usize)>,
     pub rename: Option<Rename>,
     pub(crate) file_history: crate::file_history::FileHistory,
     /// 前往 › 后退 / 前进.
@@ -640,8 +626,6 @@ impl Workspace {
         // 文档字体's download list shows progress and what arrived.
         cx.observe_global::<crate::font_downloads::Tick>(|ws, cx| if ws.font_menu.is_some() { cx.notify() }).detach();
         cx.observe_global::<crate::font_downloads::Changed>(|_, cx| cx.notify()).detach();
-        // cloud sync: Settings › Sync, the sidebar's marks and the conflict bars follow its status
-        if cx.has_global::<crate::cloud::Cloud>() { cx.observe_global::<crate::cloud::Cloud>(|_, cx| cx.notify()).detach(); }
         if !cx.has_global::<SharedStore>() { cx.set_global(SharedStore::open()); }
         let mut store = cx.global::<SharedStore>().clone();
         // A big library's first listing goes on in the background (`loading`).
@@ -703,7 +687,7 @@ impl Workspace {
                     }
                     // An attachment another program wrote meanwhile: its card says so.
                     if let Some(ed) = this.editor.clone() { ed.update(cx, |e, cx| e.files_changed(cx)); }
-                    crate::update::check_if_stale(cx); crate::usage::opened(); crate::cloud::Cloud::focused(cx); cx.notify();
+                    crate::update::check_if_stale(cx); crate::usage::opened(); cx.notify();
                 }
                 else if !this.store.file_task_busy() { this.cancel_card_drag(cx); this.end_folder_drag(true, cx); this.cancel_shortcut_recording(cx); if !this.tree_writes_pending() { this.flush(cx); } }
             }),
@@ -886,7 +870,6 @@ impl Workspace {
             folder_current: None,
             create_menu: None,
             create_nav: Default::default(),
-            account_menu: None,
             crumb_menu: None,
             folder_drag: Default::default(),
             tree_writes: Default::default(),
@@ -897,8 +880,6 @@ impl Workspace {
             preloaded: None,
             status: SaveStatus::Idle,
             row_menu: None,
-            cloud_pop: None,
-            conflicts_for: None,
             rename: None,
             file_history: Default::default(),
             nav: Default::default(),
@@ -981,8 +962,7 @@ impl Workspace {
     /// when that is set; the site's live demo always starts there, so
     /// visitors see the whole notebook first.
     fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // iOS starts on a top-level folder's page (`start_top`, picked as the window draws: its folders may still be coming).
-        if crate::settings::prefs().start_folder || cfg!(target_family = "wasm") || crate::cloud::sync_first() { self.view = View::Default; return }
+        if crate::settings::prefs().start_folder || cfg!(target_family = "wasm") { self.view = View::Default; return }
         // Nothing read yet (a first launch, the guides all at `opened == 0`): the default folder's
         // first document in the sidebar's order — the 欢迎使用 guide — opened and picked out in
         // the tree; else the document read last.
@@ -1316,7 +1296,6 @@ impl Workspace {
                     this.duplicate_doc(&id, window, cx);
                 }
             }
-            EditorEvent::CloudPick(record, keep) => { let (r, k) = (record.clone(), *keep); cx.defer_in(window, move |w, _, cx| w.resolve_conflict(r, k, cx)); }
             EditorEvent::Leave => cx.defer_in(window, |this, window, cx| this.leave_board(window, cx)),
             // a 数据库's 笔记 cells (`table::notes`) work on the library directly: the lists follow
             EditorEvent::LibraryChanged => {
@@ -2451,13 +2430,8 @@ pub(crate) const HEADER_ACTIONS_GAP: f32 = 2.;
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::devtools::frame_begin();
-        // iOS, signed out: the sign-in page is the whole window (`cloud::ui::mobile`).
-        if let Some(gate) = self.sign_in_gate(cx) && (gate || !crate::cloud::Cloud::ready(cx)) {
-            return div().size_full().bg(crate::design::color::background()).child(self.render_sign_in(gate, window, cx)).into_any_element();
-        }
-        // No page picked: the default folder's page (iOS: the top-level folder read in last, `start_top`);
-        // with no folder open, the empty state. There is no page above the top-level folders.
-        if self.view == View::Default && let Some(row) = if crate::cloud::sync_first() { self.start_top(cx) } else { self.default_folder() } {
+        // No page picked: the default folder's page; with no folder open, the empty state.
+        if self.view == View::Default && let Some(row) = self.default_folder() {
             self.folder_current = Some(row.clone());
             self.view = View::Folder;
             self.expanded.insert(row);
@@ -2537,9 +2511,7 @@ impl Render for Workspace {
         let sidebar = sidebar.map(|s| if inset_top + inset_bottom > 0. { div().flex_none().h_full().pt(px(inset_top)).pb(px(if keyboard > 0. { 0. } else { inset_bottom })).child(s).into_any_element() } else { s });
         // A phone: over the note instead of beside it.
         let (sidebar, drawer_el) = if drawer { (None, sidebar.map(|s| self.render_drawer(s, window, cx))) } else { (sidebar, None) };
-        let mut row_menu = self.render_row_menu(window, cx);
-        row_menu.extend(self.render_cloud_pop(cx));
-        if cx.has_global::<crate::cloud::Cloud>() { self.sync_conflicts(cx); }
+        let row_menu = self.render_row_menu(window, cx);
         let phone_held = self.render_phone_held(window, cx);
         let resize = (self.sidebar_open && !drawer).then(|| self.render_resize_handle(window, cx));
         let resize_overlay = self.render_resize_overlay(cx);
@@ -2611,7 +2583,6 @@ impl Render for Workspace {
                         .children(self.render_shortcuts(cx)),
                 )
                 .into_any_element(),
-            View::Default if crate::cloud::sync_first() => self.render_cloud_home(window, cx),
             View::Default => self.render_empty(cx),
             View::Folder if self.phone_pages(window) => self.render_phone_list(window, cx),
             View::Folder => self.render_folder(window, cx),

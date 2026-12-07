@@ -508,7 +508,7 @@ impl Session {
             "find" => self.find(a),
             "load" => { let i = self.doc_arg(a)?; Ok(self.info(i)) }
             // `open` until 0.3: `paw open` is now showing a document in the app.
-            "open" => { eprintln!("quiet: operation \"open\" is now \"load\" (open will stop working in a later version)"); self.call("load", a) }
+            "open" => { eprintln!("paw: operation \"open\" is now \"load\" (open will stop working in a later version)"); self.call("load", a) }
             "outline" => self.outline(a),
             "read" => self.read(a),
             "blocks" => self.blocks(a),
