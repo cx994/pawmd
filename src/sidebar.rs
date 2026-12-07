@@ -224,8 +224,17 @@ impl Workspace {
 
         let (overdue, today) = crate::todos_view::attention_count_for(self, cx);
         let attention = overdue + today;
+        let saved_sticky_folder = crate::sticky_store::with_state(cx, |s| s.folder_id.clone());
+        let sticky_folder = crate::sticky_store::find_sticky_folder(&self.entries, &saved_sticky_folder);
+        self.folder_drag.sticky_folder = sticky_folder.clone();
+        let in_sticky_doc = self.view == View::Doc
+            && sticky_folder.as_deref().is_some_and(|fid| {
+                self.current.as_deref().is_some_and(|cid| {
+                    self.entries.iter().find(|e| e.id == cid).and_then(|e| e.meta.parent.as_deref()) == Some(fid)
+                })
+            });
         let todos_active = self.view == View::Todos;
-        let stickies_active = self.view == View::Stickies;
+        let stickies_active = self.view == View::Stickies || in_sticky_doc;
         let stickies_pinned = crate::stickies_view::pinned_count(cx);
         let nav = div()
             .flex_none()

@@ -134,6 +134,11 @@ impl Workspace {
     }
 
     pub(crate) fn open_folder(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let saved_sticky = crate::sticky_store::with_state(cx, |s| s.folder_id.clone());
+        if crate::sticky_store::find_sticky_folder(&self.entries, &saved_sticky).as_deref() == Some(id) {
+            self.show_view(View::Stickies, cx);
+            return true;
+        }
         // A folder with a 正文 has no page of its own: it is that document (#357).
         if let Some(note) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.note.clone()) { return self.try_open(&note, window, cx); }
         let target = id.to_string();
