@@ -106,8 +106,9 @@ fn quick_new_markdown(p: &Preferences, markdown_folder: bool) -> bool {
 pub struct Preferences {
     /// Document theme id (themes.rs); empty in files from before themes, see `feishu`.
     pub theme: String,
-    /// The old two-way switch, still written so older builds keep the base style.
-    pub feishu: bool,
+    /// The old two-way switch, still read so older files keep their base style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<bool>,
     /// Still written (true unless Chinese) so older builds show English for a language they lack.
     pub english: bool,
     /// `Lang::code`; empty in files from before it, where `english` decides.
@@ -330,13 +331,15 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
+        Preferences { theme: String::new(), feishu: None, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
     }
 }
 
 impl Preferences {
     pub fn theme_id(&self) -> String {
-        if !self.theme.is_empty() { self.theme.clone() } else if self.feishu { "feishu".into() } else { "craft".into() }
+        if !self.theme.is_empty() { self.theme.clone() }
+        else if let Some(feishu) = self.feishu { if feishu { "feishu".into() } else { "craft".into() } }
+        else { "clay".into() }
     }
     pub fn lang(&self) -> Lang {
         if matches!(self.language.as_str(), "zh-TW" | "zh-Hant") { return Lang::ZhTw; }
@@ -365,7 +368,7 @@ pub fn load() {
         let look = crate::store::Store::look_at(&root);
         let d = Preferences::default();
         p.theme = look.theme.unwrap_or(d.theme);
-        p.feishu = look.feishu.unwrap_or(d.feishu);
+        p.feishu = look.feishu.or(d.feishu);
         p.doc_family = look.doc_family.unwrap_or(d.doc_family);
         p.doc_size = look.doc_size.unwrap_or(d.doc_size);
     }
@@ -406,7 +409,7 @@ pub(crate) fn top_switched(cx: &mut App) {
 static THEMES_DIR: std::sync::Mutex<std::path::PathBuf> = std::sync::Mutex::new(std::path::PathBuf::new());
 
 fn apply(p: Preferences) {
-    FEISHU.store(p.feishu, Ordering::Relaxed);
+    FEISHU.store(p.feishu.unwrap_or(false), Ordering::Relaxed);
     LANG.store(p.lang() as u8, Ordering::Relaxed);
     crate::model::set_untitled(translate(crate::model::UNTITLED, p.lang()));
     MOTION_HIGH.store(p.motion == "high", Ordering::Relaxed);
@@ -553,7 +556,7 @@ pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     fdl_core::vfs::rename(tmp, path())?;
     // The document theme, font and 正文字号 are the top-level folder in front's (W21).
     if let Some(root) = look_dir() {
-        let look = crate::store::FolderLook { theme: Some(p.theme.clone()), feishu: Some(p.feishu), doc_family: Some(p.doc_family.clone()), doc_size: Some(p.doc_size.clone()) };
+        let look = crate::store::FolderLook { theme: Some(p.theme.clone()), feishu: p.feishu, doc_family: Some(p.doc_family.clone()), doc_size: Some(p.doc_size.clone()) };
         if crate::store::Store::look_at(&root) != look { crate::store::Store::save_look_at(&root, &look)?; }
     }
     apply(p.clone());
@@ -686,9 +689,8 @@ pub(crate) fn switch(id: impl Into<ElementId>, on: bool) -> crate::design::focus
     crate::design::focus::focusable(div().id(id.clone()).flex_none().flex().items_center().cursor_default().child(Switch::new(on).keyed(id)), 10.)
 }
 
-/// 外观 › 主题 CSS (duplicate, edit, restore a theme's stylesheet): hidden in
-/// this release while editing themes by hand settles.
-const THEME_CSS: bool = false;
+/// 外观 › 主题 CSS (duplicate, edit, restore, open folder for custom stylesheets).
+const THEME_CSS: bool = true;
 
 /// An open dropdown on 通用 (see `Workspace::select`): its choices, which one
 /// is picked and which is highlighted, and what picking one does.
@@ -1190,7 +1192,7 @@ fn phone(window: &Window) -> bool { theme::compact(f32::from(window.viewport_siz
 fn apply_theme(w: &mut Workspace, id: String, cx: &mut Context<Workspace>) {
     let feishu = themes::themes().iter().find(|t| t.id == id).is_some_and(|t| t.style.feishu);
     w.theme_menu = None;
-    w.set_pref(move |p| { p.theme = id; p.feishu = feishu; }, cx)
+    w.set_pref(move |p| { p.theme = id; p.feishu = Some(feishu); }, cx)
 }
 
 impl Workspace {
@@ -1685,7 +1687,7 @@ impl Workspace {
             Ok((new_id, p)) => {
                 themes::load(&new_id, themes::all_loaded(), || cx.text_system().all_font_names());
                 let feishu = themes::themes().iter().find(|t| t.id == new_id).is_some_and(|t| t.style.feishu);
-                self.set_pref(move |pr| { pr.theme = new_id; pr.feishu = feishu; }, cx);
+                self.set_pref(move |pr| { pr.theme = new_id; pr.feishu = Some(feishu); }, cx);
                 open_in_editor(&p, cx);
             }
             Err(e) => self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx),
@@ -1695,8 +1697,17 @@ impl Workspace {
     fn remove_theme(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Err(e) = themes::remove(id) { return self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx) }
         self.reload_themes(cx);
-        // A deleted theme of the user's own: back to Craft.
-        if !themes::themes().iter().any(|t| t.id == id) { self.set_pref(|p| { p.theme = "craft".into(); p.feishu = false; }, cx); }
+        // A deleted theme of the user's own: back to Clay.
+        if !themes::themes().iter().any(|t| t.id == id) { self.set_pref(|p| { p.theme = "clay".into(); p.feishu = Some(false); }, cx); }
+    }
+
+    fn open_themes_dir(&mut self, cx: &mut Context<Self>) {
+        let d = themes::dir();
+        if let Err(e) = fdl_core::vfs::create_dir_all(&d) {
+            self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx);
+            return;
+        }
+        cx.reveal_path(&d);
     }
 
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -2110,7 +2121,7 @@ impl Workspace {
         let sel = list.iter().find(|t| t.id == current).or_else(|| list.first());
         let (sel_id, sel_name, sel_path, customized, own, warnings) = match sel {
             Some(t) => (t.id.clone(), t.name().to_string(), t.path.clone(), t.customized(), t.bundled.is_none(), t.warnings.clone()),
-            None => ("craft".into(), "Craft".into(), None, false, false, vec![]),
+            None => ("clay".into(), tr("陶土", "Clay").into(), None, false, false, vec![]),
         };
         drop(list);
         let errors = themes::errors();
@@ -2223,6 +2234,7 @@ impl Workspace {
                         div().flex().items_center().gap(px(8.))
                             .when(customized || own, |d| d.child(link_button("theme-remove", if customized { tr("恢复默认", "Restore") } else { tr("删除", "Delete") })
                                 .on_click(cx.listener(move |w, _, _, cx| w.remove_theme(&rm_id, cx)))))
+                            .child(button("theme-open-dir", tr("打开目录", "Open Folder")).on_click(cx.listener(|w, _, _, cx| w.open_themes_dir(cx))))
                             .child(button("theme-duplicate", tr("复制为新主题", "Duplicate")).on_click(cx.listener(move |w, _, _, cx| w.duplicate_theme(&dup_id, cx))))
                             .child(button("theme-edit", tr("编辑 CSS", "Edit CSS")).on_click(cx.listener(move |w, _, _, cx| w.edit_theme(&edit_id, cx))))).into_any_element()
                 })).collect()))
@@ -3264,10 +3276,10 @@ mod preference_tests {
     use super::Preferences;
 
     #[test]
-    fn new_preferences_use_feishu_without_overriding_saved_themes() {
-        assert_eq!(Preferences::default().theme_id(), "feishu");
+    fn new_preferences_use_clay_without_overriding_saved_themes() {
+        assert_eq!(Preferences::default().theme_id(), "clay");
         for (json, expected) in [
-            (r#"{}"#, "feishu"),
+            (r#"{}"#, "clay"),
             (r#"{"feishu":false}"#, "craft"),
             (r#"{"feishu":true}"#, "feishu"),
             (r#"{"theme":"notion","feishu":false}"#, "notion"),

@@ -1,8 +1,8 @@
 # Document themes (CSS)
 
-Each document theme is a CSS file. Choose **Edit CSS** under Settings › Appearance to open the selected theme in your editor. Saving the file redraws documents in all windows.
+Each document theme is a CSS file. Choose **Edit CSS**, **Duplicate**, or **Open Folder** under Settings › Appearance to edit or add custom themes. Saving the file redraws documents in all windows.
 
-New installations use Feishu by default. Existing libraries retain their selection. The dropdown lists Feishu, Craft, Notion and Obsidian in that order. Selecting an option updates the page preview below it.
+New installations use **Clay** (`clay.css`) by default. Existing libraries retain their selection. The dropdown lists Clay, Feishu, Craft, Notion and Obsidian, plus any `.css` files placed in the themes folder. Selecting an option updates the page preview below it.
 
 - Each built-in file in `assets/themes/` specifies the current value of every property and serves as a complete example.
 - The first time you edit a built-in theme, the app copies it to `themes/<id>.css` in your library. The copy takes precedence and appears as modified in the menu. Restoring defaults deletes the copy.
