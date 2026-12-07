@@ -1,5 +1,5 @@
 use crate::capsule_scheduler::RectF;
-use crate::design::{Button, ButtonSize, MenuItem, Popover, color};
+use crate::design::{Button, ButtonSize, MenuItem, MenuLabel, MenuSeparator, Popover, color};
 use crate::on_top::{self, DisplayArea};
 use crate::settings::tr;
 use crate::sticky_content::{self, StickyNoteBody};
@@ -14,6 +14,7 @@ pub struct StickyCardView {
     focus: FocusHandle,
     menu: bool,
     resize: Option<(Point<Pixels>, RectF)>,
+    programmatic_until: Option<web_time::Instant>,
     save: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -35,11 +36,12 @@ impl StickyCardView {
         });
         let bounds = cx.observe_window_bounds(window, move |v, window, cx| {
             if !crate::sticky_note::is_card_instance(&v.doc_id, window.window_handle().window_id(), cx) { return; }
+            if v.programmatic_until.is_some_and(|t| web_time::Instant::now() < t) && !on_top::primary_mouse_down() { return; }
             v.capture_geometry(window, cx);
             v.save = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(350)).await;
                 let _ = this.update(cx, |v, cx| {
-                    if crate::sticky_note::is_card_instance(&v.doc_id, instance, cx) { sticky_store::flush_state(cx); }
+                    if crate::sticky_note::is_card_instance(&v.doc_id, instance, cx) { sticky_store::schedule_save(cx); }
                 });
             }));
         });
@@ -47,7 +49,28 @@ impl StickyCardView {
             if window.is_window_active() && window.focused(cx).is_none() { v.focus.focus(window, cx); }
             else if !window.is_window_active() && v.menu { v.menu = false; cx.notify(); }
         });
-        Self { doc_id, body, focus, menu: false, resize: None, save: None, _subs: vec![bounds, activation] }
+        Self { doc_id, body, focus, menu: false, resize: None,
+            programmatic_until: Some(web_time::Instant::now() + Duration::from_millis(240)),
+            save: None, _subs: vec![bounds, activation] }
+    }
+
+    fn move_to_display(&mut self, target: DisplayArea, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = on_top::window_anchor_on_display(window, cx).map(|(_, r)| r);
+        let w = cur.map_or(sticky_store::DEFAULT_CARD_W, |r| r.w);
+        let h = cur.map_or(sticky_store::DEFAULT_CARD_H, |r| r.h);
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(target.area.width), px(target.area.height)));
+        let raw_x = cur.map_or((target.area.width - w) / 2., |r| r.x);
+        let raw_y = cur.map_or(64., |r| r.y);
+        let [x, y, w, h] = sticky_store::clamp_card_bounds([raw_x, raw_y, w, h], area);
+        let rect = RectF { x, y, w, h }.clamped(target.area);
+        self.programmatic_until = Some(web_time::Instant::now() + Duration::from_millis(260));
+        on_top::set_bounds_on_display(window, &target, rect, cx);
+        let legacy = target.legacy_bounds(rect);
+        let anchor = target.anchor(rect);
+        let doc_id = self.doc_id.clone();
+        sticky_store::mutate_deferred(cx, |s| {
+            if let Some(pin) = s.get_pinned_mut(&doc_id) { pin.set_placement(legacy, Some(anchor)); }
+        });
     }
 
     pub fn capture_geometry(&mut self, window: &Window, cx: &mut App) {
@@ -80,19 +103,35 @@ impl Render for StickyCardView {
         let title = sticky_content::card(&self.doc_id, cx).map_or_else(|| tr("便签", "Sticky").into(), |c| c.title.clone());
         let (opacity, top) = sticky_store::with_state(cx, |s| s.get_pinned(&self.doc_id).map_or((94, true), |p| (p.opacity, p.on_top)));
         let more = self.menu.then(|| {
-            let mut menu = Popover::new("desktop-card-menu").menu().fit((f32::from(window.viewport_size().height) - 42.).max(0.)).absolute().top(px(36.)).right(px(6.)).w(px(158.))
+            let displays = on_top::list_displays(cx);
+            let current_display = on_top::window_anchor_on_display(window, cx).map(|(d, _)| d.id());
+            let mut menu = Popover::new("desktop-card-menu").menu().fit((f32::from(window.viewport_size().height) - 42.).max(0.)).absolute().top(px(36.)).right(px(6.)).w(px(if displays.len() > 1 { 224. } else { 158. }))
                 .child(MenuItem::new("card-on-top").label(tr("窗口置顶", "Always on top")).checked(top)
                     .on_click(cx.listener(move |v, _, window, cx| {
-                        sticky_store::mutate(cx, |s| if let Some(p) = s.get_pinned_mut(&v.doc_id) { p.on_top = !top; });
+                        sticky_store::mutate_deferred(cx, |s| if let Some(p) = s.get_pinned_mut(&v.doc_id) { p.on_top = !top; });
                         on_top::set(window, !top);
                         v.menu = false; cx.notify();
                     })));
             for value in [65, 80, 90, 100] {
                 menu = menu.child(MenuItem::new(("card-opacity", value as usize)).label(format!("{value}%")).checked(opacity == value)
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        sticky_store::mutate(cx, |s| if let Some(p) = s.get_pinned_mut(&v.doc_id) { p.opacity = value; });
+                        sticky_store::mutate_deferred(cx, |s| if let Some(p) = s.get_pinned_mut(&v.doc_id) { p.opacity = value; });
                         v.menu = false; cx.notify();
                     })));
+            }
+            if displays.len() > 1 {
+                menu = menu.child(MenuSeparator::new()).child(MenuLabel::new(tr("移动到屏幕", "Move to Display")));
+                for (ix, d) in displays.into_iter().enumerate() {
+                    let id = d.id;
+                    menu = menu.child(MenuItem::new(("card-display", ix)).label(d.label).checked(current_display == Some(id))
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.menu = false;
+                            if let Some(target) = on_top::display_by_id(id, cx) {
+                                v.move_to_display(target, window, cx);
+                            }
+                            cx.notify();
+                        })));
+                }
             }
             menu
         });

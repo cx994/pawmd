@@ -197,10 +197,14 @@ pub fn render_capture_shell(
 }
 
 impl QuickCaptureView {
-    fn new(prev_hwnd: usize, initial_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(prev_hwnd: usize, display: Option<&crate::on_top::DisplayArea>, local_rect: crate::capsule_scheduler::RectF, fallback_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mode = CaptureMode::from_pref(&crate::settings::prefs().quick_capture_mode);
         crate::on_top::make_borderless_transparent(window);
-        crate::on_top::set_bounds(window, initial_bounds.origin, initial_bounds.size);
+        if let Some(d) = display {
+            crate::on_top::set_bounds_on_display(window, d, local_rect, cx);
+        } else {
+            crate::on_top::set_bounds(window, fallback_bounds.origin, fallback_bounds.size);
+        }
         crate::on_top::set(window, true);
         crate::on_top::force_foreground(window);
 
@@ -355,15 +359,28 @@ pub fn toggle(cx: &mut App) {
     let prev_hwnd = crate::on_top::capture_foreground();
     let win_w = BAR_W + GUTTER_X * 2.;
     let win_h = BAR_H + GUTTER_TOP + GUTTER_BOT;
-    let area = cx.primary_display()
-        .map(|d| d.visible_bounds())
-        .unwrap_or_else(|| Bounds { origin: point(px(0.), px(0.)), size: size(px(1440.), px(900.)) });
-    let x = (f32::from(area.origin.x) + (f32::from(area.size.width) - win_w) / 2.).round();
-    let y = (f32::from(area.bottom()) - BOTTOM_OFFSET - BAR_H - GUTTER_TOP).max(f32::from(area.origin.y) + 16.).round();
-    let bounds = Bounds { origin: point(px(x), px(y)), size: size(px(win_w), px(win_h)) };
+    let display = crate::on_top::active_or_cursor_display(cx);
+    let (local_rect, window_bounds, display_id, fallback_bounds) = match &display {
+        Some(d) => {
+            let x = ((d.area.width - win_w) / 2.).max(0.).round();
+            let y = (d.area.height - BOTTOM_OFFSET - BAR_H - GUTTER_TOP).max(16.).round();
+            let rect = crate::capsule_scheduler::RectF { x, y, w: win_w, h: win_h }.clamped(d.area);
+            let wb = d.initial_bounds(rect);
+            let fb = Bounds { origin: point(px(x), px(y)), size: size(px(win_w), px(win_h)) };
+            (rect, wb, Some(d.id()), fb)
+        }
+        None => {
+            let x = ((1440. - win_w) / 2.).round();
+            let y = (900. - BOTTOM_OFFSET - BAR_H - GUTTER_TOP).max(16.).round();
+            let rect = crate::capsule_scheduler::RectF { x, y, w: win_w, h: win_h };
+            let fb = Bounds { origin: point(px(x), px(y)), size: size(px(win_w), px(win_h)) };
+            (rect, WindowBounds::Windowed(fb), None, fb)
+        }
+    };
 
     let res = cx.open_window(WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
+        display_id,
         window_background: WindowBackgroundAppearance::Transparent,
         kind: WindowKind::PopUp,
         app_id: Some(crate::APP_ID.into()),
@@ -373,7 +390,7 @@ pub fn toggle(cx: &mut App) {
         is_minimizable: false,
         focus: true,
         ..Default::default()
-    }, |window, cx| cx.new(|cx| QuickCaptureView::new(prev_hwnd, bounds, window, cx)));
+    }, |window, cx| cx.new(|cx| QuickCaptureView::new(prev_hwnd, display.as_ref(), local_rect, fallback_bounds, window, cx)));
 
     if let Ok(handle) = res {
         cx.set_global(CaptureHandle(Some(handle)));

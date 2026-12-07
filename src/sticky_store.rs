@@ -247,6 +247,10 @@ pub fn save_state(state: &StickyDesktopState) {
 pub struct StickyStateGlobal(pub StickyDesktopState);
 impl Global for StickyStateGlobal {}
 
+#[derive(Default)]
+struct StickySaveTask(Option<gpui::Task<()>>);
+impl Global for StickySaveTask {}
+
 pub fn state(cx: &App) -> StickyDesktopState {
     cx.try_global::<StickyStateGlobal>()
         .map(|g| g.0.clone())
@@ -265,6 +269,9 @@ pub fn init(cx: &mut App) {
     if !cx.has_global::<StickyStateGlobal>() {
         cx.set_global(StickyStateGlobal(load_state()));
     }
+    if !cx.has_global::<StickySaveTask>() {
+        cx.set_global(StickySaveTask::default());
+    }
 }
 
 pub fn mutate<R>(cx: &mut App, f: impl FnOnce(&mut StickyDesktopState) -> R) -> R {
@@ -276,6 +283,31 @@ pub fn mutate<R>(cx: &mut App, f: impl FnOnce(&mut StickyDesktopState) -> R) -> 
         save_state(&g.0);
     }
     r
+}
+
+/// Update in-memory `StickyDesktopState` immediately and coalesce disk writes onto a
+/// background executor so fold/retract/drag interactions never stall the UI thread.
+pub fn mutate_deferred<R>(cx: &mut App, f: impl FnOnce(&mut StickyDesktopState) -> R) -> R {
+    init(cx);
+    let g = cx.global_mut::<StickyStateGlobal>();
+    let before = g.0.clone();
+    let r = f(&mut g.0);
+    if g.0 != before {
+        schedule_save(cx);
+    }
+    r
+}
+
+pub fn schedule_save(cx: &mut App) {
+    init(cx);
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(180)).await;
+        let snapshot = cx.update(|cx| cx.try_global::<StickyStateGlobal>().map(|g| g.0.clone()));
+        if let Some(state) = snapshot {
+            cx.background_executor().spawn(async move { save_state(&state); }).await;
+        }
+    });
+    cx.global_mut::<StickySaveTask>().0 = Some(task);
 }
 
 /// Update in-memory `StickyDesktopState` without synchronous disk I/O (used during drag/resize);

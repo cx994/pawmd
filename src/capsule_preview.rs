@@ -49,8 +49,8 @@ impl CapsulePreviewView {
         cx.subscribe(&default_input, |v, _, _: &Submit, cx| v.submit(true, cx)).detach();
         cx.observe_window_activation(window, move |v, window, cx| {
             if !window.is_window_active() {
-                if v.menu { v.set_menu(false, cx); }
-                cx.defer(move |cx| sticky_note::preview_event(instance, Event::EditingChanged(false), cx));
+                if v.menu { v.menu = false; cx.notify(); }
+                cx.defer(move |cx| sticky_note::preview_event(instance, Event::PreviewBlurred { instance: instance.as_u64() }, cx));
             }
         }).detach();
         let note_tab = settings::prefs().sticky_mode == "note";
@@ -217,14 +217,28 @@ impl CapsulePreviewView {
     fn menu(&self, height: f32, cx: &Context<Self>) -> impl IntoElement {
         let p = settings::prefs();
         let hidden = sticky_note::desktop_stickies_hidden(cx);
-        let menu = Popover::new("rail-options").menu().fit((height - 46.).max(0.)).absolute().top(px(38.)).right(px(6.)).w(px(224.))
+        let displays = on_top::list_displays(cx);
+        let current_display = sticky_note::rail_display_id(cx);
+        let menu = Popover::new("rail-options").menu().fit((height - 46.).max(0.)).absolute().top(px(38.)).right(px(6.)).w(px(236.))
             .child(MenuItem::new("capsule-overview").label(tr("打开总览", "Open overview"))
-                .on_click(cx.listener(|v, _, w, cx| { v.set_menu(false, cx); Self::emit(cx, w, Event::HoldChanged(true)); })))
+                .on_click(cx.listener(|v, _, _, cx| { v.set_menu(false, cx); })))
             .child(MenuSeparator::new())
             .child(MenuLabel::new(tr("贴边位置", "Dock side")));
         let menu = [(DockSide::Left, tr("贴左", "Left")), (DockSide::Right, tr("贴右", "Right")), (DockSide::Float, tr("自由悬浮", "Float"))]
             .into_iter().fold(menu, |menu, (side, label)| menu.child(MenuItem::new(label).label(label).checked(p.sticky_dock == side.as_pref())
                 .on_click(cx.listener(move |_, _, _, cx| change_pref(move |p| p.sticky_dock = side.as_pref().into(), cx)))));
+        let menu = if displays.len() > 1 {
+            displays.into_iter().enumerate().fold(menu.child(MenuSeparator::new()).child(MenuLabel::new(tr("所在屏幕", "Display"))), |menu, (ix, d)| {
+                let id = d.id;
+                menu.child(MenuItem::new(("capsule-display", ix)).label(d.label).checked(current_display == Some(id))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.set_menu(false, cx);
+                        cx.defer(move |cx| sticky_note::move_rail_to_display(id, cx));
+                    })))
+            })
+        } else {
+            menu
+        };
         let menu = [65_u8, 80, 90, 100].into_iter().fold(menu.child(MenuLabel::new(tr("不透明度", "Opacity"))), |menu, percent| {
             menu.child(MenuItem::new(("capsule-percent", percent as usize)).label(format!("{percent}%")).checked(p.sticky_opacity == percent)
                 .on_click(cx.listener(move |_, _, _, cx| change_pref(move |p| p.sticky_opacity = percent, cx))))
