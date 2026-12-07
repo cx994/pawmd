@@ -28,6 +28,17 @@ use layout::{parent_rel, base_name, stem_of, join_rel};
 pub use meta::{Device, DeviceInfo, device, set_device_name};
 pub use migrate::{MigrationState, ConsentReason, DeviceHint, MigrationReport, RestoreReport, SyncService, sync_of, set_ubiquity_probe};
 
+/// `.pawmd/.gitignore`, written once when a library is created so a vault already in git keeps local files out.
+fn internal_gitignore() -> String {
+    const RULES: &[&str] = &[
+        ".lock", "index.json", "index.json.bak", "*.corrupt-*", "settings.json",
+        "history/", "history-trash/", "before-folders-*/", "trash/index.json", "trash/index.json.v5",
+        "meta/*.json.single", "meta/*.tmp/", "moving/", "removed-assets/", "migration.json", "migration.json.rejected",
+        "*.sqlite-journal", "*.tmp", ".DS_Store", "Thumbs.db",
+    ];
+    format!("# PawMD：本机文件，不进 git\n{}\n", RULES.join("\n"))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     /// A folder, by its name on disk.
@@ -817,12 +828,6 @@ fn write_atomic_then(path: &std::path::Path, bytes: &[u8], sync_dir: bool) -> Re
 /// `write_atomic_then` with the file synced as far as `flush` says before its rename.
 pub(crate) fn write_atomic_with(path: &std::path::Path, bytes: &[u8], sync_dir: bool, flush: Flush) -> Result<()> {
     write_atomic_fill(path, sync_dir, flush, &mut |f| f.write_all(bytes))
-}
-
-/// [`write_atomic`] of contents that come in pieces (a large download, chunk by
-/// chunk): `fill` writes them into the temporary file, so they are never all in memory.
-pub(crate) fn write_atomic_stream(path: &std::path::Path, fill: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
-    write_atomic_fill(path, true, Flush::Full, fill)
 }
 
 fn write_atomic_fill(path: &std::path::Path, sync_dir: bool, flush: Flush, fill: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
@@ -1760,7 +1765,7 @@ impl Store {
                     write_atomic(&marker, &serde_json::to_vec_pretty(&FormatMarker { format, id: uuid::Uuid::new_v4().to_string() })?)?;
                     // A vault already in git keeps PawMD's local files out of it; once, so the person's edits stay.
                     let ignore = internal.join(".gitignore");
-                    if !ignore.fs_exists() { let _ = write_atomic(&ignore, crate::remote::engine::quiet_gitignore().as_bytes()); }
+                    if !ignore.fs_exists() { let _ = write_atomic(&ignore, internal_gitignore().as_bytes()); }
                 }
             }
         }

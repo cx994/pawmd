@@ -727,8 +727,7 @@ impl Editor {
             }))
         };
         let mut m = Popover::new("block-menu").menu().w(px(MENU_W));
-        let mut turn = shape.turn_items();
-        if self.markdown { turn.retain(|t| !matches!((t.kind)(), BlockKind::Callout { .. })); }
+        let turn = shape.turn_items();
         if !turn.is_empty() {
             // A callout's grid shows what its content is, next to 高亮块 itself.
             let current = |k: &BlockKind| match &kind {
@@ -1345,9 +1344,6 @@ impl Editor {
                 let mut list = Popover::new("tb-turn-menu").menu().w(px(crate::design::menu_w::SM)).fit(f32::from(turn_height)).on_scroll(|_, _, cx| cx.stop_propagation());
                 for (i, it) in TURN_ITEMS.iter().enumerate() {
                     let k = (it.kind)();
-                    if self.markdown && matches!(k, BlockKind::Callout { .. }) {
-                        continue;
-                    }
                     let active = menus::same_kind(&head_kind, &k);
                     list = list.child(
                         row(("tt", i), it.icon, it.label, false, false)

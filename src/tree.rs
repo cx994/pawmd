@@ -121,9 +121,16 @@ impl<'a> Tree<'a> {
 
     /// Pre-order rows with their depth, descending into pages `open` says yes to.
     pub fn rows(&self, open: impl Fn(&str) -> bool) -> Vec<(&'a Entry, usize)> {
+        self.rows_without(None, open)
+    }
+
+    /// Pre-order rows skipping `hidden` (and its subtree), used to avoid duplicating
+    /// the dedicated `便签/` folder in the sidebar tree below the top Stickies entry.
+    pub fn rows_without(&self, hidden: Option<&str>, open: impl Fn(&str) -> bool) -> Vec<(&'a Entry, usize)> {
         let mut out = vec![];
         let mut stack: Vec<(&Entry, usize)> = self.children(None).iter().rev().map(|e| (*e, 0)).collect();
         while let Some((e, d)) = stack.pop() {
+            if hidden == Some(e.id.as_str()) { continue; }
             out.push((e, d));
             if open(&e.id) {
                 stack.extend(self.children(Some(&e.id)).iter().rev().map(|c| (*c, d + 1)));
@@ -801,5 +808,21 @@ mod tests {
                 assert_eq!(shape(&a, &entries), shape(&b, &entries), "round {round}");
             }
         }
+    }
+
+    #[test]
+    fn rows_without_hides_sticky_folder_and_children() {
+        let entries = vec![
+            entry("top".into(), true, None, 1),
+            entry("sticky_dir".into(), true, Some("top".into()), 2),
+            entry("sticky_note".into(), false, Some("sticky_dir".into()), 3),
+            entry("other_dir".into(), true, Some("top".into()), 4),
+            entry("other_doc".into(), false, Some("other_dir".into()), 5),
+        ];
+        let tree = Tree::new(&entries);
+        let all: Vec<&str> = tree.rows(|_| true).into_iter().map(|(e, _)| e.id.as_str()).collect();
+        assert_eq!(all, ["top", "other_dir", "other_doc", "sticky_dir", "sticky_note"]);
+        let filtered: Vec<&str> = tree.rows_without(Some("sticky_dir"), |_| true).into_iter().map(|(e, _)| e.id.as_str()).collect();
+        assert_eq!(filtered, ["top", "other_dir", "other_doc"]);
     }
 }

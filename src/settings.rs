@@ -22,6 +22,7 @@ static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 static MOTION_HIGH: AtomicBool = AtomicBool::new(false);
 static TYPEWRITER: AtomicBool = AtomicBool::new(false);
 static PARAGRAPH_FOCUS: AtomicBool = AtomicBool::new(false);
+static AUTO_REMOVE_EMPTY_LINES: AtomicBool = AtomicBool::new(false);
 static TITLE_MODE: AtomicU8 = AtomicU8::new(0);
 static PREFS: RwLock<Option<Preferences>> = RwLock::new(None);
 
@@ -58,6 +59,8 @@ pub fn title_mode() -> u8 { TITLE_MODE.load(Ordering::Relaxed) }
 fn title_mode_of(pref: &str) -> u8 { match pref { "small" => 1, "hidden" => 2, _ => 0 } }
 /// 段落聚焦 is on (typewriter.rs).
 pub fn paragraph_focus() -> bool { PARAGRAPH_FOCUS.load(Ordering::Relaxed) }
+/// 自动删除空行 is on: strip blank paragraph lines on paste and save.
+pub fn auto_remove_empty_lines() -> bool { AUTO_REMOVE_EMPTY_LINES.load(Ordering::Relaxed) }
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str { match lang() { Lang::Zh => zh, Lang::En => en, l => crate::l10n::get(l, zh).unwrap_or(en) } }
 /// `localized_format!` for a given language: `zh` / `en` build the two
 /// originals; other languages refill their translation of `template`.
@@ -98,7 +101,11 @@ pub fn browser_at(i: usize) -> String {
 pub fn quick_new_markdown_in(markdown_folder: bool) -> bool { quick_new_markdown(&prefs(), markdown_folder) }
 
 fn quick_new_markdown(p: &Preferences, markdown_folder: bool) -> bool {
-    match p.new_default.as_str() { "markdown" => true, "doc" => false, _ => markdown_folder || p.last_new == "markdown" }
+    match p.new_default.as_str() {
+        "markdown" => true,
+        "doc" => false,
+        _ => if p.last_new.is_empty() { true } else { markdown_folder || p.last_new == "markdown" },
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -106,8 +113,9 @@ fn quick_new_markdown(p: &Preferences, markdown_folder: bool) -> bool {
 pub struct Preferences {
     /// Document theme id (themes.rs); empty in files from before themes, see `feishu`.
     pub theme: String,
-    /// The old two-way switch, still written so older builds keep the base style.
-    pub feishu: bool,
+    /// The old two-way switch, still read so older files keep their base style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu: Option<bool>,
     /// Still written (true unless Chinese) so older builds show English for a language they lack.
     pub english: bool,
     /// `Lang::code`; empty in files from before it, where `english` decides.
@@ -191,6 +199,9 @@ pub struct Preferences {
     /// letters or digits. Off by default.
     #[serde(default)]
     pub cjk_spacing: bool,
+    /// 自动删除空行: strip empty paragraph lines on paste and save (preserving code blocks).
+    #[serde(default)]
+    pub auto_remove_empty_lines: bool,
     /// 外观's font lists: 收藏 (both lists share it) and the last families
     /// picked for each, newest first.
     #[serde(default)]
@@ -330,13 +341,15 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
+        Preferences { theme: String::new(), feishu: None, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, auto_remove_empty_lines: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
     }
 }
 
 impl Preferences {
     pub fn theme_id(&self) -> String {
-        if !self.theme.is_empty() { self.theme.clone() } else if self.feishu { "feishu".into() } else { "craft".into() }
+        if !self.theme.is_empty() { self.theme.clone() }
+        else if let Some(feishu) = self.feishu { if feishu { "feishu".into() } else { "craft".into() } }
+        else { "clay".into() }
     }
     pub fn lang(&self) -> Lang {
         if matches!(self.language.as_str(), "zh-TW" | "zh-Hant") { return Lang::ZhTw; }
@@ -365,7 +378,7 @@ pub fn load() {
         let look = crate::store::Store::look_at(&root);
         let d = Preferences::default();
         p.theme = look.theme.unwrap_or(d.theme);
-        p.feishu = look.feishu.unwrap_or(d.feishu);
+        p.feishu = look.feishu.or(d.feishu);
         p.doc_family = look.doc_family.unwrap_or(d.doc_family);
         p.doc_size = look.doc_size.unwrap_or(d.doc_size);
     }
@@ -406,12 +419,13 @@ pub(crate) fn top_switched(cx: &mut App) {
 static THEMES_DIR: std::sync::Mutex<std::path::PathBuf> = std::sync::Mutex::new(std::path::PathBuf::new());
 
 fn apply(p: Preferences) {
-    FEISHU.store(p.feishu, Ordering::Relaxed);
+    FEISHU.store(p.feishu.unwrap_or(false), Ordering::Relaxed);
     LANG.store(p.lang() as u8, Ordering::Relaxed);
     crate::model::set_untitled(translate(crate::model::UNTITLED, p.lang()));
     MOTION_HIGH.store(p.motion == "high", Ordering::Relaxed);
     TYPEWRITER.store(p.typewriter, Ordering::Relaxed);
     PARAGRAPH_FOCUS.store(p.paragraph_focus, Ordering::Relaxed);
+    AUTO_REMOVE_EMPTY_LINES.store(p.auto_remove_empty_lines, Ordering::Relaxed);
     TITLE_MODE.store(title_mode_of(&p.title_size), Ordering::Relaxed);
     VIM.store(p.vim, Ordering::Relaxed);
     VIM_IME.store(p.vim_ime, Ordering::Relaxed);
@@ -553,7 +567,7 @@ pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     fdl_core::vfs::rename(tmp, path())?;
     // The document theme, font and 正文字号 are the top-level folder in front's (W21).
     if let Some(root) = look_dir() {
-        let look = crate::store::FolderLook { theme: Some(p.theme.clone()), feishu: Some(p.feishu), doc_family: Some(p.doc_family.clone()), doc_size: Some(p.doc_size.clone()) };
+        let look = crate::store::FolderLook { theme: Some(p.theme.clone()), feishu: p.feishu, doc_family: Some(p.doc_family.clone()), doc_size: Some(p.doc_size.clone()) };
         if crate::store::Store::look_at(&root) != look { crate::store::Store::save_look_at(&root, &look)?; }
     }
     apply(p.clone());
@@ -619,7 +633,7 @@ pub(crate) fn watch_themes(cx: &mut Context<Workspace>) {
 // ---- the view
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Page { #[default] General, Appearance, Editing, Shortcuts, Sync, Privacy, Agents, About }
+pub enum Page { #[default] General, Appearance, Editing, Shortcuts, Library, Privacy, Agents, About }
 
 impl Page {
     fn title(self) -> &'static str {
@@ -628,7 +642,7 @@ impl Page {
             Page::Appearance => tr("外观", "Appearance"),
             Page::Editing => tr("编辑", "Editing"),
             Page::Shortcuts => tr("快捷键", "Shortcuts"),
-            Page::Sync => tr("同步", "Sync"),
+            Page::Library => tr("文档库", "Library"),
             Page::Privacy => tr("网络与隐私", "Network & Privacy"),
             Page::Agents => tr("Agent", "Agent"),
             Page::About => tr("关于", "About"),
@@ -640,7 +654,7 @@ impl Page {
             Page::Appearance => "palette",
             Page::Editing => "pen-line",
             Page::Shortcuts => "keyboard",
-            Page::Sync => "cloud",
+            Page::Library => "folder",
             Page::Privacy => "lock",
             Page::Agents => "code",
             Page::About => "info",
@@ -650,7 +664,7 @@ impl Page {
 
 /// The sidebar list, one evenly spaced run (nine rows need no unlabelled
 /// groups); `None` is 回收站 (its own view, shown with this sidebar).
-const NAV: [Option<Page>; 9] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Sync), Some(Page::Privacy), None, Some(Page::About)];
+const NAV: [Option<Page>; 9] = [Some(Page::General), Some(Page::Appearance), Some(Page::Editing), Some(Page::Agents), Some(Page::Shortcuts), Some(Page::Library), Some(Page::Privacy), None, Some(Page::About)];
 
 // ---- controls (switch on the accent, 30pt buttons, grouped rows)
 
@@ -686,9 +700,8 @@ pub(crate) fn switch(id: impl Into<ElementId>, on: bool) -> crate::design::focus
     crate::design::focus::focusable(div().id(id.clone()).flex_none().flex().items_center().cursor_default().child(Switch::new(on).keyed(id)), 10.)
 }
 
-/// 外观 › 主题 CSS (duplicate, edit, restore a theme's stylesheet): hidden in
-/// this release while editing themes by hand settles.
-const THEME_CSS: bool = false;
+/// 外观 › 主题 CSS (duplicate, edit, restore, open folder for custom stylesheets).
+const THEME_CSS: bool = true;
 
 /// An open dropdown on 通用 (see `Workspace::select`): its choices, which one
 /// is picked and which is highlighted, and what picking one does.
@@ -1190,7 +1203,7 @@ fn phone(window: &Window) -> bool { theme::compact(f32::from(window.viewport_siz
 fn apply_theme(w: &mut Workspace, id: String, cx: &mut Context<Workspace>) {
     let feishu = themes::themes().iter().find(|t| t.id == id).is_some_and(|t| t.style.feishu);
     w.theme_menu = None;
-    w.set_pref(move |p| { p.theme = id; p.feishu = feishu; }, cx)
+    w.set_pref(move |p| { p.theme = id; p.feishu = Some(feishu); }, cx)
 }
 
 impl Workspace {
@@ -1262,7 +1275,7 @@ impl Workspace {
 
     pub(crate) fn render_pref_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.pref_menu.as_ref()?;
-        if self.view != View::Settings || !matches!(self.settings_page, Page::General | Page::Editing | Page::Sync) { return None }
+        if self.view != View::Settings || !matches!(self.settings_page, Page::General | Page::Editing | Page::Library) { return None }
         let rows = m.labels.iter().enumerate().map(|(i, label)| {
             let g = SharedString::from(format!("{}-opt-{i}", m.id));
             let item = MenuItem::new(g).label(self::label(label)).selected(i == m.focused);
@@ -1685,7 +1698,7 @@ impl Workspace {
             Ok((new_id, p)) => {
                 themes::load(&new_id, themes::all_loaded(), || cx.text_system().all_font_names());
                 let feishu = themes::themes().iter().find(|t| t.id == new_id).is_some_and(|t| t.style.feishu);
-                self.set_pref(move |pr| { pr.theme = new_id; pr.feishu = feishu; }, cx);
+                self.set_pref(move |pr| { pr.theme = new_id; pr.feishu = Some(feishu); }, cx);
                 open_in_editor(&p, cx);
             }
             Err(e) => self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx),
@@ -1695,8 +1708,17 @@ impl Workspace {
     fn remove_theme(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Err(e) = themes::remove(id) { return self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx) }
         self.reload_themes(cx);
-        // A deleted theme of the user's own: back to Craft.
-        if !themes::themes().iter().any(|t| t.id == id) { self.set_pref(|p| { p.theme = "craft".into(); p.feishu = false; }, cx); }
+        // A deleted theme of the user's own: back to Clay.
+        if !themes::themes().iter().any(|t| t.id == id) { self.set_pref(|p| { p.theme = "clay".into(); p.feishu = Some(false); }, cx); }
+    }
+
+    fn open_themes_dir(&mut self, cx: &mut Context<Self>) {
+        let d = themes::dir();
+        if let Err(e) = fdl_core::vfs::create_dir_all(&d) {
+            self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx);
+            return;
+        }
+        cx.reveal_path(&d);
     }
 
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -1801,9 +1823,7 @@ impl Workspace {
                     std::iter::once(r).chain(sep)
                 }))
         };
-        let mut main = vec![item(Some(Page::General), cx), item(Some(Page::Appearance), cx), item(Some(Page::Editing), cx)];
-        // iOS: the account (space, sign out) has its page here too, besides the sidebar's account row.
-        if crate::cloud::sync_first() { main.push(item(Some(Page::Sync), cx)); }
+        let main = vec![item(Some(Page::General), cx), item(Some(Page::Appearance), cx), item(Some(Page::Editing), cx), item(Some(Page::Library), cx)];
         let more = vec![item(None, cx), item(Some(Page::About), cx)];
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::ui_family())
             .child(div().h(px(crate::app::HEADER_H)).flex_none().flex().items_center().title_bar()
@@ -1827,7 +1847,7 @@ impl Workspace {
             Page::Editing => self.editing_page(cx),
             Page::Privacy => self.privacy_page(cx),
             Page::Shortcuts => self.shortcut_settings(cx),
-            Page::Sync => self.sync_page(cx),
+            Page::Library => self.library_page(cx),
             Page::Agents => crate::agent_connect::page(cx),
             Page::About => self.about_page(cx),
         };
@@ -2058,6 +2078,8 @@ impl Workspace {
                     switch("pref-backspace-title", p.backspace_to_title).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.backspace_to_title = !p.backspace_to_title, cx)))).into_any_element(),
                 row(tr("中英文之间自动加空格", "Space between Chinese and English"), desc(cjk),
                     switch("pref-cjk-spacing", p.cjk_spacing).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.cjk_spacing = !p.cjk_spacing, cx)))).into_any_element(),
+                row(tr("自动删除空行", "Auto-remove empty lines"), desc(tr("粘贴及保存文档时自动清除空白段落行，保留代码块内空行。也可随时使用「编辑 › 清理空行」或文档菜单一键清理。", "Automatically removes blank paragraph lines on paste and save while keeping blank lines inside code blocks. Also available via Edit › Remove Empty Lines.")),
+                    switch("pref-auto-remove-empty-lines", p.auto_remove_empty_lines).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.auto_remove_empty_lines = !p.auto_remove_empty_lines, cx)))).into_any_element(),
             ].into_iter().chain((!ios).then(|| {
                 row(tr("Vim 编辑模式", "Vim mode"), Some(tr("在正文里使用 Vim 的按键：普通、插入和可视模式，按 Esc 回到普通模式。按 ⌘⇧J 随时开关。", "Use Vim keys in the document: Normal, Insert and Visual modes; Esc returns to Normal. ⌘⇧J turns it on and off.").replace("⌘⇧J", vim_key).into()),
                     switch("pref-vim", p.vim).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.vim = !p.vim, cx)))).into_any_element()
@@ -2067,10 +2089,10 @@ impl Workspace {
             })).collect()))
             .when(!ios, |d| d.child(group("group-new", Some(tr("新建", "New")), vec![
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
-                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；「记住上次」沿用你上次从新建菜单选的类型。", "What ⌘N creates; “Last used” repeats the type you last picked from the New menu.").replace("⌘N", new_key).into()), {
-                    let sel = match p.new_default.as_str() { "doc" => 1, "markdown" => 2, _ => 0 };
-                    self.select("quick-new", vec![tr("记住上次", "Last used"), tr("文档", "Document"), "Markdown"], sel,
-                        |w, i, cx| w.set_pref(|p| p.new_default = ["", "doc", "markdown"][i].into(), cx), cx)
+                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；默认推荐 Markdown (.md) 通用纯文本格式，富文本文档 (.xml) 支持分栏、文字配色与子页面。", "What ⌘N creates. Markdown (.md) is portable plain text (recommended default); Rich Document (.xml) adds columns, text colors and sub-pages.").replace("⌘N", new_key).into()), {
+                    let sel = match p.new_default.as_str() { "markdown" => 1, "doc" => 2, _ => 0 };
+                    self.select("quick-new", vec![tr("记住上次", "Last used"), "Markdown (.md)", tr("富文本文档 (.xml)", "Rich Document (.xml)")], sel,
+                        |w, i, cx| w.set_pref(|p| p.new_default = ["", "markdown", "doc"][i].into(), cx), cx)
                 }).into_any_element(),
             ]))
             // the web has no note windows and no global shortcut
@@ -2112,7 +2134,7 @@ impl Workspace {
         let sel = list.iter().find(|t| t.id == current).or_else(|| list.first());
         let (sel_id, sel_name, sel_path, customized, own, warnings) = match sel {
             Some(t) => (t.id.clone(), t.name().to_string(), t.path.clone(), t.customized(), t.bundled.is_none(), t.warnings.clone()),
-            None => ("craft".into(), "Craft".into(), None, false, false, vec![]),
+            None => ("clay".into(), tr("陶土", "Clay").into(), None, false, false, vec![]),
         };
         drop(list);
         let errors = themes::errors();
@@ -2225,6 +2247,7 @@ impl Workspace {
                         div().flex().items_center().gap(px(8.))
                             .when(customized || own, |d| d.child(link_button("theme-remove", if customized { tr("恢复默认", "Restore") } else { tr("删除", "Delete") })
                                 .on_click(cx.listener(move |w, _, _, cx| w.remove_theme(&rm_id, cx)))))
+                            .child(button("theme-open-dir", tr("打开目录", "Open Folder")).on_click(cx.listener(|w, _, _, cx| w.open_themes_dir(cx))))
                             .child(button("theme-duplicate", tr("复制为新主题", "Duplicate")).on_click(cx.listener(move |w, _, _, cx| w.duplicate_theme(&dup_id, cx))))
                             .child(button("theme-edit", tr("编辑 CSS", "Edit CSS")).on_click(cx.listener(move |w, _, _, cx| w.edit_theme(&edit_id, cx))))).into_any_element()
                 })).collect()))
@@ -2249,32 +2272,35 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 设置 › 同步's part that only this computer has: each top-level folder's place and its ⋯
+    /// 设置 › 文档库: each top-level folder's place and its ⋯
     /// (在访达中显示, 检查未使用资源, 移除…), and 添加文件夹. Every top-level folder alike, each with
     /// its own 回收站 and history.
-    pub(crate) fn local_folders(&self, cx: &mut Context<Self>) -> crate::cloud::ui::page::Local {
+    fn library_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let reveal = crate::local_folders::show_in_files();
         let short = |root: &std::path::Path| if cfg!(target_os = "windows") { root.display().to_string() } else {
             dirs::home_dir().and_then(|h| root.strip_prefix(h).ok().map(|r| format!("~/{}", r.display()))).unwrap_or_else(|| root.display().to_string())
         };
         // A test run's one top-level folder (`PAWMD_HOME`) is fixed.
         let removable = std::env::var_os("PAWMD_HOME").is_none() || std::env::var_os("PAWMD_FOLDERS").is_some();
-        let rows = self.store.top_folders().into_iter().map(|(key, name, path, error)| {
+        let mut rows: Vec<AnyElement> = self.store.top_folders().into_iter().map(|(key, name, path, error)| {
             let place = match &error { Some(e) => format!("{} · {}", short(&path), diagnostic(e)), None => short(&path) };
             let mut labels = vec![reveal, tr("检查未使用资源", "Check for Unused Assets")];
             if removable { labels.push(tr("移除…", "Remove…")); }
-            let (k, n) = (key.clone(), name);
+            let (k, n) = (key.clone(), name.clone());
             let menu = self.action_menu(SharedString::from(format!("folder-more-{key}")), labels, removable.then_some(2), move |w, i, cx| match i {
                 0 => cx.reveal_path(&path),
                 1 => w.check_unused(path.clone(), cx),
                 _ => { w.confirm = Some(crate::app::Confirm::RemoveFolder(k.clone(), n.clone())); cx.notify(); }
             }, cx);
-            (key, (place, menu))
+            row(name, Some(place.into()), menu).into_any_element()
         }).collect();
         // A new folder is made in the system's own open panel (its 新建文件夹 button), not here.
         let add = row(tr("添加文件夹", "Add a folder"), Some(tr("原位使用电脑上的文件夹，直接编辑里面的文件，显示在侧栏里；要新的文件夹，在选择窗口里新建。", "Uses a folder on your computer where it is, editing its files directly, and shows it in the sidebar; for a new one, make it in the picker.").into()),
             button("open-folder", tr("添加…", "Add…")).on_click(cx.listener(|w, _, window, cx| w.open_folder_dialog(window, cx)))).into_any_element();
-        crate::cloud::ui::page::Local { rows, add }
+        rows.push(add);
+        div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
+            .child(group("group-library-folders", Some(tr("文件夹", "Folders")), rows))
+            .into_any_element()
     }
 
     /// #237: the files in `root`'s asset folder no document (the Trash included) mentions; any, and
@@ -2346,7 +2372,7 @@ impl Workspace {
 }
 
 /// 关于 › 项目主页: the source repository, opened in the 打开链接 browser.
-const REPO: &str = "https://github.com/s1dashu/quiet-md";
+const REPO: &str = "https://github.com/cx994/pawmd";
 
 /// The 更新 pill in the window's header, only once a new version has
 /// downloaded and verified in the background (update.rs): one click restarts
@@ -3263,10 +3289,10 @@ mod preference_tests {
     use super::Preferences;
 
     #[test]
-    fn new_preferences_use_feishu_without_overriding_saved_themes() {
-        assert_eq!(Preferences::default().theme_id(), "feishu");
+    fn new_preferences_use_clay_without_overriding_saved_themes() {
+        assert_eq!(Preferences::default().theme_id(), "clay");
         for (json, expected) in [
-            (r#"{}"#, "feishu"),
+            (r#"{}"#, "clay"),
             (r#"{"feishu":false}"#, "craft"),
             (r#"{"feishu":true}"#, "feishu"),
             (r#"{"theme":"notion","feishu":false}"#, "notion"),
@@ -3389,10 +3415,12 @@ mod prefs_tests {
         assert!(super::quick_new_markdown(&back, false), "a fixed Markdown default wins over the last one made");
         let doc: Preferences = serde_json::from_str("{\"new_default\":\"doc\"}").unwrap();
         assert!(!super::quick_new_markdown(&doc, true), "a fixed 文档 default holds even in a Markdown folder");
+        let last_doc: Preferences = serde_json::from_str("{\"last_new\":\"doc\"}").unwrap();
+        assert!(!super::quick_new_markdown(&last_doc, false), "no fixed type: remembers Rich Document when picked last");
         let last: Preferences = serde_json::from_str("{\"last_new\":\"markdown\"}").unwrap();
         assert!(super::quick_new_markdown(&last, false), "no fixed type: the last one made");
         assert!(super::quick_new_markdown(&Preferences::default(), true), "no fixed type: Markdown in a Markdown folder");
-        assert!(!super::quick_new_markdown(&Preferences::default(), false));
+        assert!(super::quick_new_markdown(&Preferences::default(), false), "fresh install defaults to Markdown");
     }
 
     /// #510: preferences from before the sidebar was remembered open it; a hidden one is read back.

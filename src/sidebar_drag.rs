@@ -46,6 +46,7 @@ struct RowCache {
     order: Option<crate::folder_page::Order>,
     overrides: Rc<crate::folder_page::FolderSorts>,
     expanded: HashSet<String>,
+    hidden: Option<String>,
     rows: Rc<Vec<Row>>,
     by_id: Rc<Vec<usize>>,
     parents: HashSet<String>,
@@ -225,6 +226,8 @@ pub(crate) struct SidebarDrag {
     pub icon_alt: bool,
     /// The tree's rows, and the folders with something in them (they get a chevron).
     rows: std::cell::RefCell<RowCache>,
+    /// The dedicated sticky-notes folder id hidden from the sidebar tree.
+    pub sticky_folder: Option<String>,
     /// 置顶's rows, dragged into an order of their own (`pin_drag`).
     pub pins: crate::pin_drag::PinRows,
 }
@@ -286,16 +289,19 @@ impl Workspace {
         let (key, order) = (self.list_key(), self.folder_page.order());
         // 文件夹级排序 travels with the rows: a new map (`set_override`) is a new `Rc`.
         let overrides = self.folder_page.overrides().clone();
+        let hidden = self.folder_drag.sticky_folder.clone()
+            .or_else(|| crate::sticky_store::find_sticky_folder(&self.entries, ""));
         let mut c = self.folder_drag.rows.borrow_mut();
-        if c.key != key || c.order != Some(order) || !Rc::ptr_eq(&c.overrides, &overrides) || c.expanded != self.expanded {
-            c.rows = crate::tree::Tree::with_overrides(&self.entries, Some(order), Some(&overrides)).rows(|id| self.expanded.contains(id)).into_iter()
+        if c.key != key || c.order != Some(order) || !Rc::ptr_eq(&c.overrides, &overrides) || c.expanded != self.expanded || c.hidden != hidden {
+            c.rows = crate::tree::Tree::with_overrides(&self.entries, Some(order), Some(&overrides))
+                .rows_without(hidden.as_deref(), |id| self.expanded.contains(id)).into_iter()
                 .map(|(e, depth)| Row { entry: Rc::new(crate::tree::face(e)), depth }).collect::<Vec<_>>().into();
             // A folder's 正文 is its own row, not something inside it.
             let notes: HashSet<&str> = self.entries.iter().filter_map(|e| e.note.as_deref()).collect();
-            let parents = self.entries.iter().filter(|e| !notes.contains(e.id.as_str())).filter_map(|e| e.meta.parent.clone()).collect();
+            let parents = self.entries.iter().filter(|e| !notes.contains(e.id.as_str()) && hidden.as_deref() != Some(e.id.as_str())).filter_map(|e| e.meta.parent.clone()).collect();
             let mut by_id: Vec<usize> = (0..c.rows.len()).collect();
             by_id.sort_by(|&a, &b| c.rows[a].entry.id.cmp(&c.rows[b].entry.id));
-            *c = RowCache { by_id: by_id.into(), key, order: Some(order), overrides, expanded: self.expanded.clone(), rows: std::mem::take(&mut c.rows), parents };
+            *c = RowCache { by_id: by_id.into(), key, order: Some(order), overrides, expanded: self.expanded.clone(), hidden, rows: std::mem::take(&mut c.rows), parents };
         }
         let Some(drag) = self.folder_drag.active.as_ref().filter(|d| d.started) else { return c.rows.clone() };
         Rc::new(c.rows.iter().filter(|r| !drag.excluded.contains(&r.entry.id)).cloned().collect())

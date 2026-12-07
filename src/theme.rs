@@ -619,7 +619,7 @@ pub const SIDEBAR_MIN_CONTENT: f32 = 540.0;
 // The web demo is framed as a macOS window, its traffic lights drawn by the page; the web client
 // (app.pawmd.md) fills the browser tab and has none, so its controls sit at the left as on Windows.
 /// Whether the window has traffic lights at its top left (macOS, and the web demo's drawn ones).
-pub fn traffic_lights() -> bool { cfg!(target_os = "macos") || (cfg!(target_family = "wasm") && !crate::cloud::web_client()) }
+pub fn traffic_lights() -> bool { cfg!(any(target_os = "macos", target_family = "wasm")) }
 pub fn traffic_lights_w() -> f32 { if traffic_lights() { 92.0 } else { 12.0 } }
 
 /// (font size, line height, margin top, margin bottom) per block.

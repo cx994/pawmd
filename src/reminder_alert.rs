@@ -51,21 +51,22 @@ pub fn show(cx: &mut App) {
 
     let wanted_h = (94. + alerts.len().min(3) as f32 * 124.).clamp(220., 480.);
     let wanted = size(px(440.), px(wanted_h));
-    let display = cx.primary_display();
-    let bounds = match display {
+    let display = crate::on_top::active_or_cursor_display(cx);
+    let (window_bounds, display_id) = match &display {
         Some(d) => {
-            let area = d.visible_bounds();
-            let w = wanted.width.min(area.size.width - px(32.));
-            let h = wanted.height.min(area.size.height - px(64.));
-            let x = (area.right() - w - px(24.)).max(area.origin.x + px(16.)).round();
-            let y = (area.bottom() - h - px(24.)).max(area.origin.y + px(16.)).round();
-            Bounds { origin: point(x, y), size: size(w, h) }
+            let w = 440.0_f32.min((d.area.width - 32.).max(320.));
+            let h = wanted_h.min((d.area.height - 64.).max(200.));
+            let x = (d.area.width - w - 24.).max(16.).round();
+            let y = (d.area.height - h - 24.).max(16.).round();
+            let rect = crate::capsule_scheduler::RectF { x, y, w, h }.clamped(d.area);
+            (d.initial_bounds(rect), Some(d.id()))
         }
-        None => Bounds::centered(None, wanted, cx),
+        None => (WindowBounds::Windowed(Bounds::centered(None, wanted, cx)), None),
     };
 
     let res = cx.open_window(WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
+        display_id,
         window_background: crate::theme::window_background(),
         app_id: Some(crate::APP_ID.into()),
         window_decorations: if cfg!(target_os = "linux") { Some(WindowDecorations::Client) } else { None },

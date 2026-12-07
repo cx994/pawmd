@@ -142,6 +142,7 @@ pub struct StickyNoteView {
     dock: DockSide,
     anchor: (f32, f32),
     requested: Option<(DisplayId, RectF)>,
+    programmatic_until: Option<web_time::Instant>,
     settling: Option<Task<()>>,
     receipt: Option<String>,
     receipt_timer: Option<Task<()>>,
@@ -156,9 +157,11 @@ impl StickyNoteView {
         on_top::set_bounds_on_display(window, &display, layout.rect, cx);
         on_top::set(window, settings::prefs().sticky_on_top);
         let requested = Some((display.id(), layout.rect));
+        let programmatic_until = Some(web_time::Instant::now() + Duration::from_millis(240));
         let bounds = cx.observe_window_bounds(window, |v, window, cx| {
             let Some((display, rect)) = on_top::window_anchor_on_display(window, cx) else { return; };
             if v.requested.is_some_and(|(id, r)| id == display.id() && r.near(rect)) { return; }
+            if v.programmatic_until.is_some_and(|t| web_time::Instant::now() < t) && !on_top::primary_mouse_down() { return; }
             v.begin_settle(window, cx);
         });
         window.on_window_should_close(cx, |window, cx| {
@@ -168,7 +171,7 @@ impl StickyNoteView {
             });
             false
         });
-        Self { display, layout, dock, anchor, requested, settling: None, receipt: None, receipt_timer: None,
+        Self { display, layout, dock, anchor, requested, programmatic_until, settling: None, receipt: None, receipt_timer: None,
             focus: cx.focus_handle(), selection: 0, _bounds: bounds }
     }
 
@@ -199,8 +202,32 @@ impl StickyNoteView {
         p.sticky_y = y;
         p.sticky_bounds = Some(self.display.legacy_bounds(RectF { x, y, ..current }));
         let _ = settings::save(&p);
-        sticky_store::mutate(cx, |s| s.rail_anchor = Some(self.display.anchor(RectF { x, y, ..current })));
+        let anchor = self.display.anchor(RectF { x, y, ..current });
+        sticky_store::mutate_deferred(cx, |s| s.rail_anchor = Some(anchor));
         self.apply_layout(window, cx);
+    }
+
+    fn move_to_display(&mut self, d: DisplayArea, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped_y = self.anchor.1.clamp(0., (d.area.height - RETRACTED_H).max(0.));
+        let clamped_x = self.anchor.0.clamp(0., (d.area.width - 188.).max(0.));
+        self.display = d;
+        self.anchor = (clamped_x, clamped_y);
+        self.apply_layout(window, cx);
+        let rect = self.layout.rect;
+        let mut p = settings::prefs();
+        p.sticky_y = rect.y;
+        p.sticky_bounds = Some(self.display.legacy_bounds(rect));
+        let _ = settings::save(&p);
+        let anchor = self.display.anchor(rect);
+        sticky_store::mutate_deferred(cx, |s| s.rail_anchor = Some(anchor));
+    }
+
+    fn refresh_display(&mut self, cx: &App) {
+        if let Some(fresh) = on_top::display_by_id(self.display.id(), cx) {
+            self.display = fresh;
+        } else if let Some(fallback) = on_top::active_or_cursor_display(cx) {
+            self.display = fallback;
+        }
     }
 
     fn apply_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -211,6 +238,7 @@ impl StickyNoteView {
         let next = self.layout.rect;
         if !on_top::window_anchor_on_display(window, cx).is_some_and(|(d, rect)| d.id() == self.display.id() && rect.near(next)) {
             self.requested = Some((self.display.id(), next));
+            self.programmatic_until = Some(web_time::Instant::now() + Duration::from_millis(240));
             on_top::set_bounds_on_display(window, &self.display, next, cx);
         }
         cx.notify();
@@ -309,7 +337,7 @@ pub fn hide_rail(cx: &mut App) {
 
 pub fn open_overview(menu: bool, cx: &mut App) {
     if !ensure_rail(cx) { return; }
-    dispatch(Event::OpenExplicit { target: Target::Master, held: true }, cx);
+    dispatch(Event::OpenExplicit { target: Target::Master, held: false }, cx);
     if let Some(h) = cx.global::<Runtime>().preview {
         let _ = h.update(cx, |v, w, cx| {
             if menu { v.open_menu(cx); }
@@ -317,6 +345,18 @@ pub fn open_overview(menu: bool, cx: &mut App) {
             v.focus(w, cx);
         });
     }
+}
+
+pub fn rail_display_id(cx: &App) -> Option<DisplayId> {
+    let h = cx.try_global::<Runtime>()?.rail?;
+    h.read(cx).ok().map(|v| v.display.id())
+}
+
+pub fn move_rail_to_display(id: DisplayId, cx: &mut App) {
+    let Some(d) = on_top::display_by_id(id, cx) else { return };
+    let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.rail) else { return };
+    let _ = h.update(cx, |v, w, cx| v.move_to_display(d, w, cx));
+    update_rail(cx);
 }
 
 pub fn preview_event(instance: WindowId, event: Event, cx: &mut App) {
@@ -435,6 +475,7 @@ pub fn refresh(cx: &mut App) {
     if let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.rail) {
         let p = settings::prefs();
         let _ = h.update(cx, |v, w, cx| {
+            v.refresh_display(cx);
             v.dock = DockSide::from_pref(&p.sticky_dock);
             on_top::set(w, p.sticky_on_top);
             cx.notify();
@@ -514,7 +555,15 @@ fn open_card(id: &str, focus: bool, cx: &mut App) -> bool {
         cx.global_mut::<Runtime>().cards.remove(id);
     }
     let Some(pin) = sticky_store::with_state(cx, |s| s.get_pinned(id).cloned()) else { return false };
-    let Some(d) = on_top::resolve_display(cx, pin.anchor.as_ref(), pin.bounds) else {
+    let d = if pin.anchor.is_some() || pin.bounds.is_some() {
+        on_top::resolve_display(cx, pin.anchor.as_ref(), pin.bounds)
+    } else {
+        rail_display_id(cx)
+            .and_then(|id| on_top::display_by_id(id, cx))
+            .or_else(|| on_top::active_or_cursor_display(cx))
+            .or_else(|| on_top::resolve_display(cx, None, None))
+    };
+    let Some(d) = d else {
         report_error(tr("无法打开桌面便签", "Could not open desktop card"), cx);
         return false;
     };
@@ -597,8 +646,13 @@ pub fn fold_card_instance(id: &str, instance: WindowId, cx: &mut App) {
 pub fn fold_card(id: &str, cx: &mut App) {
     init(cx);
     if !is_pinned_to_desktop(id, cx) || !ensure_rail(cx) { return; }
-    close_card(id, true, cx);
-    sticky_store::mutate(cx, |s| if let Some(p) = s.get_pinned_mut(id) { p.mode = StickyDisplayMode::Docked; });
+    if let Some(h) = cx.global_mut::<Runtime>().cards.remove(id) {
+        let _ = h.update(cx, |v, w, cx| {
+            v.capture_geometry(w, cx);
+            w.remove_window();
+        });
+    }
+    sticky_store::mutate_deferred(cx, |s| if let Some(p) = s.get_pinned_mut(id) { p.mode = StickyDisplayMode::Docked; });
     let (folded, pos) = sticky_store::with_state(cx, |s| (s.rail_folded, s.pinned.iter().position(|p| p.doc_id == id).unwrap_or(0)));
     if folded { show_receipt(tr("已收回胶囊", "Docked in capsule").into(), cx); }
     else {
@@ -652,7 +706,7 @@ fn restore_cards(cx: &mut App) {
 }
 
 fn toggle_queue(cx: &mut App) {
-    let folded = sticky_store::mutate(cx, |s| { s.rail_folded = !s.rail_folded; s.rail_folded });
+    let folded = sticky_store::mutate_deferred(cx, |s| { s.rail_folded = !s.rail_folded; s.rail_folded });
     dispatch(Event::QueueToggled { folded }, cx);
 }
 
@@ -773,10 +827,10 @@ impl Render for StickyNoteView {
                 else if urgent { rgb(0xEF5350).into() }
                 else if !master.pending.is_empty() || total > 0 { rgb(0xF5C528).into() }
                 else { rgb(0x8A837A).into() };
-            let drag = div().id("capsule-mini-grip").w_full().h(px(16.)).flex_none().flex().items_center().justify_center().gap(px(2.))
+            let drag = div().id("capsule-mini-grip").w_full().h(px(22.)).flex_none().flex().items_center().justify_center().gap(px(2.))
                 .cursor_move()
-                .child(div().size(px(2.)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.32)))
-                .child(div().size(px(2.)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.32)));
+                .child(div().size(px(2.5)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.36)))
+                .child(div().size(px(2.5)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.36)));
             let drag = if cfg!(target_os = "windows") {
                 drag.title_bar().on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, w, cx| v.begin_settle(w, cx)))
             } else {
@@ -809,9 +863,9 @@ impl Render for StickyNoteView {
         let (surface_bg, surface_rim) = surface_chrome(p.sticky_opacity);
         let grip_col = if dark { alpha(rgb(0xFFFFFF).into(), 0.24) } else { alpha(rgb(0x18181B).into(), 0.22) };
         let header_tint = if dark { alpha(rgb(0xFFFFFF).into(), 0.04) } else { alpha(rgb(0x18181B).into(), 0.03) };
-        let grip = div().id("capsule-grip").w(px(12.)).h_full().flex_none().flex().items_center().justify_center()
+        let grip = div().id("capsule-grip").w(px(16.)).h_full().flex_none().flex().items_center().justify_center()
             .cursor_move()
-            .child(div().w(px(2.5)).h(px(14.)).rounded_full().bg(grip_col));
+            .child(div().w(px(3.)).h(px(14.)).rounded_full().bg(grip_col));
         let grip = if cfg!(target_os = "windows") {
             grip.title_bar().on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, w, cx| v.begin_settle(w, cx)))
         } else {

@@ -125,20 +125,30 @@ impl Workspace {
                             .text_color(color::foreground())
                             .child(tr("便签", "Sticky Notes")),
                     )
-                    .child(
+                    .child({
+                        let reveal_dir = (!folder_id.is_empty()).then(|| self.store.folder_dir(Some(&folder_id))).flatten();
                         div()
+                            .id("stickies-folder-pill")
+                            .no_drag()
                             .px(px(7.))
                             .h(px(22.))
                             .rounded(px(6.))
                             .bg(color::muted())
+                            .when(reveal_dir.is_some() && !cfg!(target_family = "wasm"), |d| {
+                                d.cursor_pointer().hover(|s| s.bg(color::accent()))
+                                    .tip(crate::local_folders::show_in_files(), None)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if let Some(dir) = &reveal_dir { cx.reveal_path(dir); }
+                                    }))
+                            })
                             .flex()
                             .items_center()
                             .gap(px(4.))
                             .text_size(px(11.5))
                             .text_color(color::muted_foreground())
                             .child(icon("folder", 12., color::muted_foreground()))
-                            .child(format!("{folder_title}/")),
-                    ),
+                            .child(format!("{folder_title}/"))
+                    }),
             )
             .child(
                 div()

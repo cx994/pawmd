@@ -183,18 +183,40 @@ pub struct DisplayArea {
     global_y: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayOption {
+    pub id: DisplayId,
+    pub label: String,
+    pub primary: bool,
+}
+
 impl DisplayArea {
     pub fn id(&self) -> DisplayId { self.display.id() }
 
     pub fn new(display: Rc<dyn PlatformDisplay>) -> Self {
         let b = display.visible_bounds();
+        #[cfg(target_os = "windows")]
+        let (area, global_x, global_y) = win_display_metrics(display.id()).map(|(work, scale)| {
+            (
+                WorkArea {
+                    width: (work.right - work.left) as f32 / scale,
+                    height: (work.bottom - work.top) as f32 / scale,
+                },
+                work.left as f32 / scale,
+                work.top as f32 / scale,
+            )
+        }).unwrap_or((WorkArea { width: b.size.width.into(), height: b.size.height.into() }, b.origin.x.into(), b.origin.y.into()));
         #[cfg(target_os = "macos")]
-        let (global_x, global_y) = mac_work_frame(display.id()).map(|(frame, primary_top)| {
-            (frame.origin.x as f32, (primary_top - frame.origin.y - frame.size.height) as f32)
-        }).unwrap_or((b.origin.x.into(), b.origin.y.into()));
-        #[cfg(not(target_os = "macos"))]
-        let (global_x, global_y) = (b.origin.x.into(), b.origin.y.into());
-        Self { display, area: WorkArea { width: b.size.width.into(), height: b.size.height.into() }, global_x, global_y }
+        let (area, global_x, global_y) = mac_work_frame(display.id()).map(|(frame, primary_top)| {
+            (
+                WorkArea { width: frame.size.width as f32, height: frame.size.height as f32 },
+                frame.origin.x as f32,
+                (primary_top - frame.origin.y - frame.size.height) as f32,
+            )
+        }).unwrap_or((WorkArea { width: b.size.width.into(), height: b.size.height.into() }, b.origin.x.into(), b.origin.y.into()));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let (area, global_x, global_y) = (WorkArea { width: b.size.width.into(), height: b.size.height.into() }, b.origin.x.into(), b.origin.y.into());
+        Self { display, area, global_x, global_y }
     }
 
     pub fn anchor(&self, rect: RectF) -> MonitorAnchor {
@@ -224,6 +246,58 @@ impl DisplayArea {
 pub fn resolve_display(cx: &App, saved: Option<&MonitorAnchor>, legacy: Option<[f32; 4]>) -> Option<DisplayArea> {
     let displays = cx.displays().into_iter().map(DisplayArea::new).collect();
     pick_display(displays, cx.primary_display().map(|d| d.id()), saved, legacy)
+}
+
+pub fn display_by_id(id: DisplayId, cx: &App) -> Option<DisplayArea> {
+    cx.displays().into_iter().find(|d| d.id() == id).map(DisplayArea::new)
+}
+
+/// Prefer the display currently under the OS cursor (Windows) or the primary display,
+/// so quick capture, alerts, and newly pinned cards follow multi-monitor workflows.
+pub fn active_or_cursor_display(cx: &App) -> Option<DisplayArea> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+            let id = DisplayId::new(mon.0 as u64);
+            if let Some(d) = display_by_id(id, cx) {
+                return Some(d);
+            }
+        }
+    }
+    cx.primary_display().map(DisplayArea::new).or_else(|| cx.displays().into_iter().next().map(DisplayArea::new))
+}
+
+/// Connected displays sorted stably (primary first, then left-to-right) for screen-picker menus.
+pub fn list_displays(cx: &App) -> Vec<DisplayOption> {
+    let primary = cx.primary_display().map(|d| d.id());
+    let mut items: Vec<(bool, i32, i32, DisplayArea)> = cx.displays().into_iter().map(|d| {
+        let is_primary = Some(d.id()) == primary;
+        #[cfg(target_os = "windows")]
+        let (ox, oy) = win_display_metrics(d.id()).map(|(w, _)| (w.left, w.top)).unwrap_or((0, 0));
+        #[cfg(not(target_os = "windows"))]
+        let (ox, oy) = {
+            let b = d.visible_bounds();
+            (f32::from(b.origin.x).round() as i32, f32::from(b.origin.y).round() as i32)
+        };
+        (is_primary, ox, oy, DisplayArea::new(d))
+    }).collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    items.into_iter().enumerate().map(|(i, (is_primary, _, _, d))| {
+        let n = i + 1;
+        let w = d.area.width.round() as i32;
+        let h = d.area.height.round() as i32;
+        let label = if is_primary {
+            crate::localized_format!("屏幕 {n}（主屏）· {w}×{h}", "Display {n} (Primary) · {w}×{h}")
+        } else {
+            crate::localized_format!("屏幕 {n} · {w}×{h}", "Display {n} · {w}×{h}")
+        };
+        DisplayOption { id: d.id(), label, primary: is_primary }
+    }).collect()
 }
 
 fn pick_display(mut displays: Vec<DisplayArea>, primary: Option<DisplayId>, saved: Option<&MonitorAnchor>, legacy: Option<[f32; 4]>) -> Option<DisplayArea> {
@@ -342,41 +416,57 @@ pub fn set_bounds_on_display(window: &mut Window, d: &DisplayArea, rect: RectF, 
         let handle = window.window_handle();
         let raw = crate::printing::parent_of(window);
         if raw != 0 {
+            use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
             let (x, y, w, h) = native_rect(rect, work.left, work.top, scale);
-            cx.spawn(async move |cx| {
-                if !cx.update(|cx| cx.windows().contains(&handle)) { return; }
-                use windows::Win32::Foundation::HWND;
-                use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
-                let hwnd = HWND(raw as _);
-                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-                    let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-                }
-            }).detach();
+            let hwnd = HWND(raw as _);
+            let cur_mon = DisplayId::new(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as u64);
+            let cross_monitor = cur_mon != d.id();
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+            }
+            // Crossing to a monitor with a different DPI triggers WM_DPICHANGED whose suggested
+            // rect can clobber our target bounds; re-assert once after DPI settlement.
+            if cross_monitor {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    if !cx.update(|cx| cx.windows().contains(&handle)) { return; }
+                    let hwnd = HWND(raw as _);
+                    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                        let mut actual = RECT::default();
+                        let shifted = unsafe { GetWindowRect(hwnd, &mut actual) }.is_ok_and(|()| {
+                            (actual.left - x).abs() > 1 || (actual.top - y).abs() > 1
+                                || ((actual.right - actual.left) - w).abs() > 1
+                                || ((actual.bottom - actual.top) - h).abs() > 1
+                        });
+                        if shifted {
+                            let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+                        }
+                    }
+                }).detach();
+            }
             return;
         }
     }
     #[cfg(target_os = "macos")]
     if let Some((work, _)) = mac_work_frame(d.id()) {
-        let handle = window.window_handle();
         let raw = crate::printing::parent_of(window);
         if raw != 0 {
             let x = work.origin.x + f64::from(rect.x);
             let y = work.origin.y + work.size.height - f64::from(rect.y + rect.h);
             let w = f64::from(rect.w);
             let h = f64::from(rect.h);
-            cx.spawn(async move |cx| {
-                if !cx.update(|cx| cx.windows().contains(&handle)) { return; }
-                use core_graphics::geometry::{CGPoint, CGRect, CGSize};
-                use objc::runtime::{NO, Object};
-                use objc::{msg_send, sel, sel_impl};
-                unsafe {
-                    let win: *mut Object = msg_send![raw as *mut Object, window];
-                    if !win.is_null() {
-                        let b = CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
-                        let _: () = msg_send![win, setFrame: b display: NO animate: NO];
-                    }
+            use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+            use objc::runtime::{NO, Object};
+            use objc::{msg_send, sel, sel_impl};
+            unsafe {
+                let win: *mut Object = msg_send![raw as *mut Object, window];
+                if !win.is_null() {
+                    let b = CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+                    let _: () = msg_send![win, setFrame: b display: NO animate: NO];
                 }
-            }).detach();
+            }
             return;
         }
     }

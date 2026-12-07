@@ -331,11 +331,12 @@ impl Theme {
     pub fn customized(&self) -> bool { self.edited }
 }
 
-pub const BUNDLED: [(&str, &str); 4] = [
+pub const BUNDLED: [(&str, &str); 5] = [
     ("craft", include_str!("../assets/themes/craft.css")),
     ("feishu", include_str!("../assets/themes/feishu.css")),
     ("notion", include_str!("../assets/themes/notion.css")),
     ("obsidian", include_str!("../assets/themes/obsidian.css")),
+    ("clay", include_str!("../assets/themes/clay.css")),
 ];
 
 static THEMES: RwLock<Vec<Theme>> = RwLock::new(Vec::new());
@@ -855,16 +856,16 @@ pub fn load(selected: &str, all: bool, font_source: impl FnOnce() -> Vec<String>
             Err(e) => errors.push(format!("{file}: {e}")),
         }
     }
-    list.sort_by_key(|t| t.id != "feishu");
+    list.sort_by_key(|t| match t.id.as_str() { "clay" => 0, "feishu" => 1, _ => 2 });
     if list.is_empty() {
-        let (id, css) = BUNDLED[0];
+        let (id, css) = BUNDLED.iter().copied().find(|(b, _)| *b == "clay").unwrap_or(BUNDLED[0]);
         if let Ok(p) = parse(css, &[]) { list.push(theme_of(id.into(), css, None, Some(css), p)); }
-        // Preserve the user's craft.css override when the selected theme disappeared.
-        let p = dir().join("craft.css");
-        if selected != "craft" && p.fs_exists() {
+        // Preserve the user's clay.css override when the selected theme disappeared.
+        let p = dir().join(format!("{id}.css"));
+        if selected != id && p.fs_exists() {
             match fdl_core::vfs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| parse_with_fonts(&t, &mut resolve_fonts).map(|parsed| (t, parsed))) {
                 Ok((text, parsed)) => list[0] = theme_of(id.into(), &text, Some(p), Some(css), parsed),
-                Err(e) => errors.push(format!("craft.css: {e}")),
+                Err(e) => errors.push(format!("{id}.css: {e}")),
             }
         }
     }
@@ -874,10 +875,10 @@ pub fn load(selected: &str, all: bool, font_source: impl FnOnce() -> Vec<String>
     select(selected);
 }
 
-/// Draw with theme `id` (Craft when it is gone); returns the id in use.
+/// Draw with theme `id` (Clay when it is gone); returns the id in use.
 pub fn select(id: &str) -> String {
     let list = THEMES.read().unwrap();
-    let Some(t) = list.iter().find(|t| t.id == id).or_else(|| list.first()) else { return "craft".into() };
+    let Some(t) = list.iter().find(|t| t.id == id).or_else(|| list.first()) else { return "clay".into() };
     ACTIVE.store(t.style as *const Style as *mut Style, Ordering::Relaxed);
     GENERATION.fetch_add(1, Ordering::Relaxed);
     crate::settings::set_base(t.style.feishu);

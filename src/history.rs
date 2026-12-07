@@ -15,7 +15,6 @@ use crate::design::{Button, ButtonSize, Popover, Segment, Segmented, menu as dme
 use fdl_core::changes::Change;
 use fdl_core::model::BlockId;
 use fdl_core::versions::Version;
-use fdl_core::remote::cloud::api::FileVersion;
 use gpui::{prelude::FluentBuilder, *};
 use std::collections::HashMap;
 
@@ -35,22 +34,6 @@ pub struct HistoryView {
     pub delta: HashMap<String, (usize, usize)>,
     pub error: Option<String>,
     pub list_scroll: ScrollHandle,
-    /// The file's versions in the cloud (cloud sync), newest first, once read; `cloud_from`: its
-    /// top-level folder and path there, while it syncs.
-    pub cloud: Vec<FileVersion>,
-    pub cloud_from: Option<(String, String)>,
-}
-
-/// What a cloud version is called in `selected` (local snapshots go by their file name).
-const CLOUD: &str = "cloud:";
-
-fn cloud_sha(name: &str) -> Option<&str> { name.strip_prefix(CLOUD) }
-
-/// A row of the drawer: a snapshot kept here, or a version in the cloud.
-enum Row<'a> { Local(&'a Version), Cloud(&'a FileVersion) }
-impl Row<'_> {
-    fn ms(&self) -> u64 { match self { Row::Local(v) => v.ms, Row::Cloud(v) => v.time } }
-    fn name(&self) -> String { match self { Row::Local(v) => v.name.clone(), Row::Cloud(v) => format!("{CLOUD}{}", v.sha.as_deref().unwrap_or_default()) } }
 }
 
 /// The editor state before the preview began — document, caret, selection and
@@ -123,10 +106,7 @@ impl Workspace {
             delta,
             error: None,
             list_scroll: ScrollHandle::new(),
-            cloud: vec![],
-            cloud_from: None,
         });
-        self.read_cloud_versions(id, window, cx);
         self.doc_menu = false;
         self.doc_sub = None;
         self.mark_history_drawer(true, cx);
@@ -145,7 +125,6 @@ impl Workspace {
     pub fn preview_version(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let _ = window;
         let Some(h) = self.history.as_ref() else { return };
-        if let Some(sha) = cloud_sha(name) { return self.preview_cloud(sha.to_string(), window, cx) }
         let id = h.id.clone();
         let marks_on = h.marks;
         let Some(index) = h.versions.iter().position(|v| v.name == name) else { return };
@@ -309,7 +288,6 @@ impl Workspace {
 
     pub fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, name)) = self.history.as_ref().and_then(|h| h.selected.clone().map(|n| (h.id.clone(), n))) else { return };
-        if cloud_sha(&name).is_some() { return self.restore_cloud(window, cx) }
         // a 数据库 writes as it is edited: nothing of the present may be pending when its file is replaced
         let table = self.is_table(&id);
         // a build without 数据库 leaves its file as it is
@@ -436,12 +414,11 @@ impl Workspace {
         let h = self.history.as_ref()?;
         let p = self.preview.as_ref()?;
         let v = h.versions.iter().find(|v| v.name == p.name);
-        let cloud = cloud_sha(&p.name).and_then(|sha| h.cloud.iter().find(|c| c.sha.as_deref() == Some(sha)));
         let when = v.map_or_default(|v| format_time(v.ms / 1000));
-        let title = if let Some(c) = cloud { crate::localized_format!("正在查看 {} 上 {} 的版本", "Viewing the version from {} on {}", c.device_name, format_time(c.time / 1000)) } else { match v.and_then(|v| v.label.clone()) {
+        let title = match v.and_then(|v| v.label.clone()) {
             Some(label) => crate::localized_format!("正在查看「{}」· {}", "Viewing \u{201c}{}\u{201d} · {}", label, when),
             None => crate::localized_format!("正在查看 {} 的版本", "Viewing the version from {}", when),
-        } };
+        };
         let (added, removed) = v.and_then(|v| h.delta.get(&v.name).copied()).unwrap_or((0, 0));
         let has_marks = h.versions.iter().position(|x| x.name == p.name).is_some_and(|i| i + 1 < h.versions.len());
         let on = h.marks && has_marks;
@@ -450,9 +427,8 @@ impl Workspace {
                 .bg(theme::ca(crate::theme::craft::O50, 0.6))
                 .border_b_1().border_color(Theme::line_divider())
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(Theme::text()).child(title))
-                // A cloud version has no line counts against the one before it here.
-                .when(cloud.is_none(), |d| d.child(div().flex_none().text_size(px(11.)).text_color(Theme::text_caption())
-                    .child(crate::localized_format!("+{} 行 −{} 行", "+{} −{} lines", added, removed))))
+                .child(div().flex_none().text_size(px(11.)).text_color(Theme::text_caption())
+                    .child(crate::localized_format!("+{} 行 −{} 行", "+{} −{} lines", added, removed)))
                 .child(div().flex_1())
                 .child(
                     Button::ghost("history-marks").selected(on).disabled(!has_marks)
@@ -477,39 +453,15 @@ impl Workspace {
         let visible: Vec<Version> = h.versions.iter().filter(|v| !h.named_only || v.label.is_some()).cloned().collect();
         let mut rows: Vec<AnyElement> = vec![];
         let mut day: Option<(i64, u32, u32)> = None;
-        // the snapshots kept here and (not under 已命名) the cloud's versions, newest first
-        let mut listed: Vec<Row> = visible.iter().map(Row::Local).chain(h.cloud.iter().filter(|_| !h.named_only).map(Row::Cloud)).collect();
-        listed.sort_by_key(|r| std::cmp::Reverse(r.ms()));
-        for (i, r) in listed.iter().enumerate() {
-            let key = day_key(r.ms() / 1000);
+        for (i, v) in visible.iter().enumerate() {
+            let key = day_key(v.ms / 1000);
             if day != Some(key) {
                 day = Some(key);
                 rows.push(
                     div().flex_none().h(px(30.)).px(px(13.)).flex().items_end().pb(px(4.))
-                        .text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_caption()).child(day_label(r.ms() / 1000)).into_any_element(),
+                        .text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text_caption()).child(day_label(v.ms / 1000)).into_any_element(),
                 );
             }
-            let v = match r {
-                Row::Local(v) => *v,
-                Row::Cloud(c) => {
-                    let name = r.name();
-                    let on = selected.as_deref() == Some(name.as_str());
-                    rows.push(
-                        div().id(("history-row", i)).flex_none().mx(px(dmenu::PAD)).h(px(36.)).px(px(8.))
-                            .flex().flex_row().items_center().gap(px(10.)).rounded(px(crate::design::G.menu_row_r))
-                            .when(on, |d| d.bg(crate::design::color::accent()))
-                            .when(!on, |d| d.hover(|s| s.bg(Theme::fill_hover())))
-                            .cursor_pointer().on_click(cx.listener(move |w: &mut Workspace, _, window, cx| w.preview_version(&name, window, cx)))
-                            .child(div().flex_none().w(px(40.)).text_size(px(13.)).text_color(crate::design::color::foreground())
-                                .when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(hhmm(c.time / 1000)))
-                            .child(div().flex_1().min_w_0().flex().items_center().gap(px(6.)).text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
-                                .child(crate::design::icon("cloud", 12., Theme::text_caption()))
-                                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::localized_format!("云端 · {}", "Cloud · {}", c.device_name))))
-                            .into_any_element(),
-                    );
-                    continue;
-                }
-            };
             let name = v.name.clone();
             let on = selected.as_deref() == Some(name.as_str());
             let group = format!("hrow-{i}");
@@ -562,8 +514,7 @@ impl Workspace {
             .child(crate::ui::icon("restore", 28., Theme::text_placeholder()))
             .child(div().mt(px(4.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(title))
             .child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption()).text_center().child(hint));
-        let cloud_sel = selected.as_deref().is_some_and(|s| cloud_sha(s).is_some());
-        let list = if listed.is_empty() {
+        let list = if visible.is_empty() {
             if h.versions.is_empty() {
                 empty(crate::settings::tr("还没有历史版本", "No versions yet"), crate::settings::tr("编辑时每 5 分钟自动保存一份；保留的份数在 设置 › 编辑 里调。", "A version is kept every 5 minutes as you edit. How many are kept is in Settings › Editing."))
             } else {
@@ -578,7 +529,7 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, window, cx| w.save_version_now(window, cx))))
             .child(div().flex_1())
             // these act on the version being previewed: shown only while there is one
-            .when(has_sel && !cloud_sel, |d| d
+            .when(has_sel, |d| d
                 .child(act("history-copy", crate::settings::tr("另存副本", "Save as copy")).on_click(cx.listener(|w, _, window, cx| w.version_as_copy(window, cx))))
                 .child(Button::destructive("history-delete").sized(ButtonSize::Tool).label(crate::settings::tr("删除", "Delete"))
                     .on_click(cx.listener(|w, _, window, cx| w.delete_selected_version(window, cx)))));
@@ -591,77 +542,5 @@ impl Workspace {
                 .child(footer)
                 .into_any_element(),
         )
-    }
-}
-
-// ---- cloud versions (cloud sync): the drawer lists the file's versions in the cloud beside the
-// snapshots kept here, each with the computer it came from; one previews like a snapshot, and
-// restoring writes it back as an ordinary edit (⌘Z takes it back, sync sends it on).
-impl Workspace {
-    /// Read the file's cloud versions in the background, if its folder syncs.
-    fn read_cloud_versions(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !cx.has_global::<crate::cloud::Cloud>() { return }
-        let Some(key) = self.store.top_of(id) else { return };
-        if crate::cloud::Cloud::folder(&key, cx).is_none() { return }
-        let (Some(file), Some(dir)) = (self.store.file_path(id), self.store.top_keys_dirs().into_iter().find(|(k, _)| *k == key).map(|(_, d)| d)) else { return };
-        let Some(rel) = file.strip_prefix(&dir).ok().map(|r| r.to_string_lossy().replace('\\', "/")) else { return };
-        if let Some(h) = self.history.as_mut() { h.cloud_from = Some((key.clone(), rel.clone())); }
-        let task = crate::cloud::Cloud::history(&key, &rel, cx);
-        let want = id.to_string();
-        cx.spawn_in(window, async move |this, cx| {
-            let r = task.await;
-            let _ = this.update(cx, |w, cx| {
-                let Some(h) = w.history.as_mut().filter(|h| h.id == want) else { return };
-                match r {
-                    // a version that removed the file has nothing to show
-                    Ok(list) => h.cloud = list.into_iter().filter(|v| v.sha.is_some()).collect(),
-                    Err(e) => h.error = Some(crate::localized_format!("读不到云端版本：{}", "Couldn’t read the cloud versions: {}", e)),
-                }
-                cx.notify();
-            });
-        }).detach();
-    }
-
-    /// A cloud version on the page, read-only, as a snapshot is shown.
-    fn preview_cloud(&mut self, sha: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, rel)) = self.history.as_ref().and_then(|h| h.cloud_from.clone()) else { return };
-        let name = format!("{CLOUD}{sha}");
-        if let Some(h) = self.history.as_mut() { h.selected = Some(name.clone()); h.error = None; }
-        let task = crate::cloud::Cloud::version(&key, &sha, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let r = task.await;
-            let _ = this.update(cx, |w, cx| {
-                if w.history.as_ref().and_then(|h| h.selected.as_deref()) != Some(name.as_str()) { return }
-                let doc = r.ok().and_then(|b| fdl_core::merge_file::parse_doc(&b, fdl_core::merge_file::Kind::of_name(&rel)));
-                let Some(doc) = doc else { return w.set_history_error(crate::settings::tr("这个版本打不开", "This version can’t be opened").to_string(), cx) };
-                if w.preview.is_none() && let Some(ed) = &w.editor {
-                    let e = ed.read(cx);
-                    w.preview = Some(Preview { core: e.core.clone(), reading: e.read_only, name: name.clone() });
-                }
-                if let Some(ed) = &w.editor {
-                    ed.update(cx, |e, cx| {
-                        e.receive_document(&Core::new(doc), cx);
-                        e.set_read_only(true, cx);
-                        e.set_preview(true, cx);
-                        e.diff_marks = None;
-                        e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
-                        cx.notify();
-                    });
-                }
-                if let Some(p) = w.preview.as_mut() { p.name = name.clone() }
-                cx.notify();
-            });
-        }).detach();
-        cx.notify();
-    }
-
-    /// 恢复此版本 on a cloud version: back to the live page, then the version written over it as one edit.
-    fn restore_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.preview.as_ref().and(self.editor.as_ref()).map(|ed| ed.read(cx).core.doc.clone()) else { return };
-        self.close_history(cx);
-        if let Some(ed) = self.editor.clone() {
-            ed.update(cx, |e, cx| { e.core.replace_document(doc); e.changed(window, cx); });
-        }
-        self.show_toast_kind(crate::editor_ui::ToastKind::Success, crate::settings::tr("已恢复到所选版本", "Restored that version"), cx);
     }
 }

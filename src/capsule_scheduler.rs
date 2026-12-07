@@ -1,9 +1,9 @@
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-pub const HOVER_OPEN_MS: u64 = 140;
-pub const LEAVE_GRACE_MS: u64 = 220;
-pub const DIAGONAL_DEFER_MS: u64 = 220;
+pub const HOVER_OPEN_MS: u64 = 110;
+pub const LEAVE_GRACE_MS: u64 = 160;
+pub const DIAGONAL_DEFER_MS: u64 = 180;
 pub const EDGE_SNAP_PX: f32 = 28.;
 pub const PREVIEW_GAP_PX: f32 = 6.;
 pub const MAX_VISIBLE_SLOTS: usize = 6;
@@ -68,6 +68,7 @@ pub enum Event {
     RailSlotLeave { target: Target, instance: u64 },
     PreviewEnter { instance: u64 },
     PreviewLeave { instance: u64 },
+    PreviewBlurred { instance: u64 },
     TimerFired { ticket: u64 },
     HoldChanged(bool),
     EditingChanged(bool),
@@ -183,6 +184,15 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
             s.preview_over = false;
             s.maybe_leave(&mut out);
         }
+        Event::PreviewBlurred { instance } if instance == s.preview_instance => {
+            s.preview_over = false;
+            s.editing = false;
+            s.menu_open = false;
+            if !s.locked() {
+                if s.rail_over.is_none() { s.close(&mut out); }
+                else { s.maybe_leave(&mut out); }
+            }
+        }
         Event::TimerFired { ticket } if s.timer.as_ref().is_some_and(|(current, _)| *current == ticket) => {
             let (_, timer) = s.timer.take().unwrap();
             if !s.dragging && !s.locked() {
@@ -218,7 +228,7 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
         Event::DragEnded => { s.dragging = false; }
         Event::QueueToggled { folded } => {
             s.clear_rail();
-            if folded && matches!(s.preview.target(), Some(Target::Note(_))) && !s.locked() { s.close(&mut out); }
+            if folded && !s.locked() { s.close(&mut out); }
             else { s.maybe_leave(&mut out); }
             out.push(Effect::InvalidateRail);
         }
@@ -353,12 +363,12 @@ mod tests {
     fn note(id: &str) -> Target { Target::Note(Arc::from(id)) }
 
     #[test]
-    fn cold_hover_opens_at_140_ms_and_rejects_old_ticket() {
+    fn cold_hover_opens_at_hover_delay_and_rejects_old_ticket() {
         let mut clock = Clock::default();
         clock.enter(Target::Master, 1., 0.);
-        clock.advance(100);
+        clock.advance(HOVER_OPEN_MS - 10);
         clock.enter(note("a"), 1., 12.);
-        clock.advance(139);
+        clock.advance(HOVER_OPEN_MS - 1);
         assert!(matches!(clock.scheduler.preview, PreviewState::Pending { .. }));
         clock.advance(1);
         clock.showing(note("a"));
@@ -368,7 +378,7 @@ mod tests {
     fn sweep_retargets_in_place_and_late_leave_is_ignored() {
         let mut c = Clock::default();
         c.enter(note("a"), 1., 0.);
-        c.advance(140);
+        c.advance(HOVER_OPEN_MS);
         let effect = c.enter(note("b"), 1., 34.);
         assert_eq!(effect.as_slice(), &[Effect::ShowOrRetarget { target: note("b"), held: false }]);
         c.leave(note("a"));
@@ -381,15 +391,15 @@ mod tests {
     fn gap_crossing_cancels_leave_and_leaving_both_dismisses() {
         let mut c = Clock::default();
         c.enter(Target::Master, 1., 0.);
-        c.advance(140);
+        c.advance(HOVER_OPEN_MS);
         c.leave(Target::Master);
-        c.advance(219);
+        c.advance(LEAVE_GRACE_MS - 1);
         c.showing(Target::Master);
         c.send(Event::PreviewEnter { instance: 0 });
         c.advance(1);
         c.showing(Target::Master);
         c.send(Event::PreviewLeave { instance: 0 });
-        c.advance(219);
+        c.advance(LEAVE_GRACE_MS - 1);
         c.showing(Target::Master);
         c.advance(1);
         assert_eq!(c.scheduler.preview, PreviewState::Closed);
@@ -401,9 +411,9 @@ mod tests {
             let mut c = Clock::default();
             c.scheduler.toward_preview = 1.;
             c.enter(note("a"), 5., 29.);
-            c.advance(140);
+            c.advance(HOVER_OPEN_MS);
             c.enter(note("b"), 9., 35.);
-            c.advance(219);
+            c.advance(DIAGONAL_DEFER_MS - 1);
             c.showing(note("a"));
             match path {
                 0 => { c.send(Event::PreviewEnter { instance: 0 }); c.advance(1); c.showing(note("a")); }
@@ -421,13 +431,32 @@ mod tests {
         for event in [Event::HoldChanged(true), Event::EditingChanged(true), Event::MenuOpenChanged(true)] {
             let mut c = Clock::default();
             c.enter(note("a"), 1., 0.);
-            c.advance(140);
+            c.advance(HOVER_OPEN_MS);
             c.send(event);
             c.enter(note("b"), 1., 30.);
             c.leave(note("b"));
             c.advance(500);
             c.showing(note("a"));
         }
+    }
+
+    #[test]
+    fn overview_blur_and_fold_dismiss_unless_held() {
+        let mut c = Clock::default();
+        c.send(Event::OpenExplicit { target: Target::Master, held: false });
+        c.send(Event::MenuOpenChanged(true));
+        c.send(Event::PreviewBlurred { instance: 0 });
+        assert_eq!(c.scheduler.preview, PreviewState::Closed);
+
+        let mut c = Clock::default();
+        c.send(Event::OpenExplicit { target: Target::Master, held: true });
+        c.send(Event::PreviewBlurred { instance: 0 });
+        c.showing(Target::Master);
+
+        let mut c = Clock::default();
+        c.send(Event::OpenExplicit { target: Target::Master, held: false });
+        c.send(Event::QueueToggled { folded: true });
+        assert_eq!(c.scheduler.preview, PreviewState::Closed);
     }
 
     #[test]

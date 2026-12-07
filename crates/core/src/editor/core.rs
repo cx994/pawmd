@@ -3336,6 +3336,68 @@ impl Core {
         plan.iter().map(|(_, g)| g.len()).sum()
     }
 
+    /// 清理空行: remove blank plain-text paragraphs across the document as one undo step,
+    /// preserving code blocks, inline objects, and at least one block per document, container
+    /// or table cell. Returns how many blocks were removed.
+    pub fn remove_empty_lines(&mut self) -> usize {
+        self.remove_empty_lines_except(None)
+    }
+
+    /// Like [`Self::remove_empty_lines`], leaving `keep` untouched when `Some` (used on autosave
+    /// so an empty line currently holding the caret isn't yanked away while typing).
+    pub fn remove_empty_lines_except(&mut self, keep: Option<BlockId>) -> usize {
+        fn plan(list: &[Block], keep_one: bool, keep: Option<BlockId>) -> usize {
+            let mut n = 0;
+            for b in list {
+                let must = matches!(b.kind, BlockKind::Quote | BlockKind::Callout { .. } | BlockKind::Column { .. });
+                if !b.children.is_empty() { n += plan(&b.children, must, keep); }
+                if let BlockKind::Table(t) = &b.kind {
+                    for row in &t.rows {
+                        for cell in row {
+                            if !cell.is_covered() { n += plan(&cell.blocks, true, keep); }
+                        }
+                    }
+                }
+            }
+            let removable = list.iter().filter(|b| is_empty_line(b) && Some(b.id) != keep).count();
+            if keep_one && removable == list.len() { n + removable.saturating_sub(1) } else { n + removable }
+        }
+        fn apply(list: &mut Vec<Block>, keep_one: bool, keep: Option<BlockId>) -> usize {
+            let mut n = 0;
+            for b in list.iter_mut() {
+                let must = matches!(b.kind, BlockKind::Quote | BlockKind::Callout { .. } | BlockKind::Column { .. });
+                if !b.children.is_empty() { n += apply(&mut b.children, must, keep); }
+                if let BlockKind::Table(t) = &mut b.kind {
+                    for row in &mut t.rows {
+                        for cell in row {
+                            if !cell.is_covered() { n += apply(&mut cell.blocks, true, keep); }
+                        }
+                    }
+                }
+            }
+            let before = list.len();
+            let surviving = list.iter().filter(|b| !(is_empty_line(b) && Some(b.id) != keep)).count();
+            if keep_one && surviving == 0 {
+                if list.len() > 1 { list.truncate(1); }
+            } else {
+                list.retain(|b| !(is_empty_line(b) && Some(b.id) != keep));
+            }
+            n + (before - list.len())
+        }
+        if plan(&self.doc.blocks, true, keep) == 0 { return 0; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let removed = apply(&mut self.doc.blocks, true, keep);
+        self.normalize();
+        if let Some(bs) = self.block_sel
+            && (self.block(bs.anchor).is_none() || self.block(bs.head).is_none())
+        {
+            self.block_sel = None;
+        }
+        self.fix_selection();
+        removed
+    }
+
     /// Inline Markdown, run after each typed character: the closing delimiter
     /// turns `**x**`, `__x__`, `*x*`, `_x_`, `***x***`, `~~x~~`, `~x~`
     /// (underline) and `` `x` `` into marks, in a fixed priority order.
@@ -3613,6 +3675,10 @@ impl Core {
 
     /// Paste plain text: newlines create paragraphs (or stay literal in code).
     pub fn paste_text(&mut self, s: &str) {
+        self.paste_text_opts(s, false);
+    }
+
+    pub fn paste_text_opts(&mut self, s: &str, strip_empty: bool) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         if !s.contains('\n') || self.is_code(self.sel.head.block) {
             self.break_coalescing();
@@ -3621,6 +3687,7 @@ impl Core {
             return;
         }
         let blocks: Vec<Block> = s.split('\n').map(Block::text).collect();
+        let blocks = if strip_empty { strip_empty_lines(blocks) } else { blocks };
         self.paste_blocks(blocks);
     }
 
@@ -3629,14 +3696,20 @@ impl Core {
     /// (one paragraph per line), and the target disables the rules for its
     /// own kind.
     pub fn paste_markdown(&mut self, s: &str) {
+        self.paste_markdown_opts(s, false);
+    }
+
+    pub fn paste_markdown_opts(&mut self, s: &str, strip_empty: bool) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let id = self.sel.head.block;
         if id == TITLE || self.is_code(id) {
-            return self.paste_text(&s);
+            return self.paste_text_opts(&s, false);
         }
         let empty_target = self.sel.is_collapsed() && self.block_sel.is_none() && self.len_of(id) == 0;
         if !empty_target {
-            return self.paste_blocks(crate::paste::markdown_inline_lines(&s));
+            let blocks = crate::paste::markdown_inline_lines(&s);
+            let blocks = if strip_empty { strip_empty_lines(blocks) } else { blocks };
+            return self.paste_blocks(blocks);
         }
         let kind = self.kind_of(id).cloned();
         let off = crate::paste::Off {
@@ -3650,8 +3723,9 @@ impl Core {
         };
         let blocks = crate::paste::markdown_to_blocks(&s, off);
         if blocks.is_empty() {
-            return self.paste_text(&s);
+            return self.paste_text_opts(&s, strip_empty);
         }
+        let blocks = if strip_empty { strip_empty_lines(blocks) } else { blocks };
         self.paste_blocks(blocks);
     }
 
@@ -3898,6 +3972,40 @@ fn roman(mut n: u32) -> String {
         }
     }
     s
+}
+
+/// Whether `b` is a blank plain-text paragraph (no children, no inline objects, whitespace-only).
+pub fn is_empty_line(b: &Block) -> bool {
+    matches!(b.kind, BlockKind::Text)
+        && b.children.is_empty()
+        && b.text.text.trim().is_empty()
+        && b.text.spans().all(|(_, m)| m.inline.is_none())
+}
+
+/// Remove empty plain-text paragraphs from `blocks`, preserving code blocks, containers,
+/// inline objects, and at least one block when every block is empty.
+pub fn strip_empty_lines(mut blocks: Vec<Block>) -> Vec<Block> {
+    fn clean(list: &mut Vec<Block>, keep_one: bool) {
+        for b in list.iter_mut() {
+            let must = matches!(b.kind, BlockKind::Quote | BlockKind::Callout { .. } | BlockKind::Column { .. });
+            if !b.children.is_empty() { clean(&mut b.children, must); }
+            if let BlockKind::Table(t) = &mut b.kind {
+                for row in &mut t.rows {
+                    for cell in row {
+                        if !cell.is_covered() { clean(&mut cell.blocks, true); }
+                    }
+                }
+            }
+        }
+        let non_empty = list.iter().filter(|b| !is_empty_line(b)).count();
+        if non_empty == 0 {
+            if keep_one && list.len() > 1 { list.truncate(1); }
+        } else {
+            list.retain(|b| !is_empty_line(b));
+        }
+    }
+    clean(&mut blocks, true);
+    blocks
 }
 
 #[cfg(test)]
@@ -5295,5 +5403,45 @@ mod tests {
         // editor.
         assert_eq!(next_word("中文标题", 0), 3);
         assert_eq!(prev_word("中文标题", 12), 9);
+    }
+
+    #[test]
+    fn remove_empty_lines_cleans_blanks_and_preserves_code_and_undo() {
+        let mut c = doc("<title>T</title><p>first</p><p></p><p>   </p><pre lang=\"rust\"><code>a\n\nb</code></pre><p></p><p><latex>x^2</latex></p><blockquote><p></p><p>q</p></blockquote>");
+        let before = c.doc.clone();
+        assert_eq!(c.remove_empty_lines(), 4);
+        assert_eq!(c.doc.blocks.len(), 4);
+        assert_eq!(c.doc.blocks[0].text.text, "first");
+        assert_eq!(c.doc.blocks[1].text.text, "a\n\nb");
+        assert!(c.doc.blocks[2].text.spans().any(|(_, m)| m.inline.is_some()));
+        assert_eq!(c.doc.blocks[3].children.len(), 1);
+        assert_eq!(c.doc.blocks[3].children[0].text.text, "q");
+        assert_eq!(c.remove_empty_lines(), 0);
+        c.undo();
+        assert_eq!(c.doc, before);
+    }
+
+    #[test]
+    fn remove_empty_lines_keeps_at_least_one_block_and_respects_keep() {
+        let mut c = doc("<title>T</title><p></p><p>  </p>");
+        let second = c.doc.blocks[1].id;
+        assert_eq!(c.remove_empty_lines_except(Some(second)), 1);
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.doc.blocks[0].id, second);
+
+        let mut all_blank = doc("<title>T</title><p></p><p></p><p></p>");
+        assert_eq!(all_blank.remove_empty_lines(), 2);
+        assert_eq!(all_blank.doc.blocks.len(), 1);
+    }
+
+    #[test]
+    fn paste_markdown_opts_strips_empty_lines() {
+        let mut c = doc("<title>T</title><p></p>");
+        c.sel = Selection::caret(Pos::new(c.doc.blocks[0].id, 0));
+        c.paste_markdown_opts("one\n\n\n\ntwo\n\n```rust\nx\n\ny\n```", true);
+        assert_eq!(c.doc.blocks.len(), 3);
+        assert_eq!(c.doc.blocks[0].text.text, "one");
+        assert_eq!(c.doc.blocks[1].text.text, "two");
+        assert_eq!(c.doc.blocks[2].text.text, "x\n\ny");
     }
 }

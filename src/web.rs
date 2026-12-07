@@ -172,8 +172,6 @@ fn skeleton_off() {
 
 pub fn main() {
     gpui_platform::web_init();
-    // The web client's page has its skeleton (web/boot.js) and says nothing over it.
-    if crate::cloud::web_client() { return cloud_main() }
     status("Loading…");
     wasm_bindgen_futures::spawn_local(async {
         let root = store::Store::active_dir();
@@ -184,34 +182,6 @@ pub fn main() {
             Err(e) => { status(&e); log::error!("{e}"); return }
         }
         register_lazy(&root, url.trim_end_matches(".qmdb"));
-        let fonts: Vec<Cow<'static, [u8]>> = fonts.into_iter().flatten().map(Cow::Owned).collect();
-        status("");
-        run(fonts);
-    });
-}
-
-/// The web client: the worker brings the libraries (from this browser's copy, or the
-/// cloud), then the app opens on them; the editor's writes are noted from then on.
-fn cloud_main() {
-    // 偏好设置 and the window as this browser last had them, before anything reads them.
-    crate::web_state::restore();
-    wasm_bindgen_futures::spawn_local(async {
-        // Under way meanwhile: a first visit opens on the guides, which are in it.
-        let late = late_assets();
-        wasm_bindgen_futures::spawn_local({ let late = late.clone(); async move { let _ = late.await; } });
-        let (booted, fonts) = futures::join!(crate::cloud::web::boot(), futures::future::join_all(FONTS.iter().map(|f| fetch_font(f))));
-        let (empty, signed_in) = match booted {
-            Ok(b) => (b.folders == 0, b.signed_in),
-            Err(e) => { skeleton_off(); status(&e); log::error!("{e}"); return }
-        };
-        fdl_core::vfs::journal(true);
-        crate::cloud::web::editing();
-        // Nothing here yet and signed out: the guides, as a folder of this browser, so the app
-        // opens on something to read and try (signed in, the account's folders are the start).
-        if !signed_in && (empty || crate::cloud::web::guides_partial()) {
-            if let Err(e) = late.await { log::warn!("{e}") }
-            if let Err(e) = crate::cloud::web::seed_guides(settings::prefs().lang() == settings::Lang::Zh) { log::warn!("guides: {e}") }
-        }
         let fonts: Vec<Cow<'static, [u8]>> = fonts.into_iter().flatten().map(Cow::Owned).collect();
         status("");
         run(fonts);
@@ -312,7 +282,6 @@ pub fn show_file(path: &std::path::Path, save: Option<&str>) {
         let bytes = match now {
             Some(b) => Ok(b),
             None => match fdl_core::vfs::lazy_url(&path) {
-                Some(url) if crate::cloud::web_client() => crate::cloud::web::read_kept(&url).await,
                 Some(url) => fetch(&url).await,
                 None => Err(format!("{}: not here", path.display())),
             },
@@ -371,7 +340,6 @@ fn run(fonts: Vec<Cow<'static, [u8]>>) {
             if DRAWN.load(std::sync::atomic::Ordering::Relaxed) { skeleton_off() }
             if ARRIVED.swap(false, std::sync::atomic::Ordering::Relaxed) { cx.update(|cx| cx.refresh_windows()) }
             save_tick();
-            if crate::cloud::web_client() { cx.update(crate::cloud::web::pump); cx.update(snap_tick); cx.update(crate::web_state::tick); }
         }).detach();
         // italics and the rest of the monospace family: after the first frame
         cx.spawn(async |cx| {

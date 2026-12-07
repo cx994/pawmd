@@ -54,8 +54,6 @@ pub enum EditorEvent {
     LibraryChanged,
     /// A note edited in a 数据库's record panel was saved: its row follows.
     NoteSaved(Box<crate::table::NoteSaved>),
-    /// A pick on a cloud sync conflict bar: the record it settles and what to keep.
-    CloudPick(std::path::PathBuf, crate::cloud::Keep),
 }
 
 /// A child page shown by 子页面列表 blocks.
@@ -371,11 +369,6 @@ pub struct Editor {
     pub history_drawer: bool,
     /// Blocks this snapshot added or rewrote, tinted while 显示改动 is on.
     pub diff_marks: Option<std::collections::HashMap<BlockId, fdl_core::changes::Change>>,
-    /// Cloud sync's conflict bars over this document (`cloud::ui::conflict`), which show the other
-    /// side, and where each sits as last placed (`cloud_place`).
-    pub cloud_bars: Vec<crate::cloud::ui::conflict::Bar>,
-    pub cloud_open: std::collections::HashSet<usize>,
-    pub(super) cloud_place: CloudPlace,
     /// The 文档信息 row under the title.
     pub info: crate::store::InfoRow,
     /// 阅读位置: where to put the page once this document's rows are laid out
@@ -390,62 +383,6 @@ pub struct Editor {
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
-
-/// Where the conflict bars sit: over (or, `true`, under) a block, or over the title; worked out
-/// again when the document or the bars change (the key).
-#[derive(Default)]
-pub struct CloudPlace { pub key: Option<(u64, u64)>, pub at: rustc_hash::FxHashMap<BlockId, Vec<(usize, bool)>>, pub head: Vec<usize>, pub bars: u64 }
-
-impl Editor {
-    /// New conflict bars for this document (none: they all go).
-    pub fn set_cloud_bars(&mut self, bars: Vec<crate::cloud::ui::conflict::Bar>, cx: &mut Context<Self>) {
-        if bars == self.cloud_bars { return }
-        self.cloud_bars = bars;
-        self.cloud_open.clear();
-        self.cloud_place.bars = self.cloud_place.bars.wrapping_add(1);
-        cx.notify();
-    }
-
-    /// Place the bars on the document as it is now (`sync_items`); returns a value that changes
-    /// whenever any bar moves, appears or opens, so the rows round them re-measure.
-    pub(super) fn place_cloud_bars(&mut self) -> u64 {
-        let open: u64 = self.cloud_open.iter().map(|i| 1u64 << (i % 64)).fold(0, |a, b| a ^ b);
-        let key = (self.core.generation, self.cloud_place.bars);
-        if self.cloud_place.key != Some(key) {
-            self.cloud_place.key = Some(key);
-            self.cloud_place.at.clear();
-            self.cloud_place.head.clear();
-            for (i, b) in self.cloud_bars.iter().enumerate() {
-                match crate::cloud::ui::conflict::locate(&self.core.doc, &b.place) {
-                    Some((id, after)) => self.cloud_place.at.entry(id).or_default().push((i, after)),
-                    None => self.cloud_place.head.push(i),
-                }
-            }
-        }
-        if self.cloud_bars.is_empty() { 0 } else { self.cloud_place.bars.wrapping_mul(31) ^ open.wrapping_mul(0x9E37_79B9) ^ 1 }
-    }
-
-    /// The bars over (`after` false) or under block `id`, or over the title (`id` None).
-    pub(super) fn cloud_bars_el(&self, id: Option<BlockId>, after: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.cloud_bars.is_empty() || self.preview { return None }
-        let list: Vec<usize> = match id {
-            Some(id) => self.cloud_place.at.get(&id)?.iter().filter(|(_, a)| *a == after).map(|(i, _)| *i).collect(),
-            None => self.cloud_place.head.clone(),
-        };
-        if list.is_empty() { return None }
-        let can_edit = true;
-        let mut col = div().w_full().flex().flex_col();
-        for i in list {
-            let bar = &self.cloud_bars[i];
-            let record = bar.record.clone();
-            let pick = cx.listener(move |_: &mut Editor, keep: &crate::cloud::Keep, _, cx| cx.emit(EditorEvent::CloudPick(record.clone(), *keep)));
-            let fold = cx.listener(move |e: &mut Editor, _: &(), _, cx| { if !e.cloud_open.remove(&i) { e.cloud_open.insert(i); } cx.notify(); });
-            col = col.child(crate::cloud::ui::conflict::bar_el(format!("cloud-bar-{i}"), bar, self.cloud_open.contains(&i), can_edit,
-                move |keep, window, cx| pick(&keep, window, cx), move |window, cx| fold(&(), window, cx)));
-        }
-        Some(col.into_any_element())
-    }
-}
 
 impl Focusable for Editor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -667,9 +604,6 @@ impl Editor {
             preview: false,
             history_drawer: false,
             diff_marks: None,
-            cloud_bars: vec![],
-            cloud_open: Default::default(),
-            cloud_place: Default::default(),
             info: Default::default(),
             restore_top: None,
             cd,
@@ -1133,11 +1067,14 @@ impl Editor {
         // random one).
         let s = super::emoji::callout_setting();
         let mut k = menus::callout(s.emoji.as_deref());
-        if let BlockKind::Callout { bg: b, border: bo, .. } = &mut k
-            && (s.bg.is_some() || s.border.is_some())
-        {
-            *b = s.bg.map(ColorName);
-            *bo = s.border.map(ColorName);
+        if let BlockKind::Callout { bg: b, border: bo, md, .. } = &mut k {
+            if s.bg.is_some() || s.border.is_some() {
+                *b = s.bg.map(ColorName);
+                *bo = s.border.map(ColorName);
+            }
+            if self.markdown && md.is_none() {
+                *md = Some("tip".into());
+            }
         }
         k
     }
@@ -2288,6 +2225,39 @@ impl Editor {
         self.changed_preserving_viewport(window, cx);
     }
 
+    /// 清理空行: remove blank paragraph lines throughout the document in one undo step.
+    pub fn remove_empty_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.read_only_toast(cx);
+        }
+        let n = self.core.remove_empty_lines();
+        if n == 0 {
+            return self.toast_kind(crate::editor_ui::ToastKind::Info, crate::settings::tr("文档中没有多余空行", "No empty lines to remove"), cx);
+        }
+        self.toast_kind(crate::editor_ui::ToastKind::Success, &crate::localized_count!(n, "已清理 {} 个空行", "Removed {} empty line", "Removed {} empty lines", n), cx);
+        self.changed_preserving_viewport(window, cx);
+    }
+
+    fn on_remove_empty_lines(&mut self, _: &k::RemoveEmptyLines, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(window, cx) { return; }
+        self.remove_empty_lines(window, cx);
+    }
+
+    /// Auto-clean blank paragraph lines on save without disturbing the line holding the caret
+    /// or active IME composition, and without re-dirtying the document during flush.
+    pub fn auto_remove_empty_lines_on_save(&mut self, cx: &mut Context<Self>) -> usize {
+        if self.read_only || self.marked.is_some() { return 0; }
+        let keep = Some(self.core.sel.head.block);
+        let n = self.core.remove_empty_lines_except(keep);
+        if n > 0 {
+            self.core.dirty = false;
+            self.caret_row_end = None;
+            self.refresh_find(false, cx);
+            cx.notify();
+        }
+        n
+    }
+
     fn on_copy(&mut self, _: &k::Copy, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
@@ -2388,15 +2358,17 @@ impl Editor {
             }
             _ => false,
         };
+        let strip_empty = rich_target && crate::settings::auto_remove_empty_lines();
+        let clean = |b: Vec<Block>| if strip_empty { fdl_core::editor::core::strip_empty_lines(b) } else { b };
         if plain {
             // ⌘⇧V: 原样粘贴. Markdown markers stay literal here — `# title`
             // pastes as text, not as a heading. Anything that should become
             // structure goes through ⌘V, which is the parsing path.
             if let Some(s) = text.filter(|s| !s.is_empty()) {
-                self.core.paste_text(&s);
+                self.core.paste_text_opts(&s, strip_empty);
             }
         } else if let Some(b) = internal {
-            self.core.paste_blocks(b);
+            self.core.paste_blocks(clean(b));
         } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty() && !f.iter().all(|p| super::image::is_local_image_file(p))) {
             // Files besides pictures (a PDF copied in the Finder; any file pasted on the web):
             // in as a drop puts them, the pictures first and the rest as attachments after them.
@@ -2404,6 +2376,7 @@ impl Editor {
             self.slash = None;
             return self.insert_files(&files, target, window, cx);
         } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
+            let b = clean(b);
             let remote = super::image::pasted_remote(&b);
             self.core.paste_blocks(b);
             self.adopt_pasted(remote, cx);
@@ -2445,7 +2418,7 @@ impl Editor {
                     self.core.paste_blocks(blocks);
                 }
             } else if let Some(s) = text.filter(|s| !s.is_empty()) {
-                self.core.paste_markdown(&s);
+                self.core.paste_markdown_opts(&s, strip_empty);
             }
         }
         if let Some(msg) = self.core.notice.take() {
@@ -2701,6 +2674,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_copy))
             .on_action(guard(cx, Self::on_copy_markdown))
             .on_action(guard(cx, Self::on_space_cjk))
+            .on_action(guard(cx, Self::on_remove_empty_lines))
             .on_action(guard(cx, Self::on_cut))
             .on_action(guard(cx, Self::on_paste))
             .on_action(guard(cx, Self::on_paste_plain))

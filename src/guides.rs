@@ -18,65 +18,6 @@ pub(crate) fn seeded(root: &Path) -> std::io::Result<bool> {
     Ok(internal || fs::read_dir(root)?.any(|e| e.map_or(true, |e| { let n = e.file_name().to_string_lossy().into_owned(); !n.starts_with('.') || n == crate::store::ASSETS })))
 }
 
-/// Whether `root` holds the guides as this build seeds them and nothing else: every file
-/// outside `.pawmd/` is one of the bundle's (English or Chinese) byte for byte as `seed` writes it
-/// on this system, and `.pawmd/trash` holds nothing. A guide deleted doesn't count against it, a
-/// file added or edited does; so do the app's own caches not (`.assets/thumbs/`, `.DS_Store`).
-/// `.pawmd/`'s records are the guides' order and pins, not anything written.
-pub(crate) fn pristine(root: &Path) -> bool {
-    let mut bundle: std::collections::HashMap<&str, Vec<std::borrow::Cow<'static, [u8]>>> = Default::default();
-    for (n, b) in import_files(false).into_iter().chain(import_files(true)) { bundle.entry(n).or_default().push(b) }
-    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, std::path::PathBuf)>) -> std::io::Result<()> {
-        for e in fs::read_dir(dir)? {
-            let e = e?;
-            let name = e.file_name().to_string_lossy().into_owned();
-            let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            if r == crate::store::INTERNAL || r == ".assets/thumbs" || matches!(name.as_str(), ".DS_Store" | "Thumbs.db" | "desktop.ini") { continue }
-            if e.path().fs_is_dir() { walk(&e.path(), &r, out)? } else { out.push((r, e.path())) }
-        }
-        Ok(())
-    }
-    let trash = root.join(crate::store::INTERNAL).join("trash");
-    if trash.fs_is_dir() && fs::read_dir(&trash).map_or(true, |mut d| d.next().is_some()) { return false }
-    let mut found = vec![];
-    if walk(root, "", &mut found).is_err() || found.is_empty() { return false }
-    found.iter().all(|(rel, path)| bundle.get(rel.as_str()).is_some_and(|v| fs::read(path).is_ok_and(|b| v.iter().any(|g| **g == *b))))
-}
-
-/// Puts the folder `pristine` found out of the way, where it can be had back, for a cloud folder
-/// of its name to come in its place: the Trash on the Mac, the app's own `removed/` on a phone
-/// (`removed/<date> <time> <name>` beside its settings; the Files app doesn't reach it, nor
-/// another app). Elsewhere it stays (Unsupported), and the cloud folder takes a new name.
-pub(crate) fn put_away(root: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use objc::runtime::{BOOL, NO, Object};
-        use objc::{class, msg_send, sel, sel_impl};
-        let path = root.to_string_lossy().into_owned();
-        let ok: BOOL = unsafe {
-            let ns: *mut Object = msg_send![class!(NSString), alloc];
-            let ns: *mut Object = msg_send![ns, initWithBytes:path.as_ptr() length:path.len() encoding:4usize];
-            let url: *mut Object = msg_send![class!(NSURL), fileURLWithPath:ns];
-            let fm: *mut Object = msg_send![class!(NSFileManager), defaultManager];
-            let ok: BOOL = msg_send![fm, trashItemAtURL:url resultingItemURL:std::ptr::null_mut::<*mut Object>() error:std::ptr::null_mut::<*mut Object>()];
-            let _: () = msg_send![ns, release];
-            ok
-        };
-        if ok == NO || root.fs_exists() { return Err(std::io::Error::other("not moved to the Trash")) }
-        Ok(())
-    }
-    #[cfg(target_os = "ios")]
-    {
-        let (y, mo, d, h, mi) = fdl_core::time::civil(fdl_core::time::now());
-        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let dir = dirs::data_local_dir().unwrap_or_else(fs::temp_dir).join("pawmd").join("removed");
-        fs::create_dir_all(&dir)?;
-        fs::rename(root, dir.join(format!("{y:04}-{mo:02}-{d:02} {h:02}{mi:02} {name}")))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    { let _ = root; Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no Trash to put it in")) }
-}
-
 /// The device folder build.py writes the guides' metadata under (its
 /// `DEVICE`); seeding makes it this computer's.
 const BUNDLED_DEVICE: &str = "guides";
@@ -242,42 +183,6 @@ mod tests {
             if p.fs_is_dir() { out.extend(docs(&p)); } else if super::is_doc(&name) { out.push(p); }
         }
         out
-    }
-
-    /// Only the guides as seeded, byte for byte, may give their folder to a cloud folder of its
-    /// name: a word changed or a file added keeps it (the cloud folder takes a new name).
-    #[test]
-    fn only_the_guides_as_seeded_are_pristine() {
-        for chinese in [false, true] {
-            let root = fdl_core::vfs::temp_dir().join(format!("qmd-pristine-{}", uuid::Uuid::new_v4()));
-            super::initialize(&root, chinese).unwrap();
-            assert!(super::pristine(&root), "seeded");
-            // The app's caches don't count.
-            fdl_core::vfs::create_dir_all(root.join(".assets/thumbs/ab")).unwrap();
-            fdl_core::vfs::write(root.join(".assets/thumbs/ab/x.png"), b"thumb").unwrap();
-            fdl_core::vfs::write(root.join(".DS_Store"), b"finder").unwrap();
-            assert!(super::pristine(&root), "caches");
-            // A word changed in one guide.
-            let doc = docs(&root)[0].clone();
-            let was = fdl_core::vfs::read_to_string(&doc).unwrap();
-            let at = was.find("</title>").unwrap();
-            fdl_core::vfs::write(&doc, format!("{}x{}", &was[..at], &was[at..])).unwrap();
-            assert!(!super::pristine(&root), "edited");
-            fdl_core::vfs::write(&doc, &was).unwrap();
-            assert!(super::pristine(&root));
-            // A file of the user's.
-            fdl_core::vfs::write(root.join("我的笔记.md"), "mine").unwrap();
-            assert!(!super::pristine(&root), "added");
-            fdl_core::vfs::remove_file(root.join("我的笔记.md")).unwrap();
-            // A page the user wrote and deleted.
-            fdl_core::vfs::create_dir_all(root.join(".pawmd/trash/x")).unwrap();
-            assert!(!super::pristine(&root), "trash");
-            fdl_core::vfs::remove_dir_all(&root).unwrap();
-        }
-        let empty = fdl_core::vfs::temp_dir().join(format!("qmd-pristine-{}", uuid::Uuid::new_v4()));
-        fdl_core::vfs::create_dir_all(&empty).unwrap();
-        assert!(!super::pristine(&empty), "an empty folder isn't the guides");
-        fdl_core::vfs::remove_dir_all(&empty).unwrap();
     }
 
     #[test]

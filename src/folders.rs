@@ -134,6 +134,11 @@ impl Workspace {
     }
 
     pub(crate) fn open_folder(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let saved_sticky = crate::sticky_store::with_state(cx, |s| s.folder_id.clone());
+        if crate::sticky_store::find_sticky_folder(&self.entries, &saved_sticky).as_deref() == Some(id) {
+            self.show_view(View::Stickies, cx);
+            return true;
+        }
         // A folder with a 正文 has no page of its own: it is that document (#357).
         if let Some(note) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.note.clone()) { return self.try_open(&note, window, cx); }
         let target = id.to_string();
@@ -294,8 +299,8 @@ impl Workspace {
     /// The kinds the 新建 menu makes, in order: id, illustration, label, what it makes.
     fn create_list() -> Vec<(&'static str, &'static str, &'static str, Make)> {
         vec![
-            ("create-document", "doc", tr("文档", "Document"), Make::Doc),
-            ("create-markdown", "markdown", "Markdown", Make::Markdown),
+            ("create-markdown", "markdown", "Markdown (.md)", Make::Markdown),
+            ("create-document", "doc", tr("富文本文档 (.xml)", "Rich Document (.xml)"), Make::Doc),
             // 数据库 above 画板 (the maintainer, 2026-11-25: the more finished of the two first).
             ("create-table", "datatable", crate::settings::text("数据库"), Make::Table),
             ("create-board", "board", crate::settings::text("画板"), Make::Board),
@@ -368,15 +373,6 @@ impl Workspace {
     }
 
     /// The folder shown when no page is picked (`View::Default`): the documents folder, else the first top-level folder.
-    /// iOS: the top-level folder the window opens on (there is no page above them): the one read in
-    /// last, else the first that syncs, else the default folder (`default_folder`).
-    pub(crate) fn start_top(&self, cx: &App) -> Option<String> {
-        let tops = self.store.shown_tops();
-        let synced = |k: &str| cx.try_global::<crate::cloud::Cloud>().is_some_and(|_| crate::cloud::Cloud::folder(k, cx).is_some());
-        let last = self.entries.iter().filter(|e| e.meta.opened > 0 && tops.iter().any(|t| t.0 == e.top)).max_by_key(|e| e.meta.opened).map(|e| e.top.clone());
-        last.or_else(|| tops.iter().find(|t| synced(&t.0)).map(|t| t.0.clone())).map(|k| crate::shared_store::top_row(&k)).or_else(|| self.default_folder())
-    }
-
     pub(crate) fn default_folder(&self) -> Option<String> {
         let tops = self.store.shown_tops();
         let docs = crate::store::Store::legacy_dir();
@@ -393,13 +389,7 @@ impl Workspace {
         // not a band between, where a scrolling row was cut off 8 under the header
         // a phone's 批量管理 keeps the cards its page had (`shows_grid`)
         let grid = self.shows_grid(window) && !children.is_empty();
-        let body = if children.is_empty() && self.first_downloading(&id, cx) {
-            // its folder still coming down (a first download): the grid's skeleton cards, not 还是空的
-            let avail = (f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. } - 48.).max(1.);
-            let n = (((avail + 16.) / (200. + 16.)).floor() as usize).clamp(1, 6);
-            let col_w = (avail - 16. * (n - 1) as f32) / n as f32;
-            div().pt(px(8.)).px(px(24.)).child(self.skeleton_cards(n * 2, 0, n, col_w, col_w * 6. / 5., 16., window)).into_any_element()
-        } else if children.is_empty() {
+        let body = if children.is_empty() {
             crate::trash::empty_state("illus/empty-list.svg", tr("这个文件夹还是空的", "This folder is empty")).into_any_element()
         } else {
             let items = if grid { self.render_page_grid(&children, window, cx) } else { self.render_page_list(&children, cx) };
@@ -427,7 +417,7 @@ impl Workspace {
             .when(page, |d| d.child(row("fr-batch", "batch", crate::settings::text("批量管理"))
                 .on_click(cx.listener(|w, _, _, cx| { w.row_menu = None; w.batch = Some(vec![]); w.batch_top = None; w.folder_page.view_menu = false; cx.notify(); }))))
             .when(create, |d| d
-                .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_child(&doc, window, cx); })))
+                .child(row("fr-new-doc", "doc", tr("新建文档", "New document")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; let md = w.quick_markdown(Some(&doc)); w.create_doc(md, Some(doc.clone()), window, cx); })))
                 .child(row("fr-new-folder", "folder", tr("新建文件夹", "New folder")).on_click(cx.listener(move |w, _, window, cx| { w.row_menu = None; w.new_folder(Some(folder.clone()), window, cx); }))))
             // as a page's row menu has it (after 新建, before the rest): its page in a window of its own
             .when(!cfg!(target_family = "wasm"), |d| d.child(row("fr-window", "copy", crate::settings::text("在新窗口中打开")).on_click(cx.listener(move |w, _, window, cx| w.open_in_new_window(win.clone(), window, cx)))))

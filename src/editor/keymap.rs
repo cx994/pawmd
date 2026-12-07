@@ -40,6 +40,7 @@ actions!(
         Copy,
         CopyMarkdown,
         SpaceCjk,
+        RemoveEmptyLines,
         Cut,
         Paste,
         PastePlain,

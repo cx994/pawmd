@@ -18,7 +18,7 @@ const WINDOW: &str = "quiet.window";
 /// The settings folder's files kept (text, all of them), and its themes.
 const NAMES: [&str; 4] = ["preferences.json", "shortcuts.json", "emoji.json", "settings.json"];
 const THEMES: &str = "themes";
-const PAGES: [Page; 8] = [Page::General, Page::Appearance, Page::Editing, Page::Shortcuts, Page::Sync, Page::Privacy, Page::Agents, Page::About];
+const PAGES: [Page; 8] = [Page::General, Page::Appearance, Page::Editing, Page::Shortcuts, Page::Library, Page::Privacy, Page::Agents, Page::About];
 /// localStorage holds a few MB per site: a settings folder past this isn't kept.
 const MOST: usize = 1 << 20;
 
@@ -89,15 +89,7 @@ pub fn restore() {
         }
         SAVED.with(|c| c.set((hash(&serde_json::to_string(&files).unwrap_or_default()), c.get().1)));
     }
-    let mut w = s.get_item(WINDOW).ok().flatten().and_then(|j| serde_json::from_str::<Window>(&j).ok());
-    // Opened to Settings › Sync (`/?settings=sync`, where the account page's old addresses go): that
-    // goes in front, over the page as it was left, rather than the page itself.
-    let sync = web_sys::window().and_then(|w| w.location().search().ok()).and_then(|q| web_sys::UrlSearchParams::new_with_str(&q).ok()).and_then(|p| p.get("settings")).is_some_and(|v| v == "sync");
-    if sync && let Some(w) = &mut w {
-        if !matches!(w.view.as_str(), "settings" | "trash") { w.from = std::mem::take(&mut w.view) }
-        w.view = "settings".into();
-        w.page = format!("{:?}", Page::Sync);
-    }
+    let w = s.get_item(WINDOW).ok().flatten().and_then(|j| serde_json::from_str::<Window>(&j).ok());
     PENDING.with(|p| *p.borrow_mut() = w);
 }
 
@@ -112,8 +104,7 @@ pub fn save_now(cx: &mut App) {
 /// listed, then what changed kept.
 pub fn tick(cx: &mut App) {
     let now = js_sys::Date::now();
-    // Signing out cleared what is kept here: nothing goes back.
-    if now - LAST_LOOK.with(|l| l.get()) < 1000. || crate::cloud::web::leaving() { return }
+    if now - LAST_LOOK.with(|l| l.get()) < 1000. { return }
     LAST_LOOK.with(|l| l.set(now));
     let Some(s) = storage() else { return };
     let files = serde_json::to_string(&settings_files()).unwrap_or_default();

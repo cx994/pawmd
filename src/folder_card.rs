@@ -267,15 +267,6 @@ fn plate_path(o: Point<Pixels>, w: f32, h: f32, lift: f32) -> Option<gpui::Path>
     pb.build().ok()
 }
 
-/// A folder still on its way (iOS's 文件夹 page while the account's folders come down): a folder
-/// card's outline in grey, `lit` (0–1) the light passing over it, as `loading::sidebar_rows`.
-pub(crate) fn folder_skeleton(w: f32, h: f32, lit: f32) -> impl IntoElement {
-    let a = if theme::dark() { 0.10 + 0.08 * lit } else { 0.05 + 0.05 * lit };
-    canvas(|_, _, _| {}, move |b, _, window, _| {
-        if let Some(path) = plate_path(b.origin, w, h, 0.) { window.paint_path(path, ca(craft::N1000, a)); }
-    }).w(px(w)).h(px(h))
-}
-
 /// The frosted front: a sheet whose top steps down from a raised left part,
 /// milky at the top and nearly opaque where the name sits, with a lit edge.
 fn glass(o: Point<Pixels>, p: &Pose, window: &mut Window) {
@@ -493,7 +484,7 @@ impl Workspace {
                     .tip(crate::settings::tr("新建文档", "New document"), None)
                     .child(crate::design::icon("plus", 16., crate::design::color::muted_foreground()).with_transformation(Transformation::scale(size(0.7 + 0.3 * reveal, 0.7 + 0.3 * reveal))))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.new_child(&new_id, window, cx); })))
+                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); let md = w.quick_markdown(Some(&new_id)); w.create_doc(md, Some(new_id.clone()), window, cx); })))
                 .child(self.card_more(e, format!("page-fmore-{id}"), cx).variant(crate::design::ButtonVariant::Outline).sized(crate::design::ButtonSize::Tool).rounded_full().opacity(reveal)));
         // 批量管理: checked like a document card, its box where a card's is (12 into the folder's body).
         let check = self.card_check(e).map(|c| div().absolute().left(px(12.)).top(px(TAB * h + 12. + lift)).child(c));
