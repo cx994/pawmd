@@ -1,6 +1,6 @@
 [package]
 name = "pawmd"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "PawMD — native Rust + GPUI local-first notes with an edge-docked sticky capsule, global quick capture, strong reminders, and MCP server (forked from Quiet)"
 license = "MIT"

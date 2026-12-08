@@ -4,7 +4,7 @@
 # but the library through the API), committed as one transaction.
 [package]
 name = "paw_cli"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "The PawMD library from the command line: read, search, edit and script it"
 license = "MIT"

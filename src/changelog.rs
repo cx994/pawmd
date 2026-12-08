@@ -16,6 +16,11 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.5", &[
+        ("统一待办、速记与提醒反馈闭环：勾选完成、推迟与清除提醒支持 Toast 撤销；Alt+Q 在胶囊隐藏时自动降级提示，待办快速添加命中其他筛选时可一键跳转查看", "Unified feedback & Undo across todos, quick capture, and reminders: completing, snoozing, or clearing shows an Undo toast, Alt+Q falls back cleanly when the capsule is hidden, and out-of-filter quick-adds offer one-click Jump"),
+        ("强提醒弹窗安全语义：关闭窗口或按 Esc 默认推迟 15 分钟（「全部忽略」保留为显式按钮），支持全键盘 Tab / Enter 推迟，并按是否逾期区分警示色", "Safer reminder alerts: closing the window or pressing Esc snoozes all alerts by 15 minutes (explicit Dismiss stays available), snooze controls are keyboard-accessible, and header tone distinguishes overdue vs due-now"),
+        ("待办页、便签页、胶囊与速记框全面对齐设计系统：统一页头（侧栏收起可展开）、键盘焦点显现悬停操作、复选框与分段纳入键盘导航、收敛状态色与术语图标并精简冗余「逾期」筛选", "Aligned Todos, Stickies, Capsule, and Quick Capture with the design system: shared page headers with sidebar opener, focus-visible hover actions, keyboard-navigable checkboxes and segments, unified status tone and terminology, and removal of the redundant Overdue filter"),
+    ]),
     ("0.2.4", &[
         ("开放自定义 Markdown 主题 CSS（支持编辑、复制、打开主题目录），新增并默认启用「陶土 / Clay」主题", "Custom CSS document themes are now enabled (Edit CSS, Duplicate, Open Folder) with the new Clay theme as default"),
         ("桌面便签总览失焦/折叠自动丝滑收回，新增副屏多显示器切换（「所在屏幕 / 移动到屏幕」）", "Desktop sticky overview auto-retracts smoothly on blur/fold, with multi-monitor display switching for capsule and sticky cards"),
