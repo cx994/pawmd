@@ -93,7 +93,7 @@ shadcn 没有 Toolbar，这里按它已有的零件拼（2026-11-23，维护者�
 
 - **外壳**：`Toolbar` = `Popover` 的底色和边缘（`shadow::popover()`），内边距 4（Popover 的 p-1），工具之间 4（shadcn 文字格式示例的 `ToggleGroup spacing={1}`），高 40（工具都是 sm 32）。
 - **工具**：开 / 关的（粗体、斜体、对齐、裁剪、视图）用 `Toggle`，36 × 32；一次性动作（链接以外的：下载、合并、删除、添加描述）用 ghost `Button` sm 方形 32；带下拉的用 ghost `Button` sm 加 `icon_end("chevron-down")`，48 宽，下拉开着时 `selected`（`aria-expanded`）；分体按钮（A▾）用 `ButtonGroup` 包两个 32 方形 ghost 按钮；组和组之间用 `ButtonGroupSeparator`。链接按钮不会「开着」，但为了和旁边的记号一样宽，也用 `Toggle`。
-- **不要阴影、不要胶囊**：按下、展开、选中一律 `muted` 底（深色弹层上 `accent`），圆角跟按钮（8）。
+- **不要阴影、不要胶囊**：按下、展开、选中一律 `muted` 底（深色弹层上 `accent`），圆角跟按钮（10）。
 - **算位置**：下拉要贴在按钮下面，按钮的起点用 `toolbar_layout(&widths)` 算（`widths` 用 `toolbar::w::{TOGGLE, BUTTON, DROPDOWN, SPLIT, SEPARATOR}`），同时得到整条宽度；下拉放在 `top = TOOLBAR_H + 4`。编辑器里的 `toolbar_widths()`、`table_toolbar_widths()` 是现成的例子。
 - **块手柄**：`block_handle()`，shadcn 的 `ButtonGroup` 加两个 `Button variant="outline" size="icon-xs"`：1px 边、`background` 底、shadow-xs，指针在上面时两半一起变 outline 的悬停色，菜单开着时 `muted`；类型图标保留各类型的颜色，⋮⋮ 用 `muted-foreground`，图标 12。尺寸保持 26 高、42 / 28 宽（偏差 C）。
 - 用到的地方：选中文字工具条、表格选区工具条（`overlays.rs`），高亮块悬停条（`callout_bar`），图片工具条（`image.rs`），附件工具条和行内附件的悬停卡片（`file.rs`），块手柄（`overlays.rs` 的 `handle`）。
@@ -160,6 +160,7 @@ shadcn 没有 Toolbar，这里按它已有的零件拼（2026-11-23，维护者�
 
 | 2. 全应用（2026-11-22，分支 `claude/swap-all-components-da81f8`） | ✅ | **编辑器菜单**：斜杠、块、转换、工具栏下拉、链接、@ 提及、编号（`overlays.rs`、`link.rs`、`links.rs`、`numbering.rs`），位置计算改用 `menu::{PAD, ROW_H, SEP_H, LABEL_H}`；**按钮**：页头图标按钮（`ui::header_icon` 现在返回 `Button::ghost`）、侧栏和主页的工具按钮、批量工具栏、文件夹卡片上的浮动按钮、各处手写的悬停图标按钮；**对话框**：确认、移动到、导出 Markdown、文档信息、搜索、强制更新、倒计时、表格记录详情（`Dialog` + `scrim()`）；**开关 / 复选框 / 分段 / 单选**：设置、文档菜单、批量勾选（含半选）、主页标签和宫格 / 列表切换、导出范围、倒计时；**输入框**：移动到、查找替换、链接、表情、封面、按钮块设置、提醒、倒计时、设置里的快捷键录制（`Field` + `KbdGroup`）；**卡片**：设置分组、引导页、更新日志（`Card` + `Item` + `Separator`）；**浮层外壳**：版本历史、查找栏、图片 / 附件工具栏、封面和表情面板、画板主菜单和右键菜单（`Popover`）；**提示气泡和 toast**：`ui::Tooltip` 改成 shadcn 的样子，toast 用 `Toast`。删掉了 `ui::popover`、`ui::menu_row`、`ui::MENU_*`、`ui::primary_button`、`ui::secondary_button`、`ui::close_button`、`ui::dialog`、`ui::scrim`、`ui::checkbox`、`ui::pill`、`ui::continuous_surface`、`editor_ui` 里的菜单转发 |
 | 3. 画板外壳（2026-11-27，分支 `feat/board-chrome-refresh`） | ✅ | `board/chrome/`：顶部工具条 `Toolbar` + `Toggle`（按下 = 当前工具，编号角标保留）+ `ButtonGroupSeparator`，「更多工具」下拉 `Popover` 菜单；左上主菜单按钮 ghost `Button` 放在单按钮 `Toolbar` 里；左下缩放 / 撤销重做、右下帮助各一条 `Toolbar` + ghost sm `Button`；属性面板 `Popover`（padded 16、宽 200），选项是 `ButtonGroup` 里的 outline `Toggle`，操作 / 图层 / 对齐是 outline `Button`，透明度新加 `Slider`；颜色选择器用新加的 `Swatch`、`Popover`、`Field`；箭头端点和字体选择器 `Popover` + `Toggle` / `MenuItem` + `MenuLabel` + `Badge`；帮助 `Dialog`（可关、960 宽）+ `Card` + `Separator` + `Kbd`；清空画布 `Dialog::alert`；字体下载提示 `Toolbar` + link `Button`。工具和角落按钮换成 Nucleo 图标（新增 15 个，菱形自己画）。删掉了 `chrome::island`、`outline_button`、`filled_button`、`style` 里 Excalidraw 的界面色和阴影，提示气泡改用 `ui::Tooltip` |
+| 4. 待办、便签、胶囊、提醒弹窗与速记框（2026-12-08） | ✅ | `todos_view.rs`、`stickies_view.rs`、`sticky_note.rs`、`sticky_content.rs`、`reminder_alert.rs`、`quick_capture.rs`：页头统一复用 `page_header_with`，筛选分段改用 `Segmented::named`（Roving 焦点），待办复选框套 `focus::focusable`，悬停操作改 `.opacity(0.).group_hover(...)` 使键盘焦点可见；速记框模式切换与清除按钮、便签目录按钮、提醒弹窗推迟条均改用 `Button` / `Badge` / `Kbd` 并对齐字号刻度；状态色收敛到 `status_tone()` 单一来源；全部组件已在 `src/gallery/sticky.rs` 收录 |
 
 ### 还没换的
 

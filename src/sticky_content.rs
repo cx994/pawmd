@@ -641,8 +641,8 @@ impl StickyNoteBody {
             Button::ghost(("sc-del", ix))
                 .sized(ButtonSize::Xs)
                 .icon("x")
-                .invisible()
-                .group_hover(group_name.clone(), |s| s.visible())
+                .opacity(0.)
+                .group_hover(group_name.clone(), |s| s.opacity(1.))
                 .tip(tr("删除此行", "Delete line"), None)
                 .on_click(cx.listener(move |v, _, _, cx| v.mutate_row(None, d_id.clone(), p_ref.clone(), cx)))
         });

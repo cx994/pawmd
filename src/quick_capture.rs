@@ -10,7 +10,7 @@
 //!   directly inside the edge-docked sticky capsule; press `Shift+Enter` to save and stay open
 //! - Press `Esc` or click outside to dismiss cleanly without stealing workflow focus
 
-use crate::design::{Button, ButtonSize, Kbd, chip, color, icon};
+use crate::design::{Button, ButtonSize, Kbd, Toast, ToastTone, chip, color, geo, icon};
 use crate::input::{TextField, TextFieldEvent};
 use crate::reminder_service;
 use crate::settings::tr;
@@ -70,7 +70,7 @@ fn time_chip_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> String {
     if day <= today {
         format!("{h:02}:{m:02}")
     } else if day == today + 1 {
-        crate::localized_format!("明天 {h:02}:{m:02}", "Tom {h:02}:{m:02}")
+        crate::localized_format!("明天 {h:02}:{m:02}", "Tomorrow {h:02}:{m:02}")
     } else {
         crate::editor::reminder::time_string(expire_ms, true, now_ms)
     }
@@ -97,33 +97,21 @@ pub fn render_capture_shell(
     on_clear_time: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_submit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let dark = crate::theme::dark();
+    let g = geo();
     let is_todo = mode == CaptureMode::Todo;
-    // Elevated neutral control on #262626 in dark mode (DESIGN_SYSTEM.md 偏差 C)
-    let mode_bg: Hsla = rgb(if dark { 0x363636 } else { 0xf3f3f2 }).into();
-    let mode_hover: Hsla = rgb(if dark { 0x424242 } else { 0xe8e8e6 }).into();
     let (sky_bg, sky_fg) = chip::colors(8);
 
-    let mode_btn = div()
-        .id("qc-mode-btn")
-        .flex_none()
-        .h(px(36.))
+    let mode_btn = Button::outline("qc-mode-btn")
+        .sized(ButtonSize::Default)
+        .w_auto()
         .pl(px(10.))
         .pr(px(8.))
-        .rounded(px(10.))
-        .bg(mode_bg)
-        .border_1()
-        .border_color(color::input())
-        .hover(move |s| s.bg(mode_hover))
-        .cursor_pointer()
-        .flex()
-        .items_center()
         .gap(px(6.))
         .on_click(on_toggle_mode)
         .child(icon(if is_todo { "todo-check" } else { "file-text" }, 14., color::muted_foreground()))
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(g.text_xs))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color::foreground())
                 .child(if is_todo { tr("待办", "Todo") } else { tr("便签", "Note") }),
@@ -134,31 +122,25 @@ pub fn render_capture_shell(
         div()
             .id("qc-time-chip")
             .flex_none()
-            .h(px(24.))
+            .h(px(26.))
             .pl(px(8.))
-            .pr(px(4.))
+            .pr(px(2.))
             .rounded_full()
             .bg(sky_bg)
             .flex()
             .items_center()
             .gap(px(4.))
-            .text_size(px(12.))
+            .text_size(px(g.text_xs))
             .font_weight(FontWeight::MEDIUM)
             .text_color(sky_fg)
             .child(icon("ft-date", 12., sky_fg))
             .child(t)
             .child(
-                div()
-                    .id("qc-time-clear")
-                    .size(px(16.))
+                Button::ghost("qc-time-clear")
+                    .sized(ButtonSize::Xs)
                     .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(color::accent_hover()))
-                    .on_click(on_clear_time)
-                    .child(icon("x", 10., sky_fg)),
+                    .icon("x")
+                    .on_click(on_clear_time),
             )
     });
 
@@ -321,7 +303,7 @@ impl QuickCaptureView {
             };
             match result {
                 Ok(msg) => {
-                    crate::sticky_note::show_receipt(msg, cx);
+                    reminder_service::report_feedback(Toast::new(ToastTone::Success, msg.clone()), msg, true, cx);
                     if let Some(handle) = handle {
                         let _ = handle.update(cx, |v, window, cx| {
                             v.input.update(cx, |f, cx| f.set_text("", cx));
@@ -337,7 +319,13 @@ impl QuickCaptureView {
                     }
                 }
                 Err(e) => {
-                    crate::sticky_note::show_receipt(crate::settings::diagnostic(&e.to_string()), cx);
+                    let desc = crate::settings::diagnostic(&e.to_string());
+                    reminder_service::report_feedback(
+                        Toast::new(ToastTone::Error, tr("保存失败", "Couldn't save")).description(desc.clone()),
+                        desc,
+                        true,
+                        cx,
+                    );
                 }
             }
         });

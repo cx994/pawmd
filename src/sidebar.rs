@@ -236,6 +236,33 @@ impl Workspace {
         let todos_active = self.view == View::Todos;
         let stickies_active = self.view == View::Stickies || in_sticky_doc;
         let stickies_pinned = crate::stickies_view::pinned_count(cx);
+        let nav_row = |id: &'static str, glyph: &'static str, title: &'static str, active: bool, badge: Option<crate::design::Badge>, view: View, cx: &mut Context<Self>| {
+            crate::design::focus::focusable(div()
+                .id(id)
+                .h(px(ROW_H))
+                .pl(px(6.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .rounded(px(ROW_R))
+                .cursor_default()
+                .text_size(px(theme::ui_font()))
+                .line_height(px(20.))
+                .text_color(if active { Theme::sidebar_text_on() } else { Theme::sidebar_text() })
+                .when(active, |d| d.bg(Theme::sidebar_selected()))
+                .when(!active, |d| d.hover(|s| s.bg(Theme::sidebar_hover())))
+                .child(div().size(px(20.)).flex_none().flex().items_center().justify_center()
+                    .child(icon(glyph, ROW_ICON, if active { Theme::sidebar_text_on() } else { Theme::icon() })))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .children(badge)
+                .on_click(cx.listener(move |w, _, _, cx| w.show_view(view, cx))), ROW_R)
+                .relative().children(crate::devtools::row_probe(title))
+        };
+        let todos_badge = (attention > 0).then(|| {
+            if overdue > 0 { crate::design::Badge::destructive(attention.to_string()) } else { crate::design::Badge::new(attention.to_string()) }
+        });
+        let stickies_badge = (stickies_pinned > 0).then(|| crate::design::Badge::new(stickies_pinned.to_string()));
         let nav = div()
             .flex_none()
             .px(px(SB_X))
@@ -243,54 +270,8 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(ROW_GAP))
-            .child(
-                crate::design::focus::focusable(div()
-                    .id("nav-todos")
-                    .h(px(ROW_H))
-                    .pl(px(6.))
-                    .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .rounded(px(ROW_R))
-                    .cursor_default()
-                    .text_size(px(theme::ui_font()))
-                    .line_height(px(20.))
-                    .text_color(if todos_active { Theme::sidebar_text_on() } else { Theme::sidebar_text() })
-                    .when(todos_active, |d| d.bg(Theme::sidebar_selected()))
-                    .when(!todos_active, |d| d.hover(|s| s.bg(Theme::sidebar_hover())))
-                    .child(div().size(px(20.)).flex_none().flex().items_center().justify_center()
-                        .child(icon("list-todo", ROW_ICON, if todos_active { Theme::sidebar_text_on() } else { Theme::icon() })))
-                    .child(div().flex_1().min_w_0().truncate().child(crate::settings::tr("待办与提醒", "Todos & Reminders")))
-                    .when(attention > 0, |d| d.child(
-                        if overdue > 0 { crate::design::Badge::destructive(attention.to_string()) } else { crate::design::Badge::new(attention.to_string()) }
-                    ))
-                    .on_click(cx.listener(|w, _, _, cx| w.show_view(View::Todos, cx))), ROW_R)
-                    .relative().children(crate::devtools::row_probe(crate::settings::tr("待办与提醒", "Todos & Reminders"))),
-            )
-            .child(
-                crate::design::focus::focusable(div()
-                    .id("nav-stickies")
-                    .h(px(ROW_H))
-                    .pl(px(6.))
-                    .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .rounded(px(ROW_R))
-                    .cursor_default()
-                    .text_size(px(theme::ui_font()))
-                    .line_height(px(20.))
-                    .text_color(if stickies_active { Theme::sidebar_text_on() } else { Theme::sidebar_text() })
-                    .when(stickies_active, |d| d.bg(Theme::sidebar_selected()))
-                    .when(!stickies_active, |d| d.hover(|s| s.bg(Theme::sidebar_hover())))
-                    .child(div().size(px(20.)).flex_none().flex().items_center().justify_center()
-                        .child(icon("sticky-note", ROW_ICON, if stickies_active { Theme::sidebar_text_on() } else { Theme::icon() })))
-                    .child(div().flex_1().min_w_0().truncate().child(crate::settings::tr("便签", "Sticky Notes")))
-                    .when(stickies_pinned > 0, |d| d.child(crate::design::Badge::new(stickies_pinned.to_string())))
-                    .on_click(cx.listener(|w, _, _, cx| w.show_view(View::Stickies, cx))), ROW_R)
-                    .relative().children(crate::devtools::row_probe(crate::settings::tr("便签", "Sticky Notes"))),
-            );
+            .child(nav_row("nav-todos", "list-todo", crate::settings::tr("待办与提醒", "Todos & Reminders"), todos_active, todos_badge, View::Todos, cx))
+            .child(nav_row("nav-stickies", "sticky-note", crate::settings::tr("便签", "Sticky Notes"), stickies_active, stickies_badge, View::Stickies, cx));
 
         // 置顶 and 我的文档's heading stand still above the list, as 我的文档's own header (the
         // maintainer, 2026-11-25): the rows scroll under it, and so does the scrollbar's track.

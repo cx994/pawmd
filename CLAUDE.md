@@ -47,11 +47,11 @@ Update all three Cargo.toml version numbers together when releasing (root, crate
 
 ## Protect user data
 
-- Quiet runs as `quiet_md`. The default library at `~/Documents/Quiet.md` contains real user data (new installs default to `~/Documents/Quiet Notes`; an existing `Quiet.md` stays the default). Never commit, delete or modify its files. Leave other applications' processes and data alone. When terminating a process, match only a binary built from this repository.
+- PawMD runs as `pawmd` (upstream Quiet ran as `quiet_md`). The default library contains real user data. Never commit, delete or modify its files. Leave other applications' processes and data alone. When terminating a process, match only a binary built from this repository.
 - Launch or update the local preview with `scripts/preview.sh`. Its bundle is `dist-preview/Quiet.md Preview.app` so users can distinguish it from the installed app. It also uses the default library. On first launch, `src/guides.rs` populates an empty library with the compiled-in Getting Started guides and preserves existing libraries.
 - Generate `shared-mock/library` from `shared-mock/guides/src/` (DocxXML guides, plus the Markdown, board and data-table examples copied as they are; `shared-mock/guides/tables.py` remakes the `.sqlite` ones, the example and the small table embedded in the data-table guide, with the `quiet` CLI) with `python3 shared-mock/guides/build.py <empty-directory>`. After guide changes, regenerate it and verify the round trip with `FDL_ROUNDTRIP_DIR=<directory> cargo test --release library_round_trips -- --ignored`. The Simplified Chinese guides (seeded when the interface is in Simplified Chinese) live in `shared-mock/guides/src/zh/` with the same file names and structure; build them into `shared-mock/library-zh` with `build.py --lang zh` (no `.assets`: they use the English library's images) and round-trip that directory too. Change both sets together. Document only implemented features and omit emoji icons from guide titles.
 - After changing UI shown in the guides, retake the screenshots with `shared-mock/guides/shots/shots.sh`; with `HM=<Han Meimei's notes>` it also retakes the README's pictures and the guides' `home.jpg` (see the script's header). The shots are offscreen and `compose.py` puts them on the site's meadow.
-- Always use a temporary library for tests and set `QUIET_MD_HOME` to its path.
+- Always use a temporary library for tests and set `PAWMD_HOME` to its path.
 
 ## UI scripts
 

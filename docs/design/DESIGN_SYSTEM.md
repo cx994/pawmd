@@ -9,7 +9,7 @@
 三条原则：
 
 1. **空间感取 Vega。** 控件 36 高，菜单项 32，弹窗内边距 16，表头 40，单元格内边距 8。不要 Maia 那样宽松（胶囊控件、圆角 18 的菜单、表头 48），也不要 affectUI 那样紧凑（28 的控件、13 号字）。
-2. **圆润度暂时保持 Vega 的档位。** 控件、菜单、弹窗 8，菜单项 6，卡片 14。长期想要更圆一些：做法是**给组件提档**（像 Maia 那样，菜单从 md 提到 xl），不是调大基准值 `R`。调 `R` 只是整体按比例缩放，风格的性格不变。
+2. **圆润度暂时保持 Vega 的档位（基准 `R = 12`）。** 控件、菜单、弹窗 10，菜单项 8，卡片与对话框 16，Toast 20。长期想要更圆一些：做法是**给组件提档**（像 Maia 那样，菜单从 md 提到 xl），不是调大基准值 `R`。调 `R` 只是整体按比例缩放，风格的性格不变。
 3. **浮起来的东西和卡片，边缘只有一条利落的线。** shadcn 的做法是一圈 1px 边框再套一层阴影，两层叠在一起，边缘发虚。我们改用 affectUI 的做法：0.5px 的细环（用阴影画）加上离边缘较远的淡投影。控件（输入框、选择框、描边按钮）仍用 Vega 的 1px 实线，可点、可输入的边界要清楚。
 
 颜色取 Nova 的中性灰，不用 affectUI 的黑白透明度：affectUI 整体太淡。
@@ -124,9 +124,9 @@ shadcn Neutral 主题的语义色，浅色、深色各一套，用 `theme::dark(
 | 弹窗 | 内边距 16，字段之间 16，筛选和排序的行之间 8，标签在控件上方 8 |
 | 选项标签 | 高 20，左右 8 |
 | 复选框、开关 | 16；32×18.4，圆点 16 |
-| 分段控件 | 高 36，内边距 3；每段高 29、左右 8、圆角 8 |
+| 分段控件 | 高 36，内边距 3；每段高 29、左右 8、圆角 10 |
 | 对话框 | 默认宽 448（AlertDialog 512），内边距 24，关闭 × 32、距上右 16 |
-| Toast | 宽 356，内边距 16，间距 6，13 号字，圆角 18；结构照 Sonner：类型图标 + 标题 + 可选描述（第二行，`muted-foreground`）+ 可选操作按钮（Xs 的 primary）+ 可选关闭按钮（左上角 20 的圆）；标题和描述各自自动换行，最多 3 行，多出的加省略号。显示 4 秒，带操作的 6 秒（留出够到按钮的时间），最后 0.3 秒淡出。每个窗口一个堆叠：新的在最前，最多显示 3 条，后面两条从前一条下面各露出 10、每级窄 9；指针移到堆叠上时展开成一列（间距 14）并暂停所有计时，移开后各自接着走。焦点在提示上时（点过它），Esc 关掉最前面一条，提示都关完后焦点还给原来的地方；焦点在别处时 Esc 照旧给编辑器、菜单、对话框（Radix Toast、Sonner 一样）。同样内容的提示再出现时不叠新的，而是把原来那条移到最前、重新计时 |
+| Toast | 宽 356，内边距 16，间距 6，13 号字，圆角 20；结构照 Sonner：类型图标 + 标题 + 可选描述（第二行，`muted-foreground`）+ 可选操作按钮（Xs 的 primary）+ 可选关闭按钮（左上角 20 的圆）；标题和描述各自自动换行，最多 3 行，多出的加省略号。显示 4 秒，带操作的 6 秒（留出够到按钮的时间），最后 0.3 秒淡出。每个窗口一个堆叠：新的在最前，最多显示 3 条，后面两条从前一条下面各露出 10、每级窄 9；指针移到堆叠上时展开成一列（间距 14）并暂停所有计时，移开后各自接着走。焦点在提示上时（点过它），Esc 关掉最前面一条，提示都关完后焦点还给原来的地方；焦点在别处时 Esc 照旧给编辑器、菜单、对话框（Radix Toast、Sonner 一样）。同样内容的提示再出现时不叠新的，而是把原来那条移到最前、重新计时 |
 | 提示气泡 | 离触发器 10，立即出现（`delayDuration = 0`） |
 | 表格 | 表头 40，单元格左右 8，行高 36（低）或 44（中等），添加记录 36，统计栏 40，分组标题 36 |
 
@@ -166,22 +166,22 @@ shadcn 的表头、标签、按钮是 500，组件库目前都是常规字重（
 
 | 组件 | 对应 shadcn | 要点 |
 |---|---|---|
-| `primary_btn` | Button default | `primary` 底，悬停 `primary/80`，36 高、圆角 8 |
+| `primary_btn` | Button default | `primary` 底，悬停 `primary/80`，36 高、圆角 10 |
 | `plain_btn` | Button outline | `border` 细边加 `xs`；深色 `input` 边、`input/30` 底 |
 | `ghost_btn` / `icon_btn` / `tool_btn` | Button ghost | 无底，悬停和在用 `muted`（深色悬停 `muted/50`；深色弹层上提一档）；工具栏 28 高 |
 | `danger_btn` | Button destructive | `destructive` 的浅底和字 |
-| `field_box` / `input_box` | Input | `input` 细边，36 / 32 高，圆角 8；输入中是 `ring` 边加 3pt 的 `ring/50` 光晕 |
-| `area_box` | Textarea | 圆角 8，内边距 10 |
+| `field_box` / `input_box` | Input | `input` 细边，36 / 32 高，圆角 10；输入中是 `ring` 边加 3pt 的 `ring/50` 光晕 |
+| `area_box` | Textarea | 圆角 10，内边距 10 |
 | `select_trigger` / `select_box` / `pick_box` | SelectTrigger | 输入框的外观，展开时和输入中一样 |
 | `field_label` | Label | 14，`foreground`，在控件上方 8 |
 | `checkbox` | Checkbox | 16，圆角 4，勾上是 `primary` |
 | `switch` | Switch | 32×18，开 `primary`、关 `input` |
-| `segmented` / `seg_track` / `segment` | Tabs | `muted` 底，36 高、圆角 10、内边距 3；选中的一段白底加 shadow-sm（深色 `input/30` 加 `input` 边）、圆角 8 |
+| `segmented` / `seg_track` / `segment` | Tabs | `muted` 底，36 高、圆角 12、内边距 3；选中的一段白底加 shadow-sm（深色 `input/30` 加 `input` 边）、圆角 10 |
 | `swatch` | — | 颜色块；选中时 2pt 的环，用边框画（半透明） |
 | `design::Slider` | Slider | 轨道 6pt `muted`、已选段 `primary`；滑块 16pt `background` 底、`primary` 边、shadow-sm，悬停 4pt `ring/50` 光晕 |
 | `tag` / `link_chip` / `person` | Badge | 高 20，胶囊，12 号字 |
-| `popover` | DropdownMenuContent / PopoverContent | `popover` 底，圆角 8，`shadow::popover()`，无描边 |
-| `menu_row` / `menu_item` / `list_row` / `menu_title` / `menu_rule` | DropdownMenuItem / Label / Separator | 32 高、圆角 6；亮的行 `accent` 底、`accent-foreground` 字；不可用整行 50%；分隔线 `border`，0.5pt，左右各收进 12（和行里的图标、文字对齐；维护者 2026-11-24 定的） |
+| `popover` | DropdownMenuContent / PopoverContent | `popover` 底，圆角 10，`shadow::popover()`，无描边 |
+| `menu_row` / `menu_item` / `list_row` / `menu_title` / `menu_rule` | DropdownMenuItem / Label / Separator | 32 高、圆角 8；亮的行 `accent` 底、`accent-foreground` 字；不可用整行 50%；分隔线 `border`，0.5pt，左右各收进 12（和行里的图标、文字对齐；维护者 2026-11-24 定的） |
 | 编辑器的浮动工具条、块手柄 | Toggle、ButtonGroup、Popover 拼成（`design::toolbar`） | 工具条 popover 底、内边距 4、工具 32 高、间距 4；按下 / 展开 `muted`，不加阴影；块手柄是一个 outline xs 按钮，类型图标和 ⋮⋮ 之间不画线 |
 | `inset_list` | — | 弹窗里嵌的列表：菜单的外观、0.5px 环，不浮起 |
 | `panel_title` / `close_btn` / `kbd` / `chip_x` | — | 面板标题、关闭按钮、快捷键、选项上的 × |
@@ -191,7 +191,7 @@ shadcn 的表头、标签、按钮是 500，组件库目前都是常规字重（
 - 表头不铺底色，字用 `foreground`。
 - 选中的格子和行用 `muted`。
 - 选区外面一圈 2pt 的 `ring` 框；选区里的当前格子不铺底，描 1pt 细框（和 Excel 一样）。
-- 嵌在页面里时，整张表是一张卡片：圆角 14，`shadow::frame()`，没有边框。
+- 嵌在页面里时，整张表是一张卡片：圆角 16，`shadow::frame()`，没有边框。
 
 ## 四、怎么用、怎么扩
 

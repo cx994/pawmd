@@ -511,13 +511,176 @@ pub fn toggle_todo(doc_id: &str, block_ref: &str, done: bool, cx: &mut App) -> a
     Ok(res)
 }
 
+/// Deliver an action receipt or error to the surface the user can actually see:
+/// an open main window's toast stack (supporting Undo), the edge capsule,
+/// or a passive system notification fallback when neither surface is visible.
+pub fn report_feedback(toast: crate::design::Toast, receipt: String, prefer_capsule: bool, cx: &mut App) {
+    let ws = cx.windows().into_iter().find_map(|w| w.downcast::<crate::app::Workspace>());
+    if prefer_capsule {
+        if crate::sticky_note::show_receipt(receipt.clone(), cx) {
+            return;
+        }
+        if let Some(ws) = ws {
+            let active = ws.update(cx, |_, w, _| w.is_window_active()).unwrap_or(false);
+            crate::design::toast::show(ws.into(), toast, cx);
+            if !active {
+                notify_system("PawMD", &receipt);
+            }
+        } else {
+            notify_system("PawMD", &receipt);
+        }
+        return;
+    }
+    if let Some(ws) = ws {
+        crate::design::toast::show(ws.into(), toast, cx);
+    } else if !crate::sticky_note::show_receipt(receipt.clone(), cx) {
+        notify_system("PawMD", &receipt);
+    }
+}
+
+/// Complete (or toggle) a to-do item and show a feedback toast (with Undo) or error.
+pub fn toggle_todo_with_feedback(
+    doc_id: String,
+    block_ref: String,
+    done: bool,
+    prev_rem: Option<InlineReminder>,
+    prefer_capsule: bool,
+    cx: &mut App,
+) {
+    use crate::design::{Toast, ToastTone};
+    use crate::settings::tr;
+    match toggle_todo(&doc_id, &block_ref, done, cx) {
+        Ok(res) => {
+            let msg: String = if done {
+                if res.advanced_reminder.is_some() {
+                    tr("已完成本期，已推进到下一次提醒", "Completed; advanced to next repeat").into()
+                } else {
+                    tr("已完成待办", "To-do completed").into()
+                }
+            } else {
+                tr("已恢复为未完成", "Marked incomplete").into()
+            };
+            let undo_doc = doc_id;
+            let undo_ref = res.new_ref;
+            let advanced = res.advanced_reminder.is_some();
+            let toast = Toast::new(ToastTone::Success, msg.clone()).action(tr("撤销", "Undo"), move |_, cx| {
+                let d = undo_doc.clone();
+                let r = undo_ref.clone();
+                cx.defer(move |cx| {
+                    let cur = if advanced {
+                        set_item_reminder(&d, &r, prev_rem, cx).unwrap_or(r)
+                    } else {
+                        toggle_todo(&d, &r, !done, cx).map(|res| res.new_ref).unwrap_or(r)
+                    };
+                    let _ = cur;
+                });
+            });
+            report_feedback(toast, msg, prefer_capsule, cx);
+        }
+        Err(e) => {
+            let desc = crate::settings::diagnostic(&e.to_string());
+            report_feedback(
+                Toast::new(ToastTone::Error, tr("更新待办失败", "Couldn't update to-do")).description(desc.clone()),
+                desc,
+                prefer_capsule,
+                cx,
+            );
+        }
+    }
+}
+
+/// Snooze a reminder (or set its time from the to-do view) with Undo feedback or error.
+pub fn snooze_with_feedback(
+    doc_id: String,
+    block_ref: String,
+    target_ms: i64,
+    prev_rem: Option<InlineReminder>,
+    label: String,
+    use_set_reminder: bool,
+    prefer_capsule: bool,
+    cx: &mut App,
+) {
+    use crate::design::{Toast, ToastTone};
+    use crate::settings::tr;
+    let result = if use_set_reminder {
+        let rem = tasks::make_reminder(
+            target_ms,
+            false,
+            prev_rem.map(|r| (r.expire - r.notify).max(0)),
+            prev_rem.and_then(|r| r.repeat),
+        );
+        set_item_reminder(&doc_id, &block_ref, Some(rem), cx)
+    } else {
+        snooze_item(&doc_id, &block_ref, target_ms, cx)
+    };
+    match result {
+        Ok(new_ref) => {
+            let undo_doc = doc_id;
+            let toast = Toast::new(ToastTone::Success, label.clone()).action(tr("撤销", "Undo"), move |_, cx| {
+                let d = undo_doc.clone();
+                let r = new_ref.clone();
+                cx.defer(move |cx| {
+                    let _ = set_item_reminder(&d, &r, prev_rem, cx);
+                });
+            });
+            report_feedback(toast, label, prefer_capsule, cx);
+        }
+        Err(e) => {
+            let desc = crate::settings::diagnostic(&e.to_string());
+            report_feedback(
+                Toast::new(ToastTone::Error, tr("推迟提醒失败", "Couldn't snooze reminder")).description(desc.clone()),
+                desc,
+                prefer_capsule,
+                cx,
+            );
+        }
+    }
+}
+
+/// Clear a reminder on `(doc_id, block_ref)` with Undo feedback or error.
+pub fn clear_reminder_with_feedback(
+    doc_id: String,
+    block_ref: String,
+    prev_rem: Option<InlineReminder>,
+    cx: &mut App,
+) {
+    use crate::design::{Toast, ToastTone};
+    use crate::settings::tr;
+    match clear_item_reminder(&doc_id, &block_ref, prev_rem.map(|r| r.expire), cx) {
+        Ok(new_ref) => {
+            let msg: String = tr("已清除日期提醒", "Reminder cleared").into();
+            let undo_doc = doc_id;
+            let toast = Toast::new(ToastTone::Success, msg.clone()).action(tr("撤销", "Undo"), move |_, cx| {
+                let d = undo_doc.clone();
+                let r = new_ref.clone();
+                cx.defer(move |cx| {
+                    let _ = set_item_reminder(&d, &r, prev_rem, cx);
+                });
+            });
+            report_feedback(toast, msg, false, cx);
+        }
+        Err(e) => {
+            let desc = crate::settings::diagnostic(&e.to_string());
+            report_feedback(
+                Toast::new(ToastTone::Error, tr("清除提醒失败", "Couldn't clear reminder")).description(desc.clone()),
+                desc,
+                false,
+                cx,
+            );
+        }
+    }
+}
+
 /// Snooze a reminder to `target_ms` (unix ms), writing back to both state and document.
-pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) -> anyhow::Result<()> {
+pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) -> anyhow::Result<String> {
     crate::sticky_store::flush_open_workspace(doc_id, cx)?;
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
-    let _ = store.with(Some(doc_id), |s| tasks::store_snooze_reminder(s, doc_id, block_ref, target_ms));
+    let new_ref = store
+        .with(Some(doc_id), |s| tasks::store_snooze_reminder(s, doc_id, block_ref, target_ms))
+        .map(|(r, _)| r)
+        .unwrap_or_else(|_| block_ref.to_string());
     let now_ms = crate::time::now_ms() as i64;
     if cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
@@ -533,7 +696,7 @@ pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) 
         save_state(&svc.state);
     }
     sync_after_mutation(doc_id, cx);
-    Ok(())
+    Ok(new_ref)
 }
 
 /// Set or replace a reminder on `(doc_id, block_ref)`.
@@ -606,10 +769,23 @@ pub fn dismiss_all_alerts(cx: &mut App) {
 /// Snooze all currently pending alerts to `target_ms`.
 pub fn snooze_all_alerts(target_ms: i64, cx: &mut App) {
     let list = pending_alerts(cx);
+    if list.is_empty() {
+        crate::reminder_alert::close_if_empty(cx);
+        return;
+    }
+    let now_ms = crate::time::now_ms() as i64;
+    let mins = ((target_ms - now_ms + 30_000) / MINUTE_MS).max(1);
+    let count = list.len();
     for a in list {
         let _ = snooze_item(&a.item.doc_id, &a.item.block_ref, target_ms, cx);
     }
     crate::reminder_alert::close_if_empty(cx);
+    let msg = if count == 1 {
+        crate::localized_format!("提醒已推迟 {mins} 分钟", "Reminder snoozed for {mins}m")
+    } else {
+        crate::localized_format!("已推迟 {count} 条提醒 {mins} 分钟", "Snoozed {count} reminders for {mins}m")
+    };
+    report_feedback(crate::design::Toast::new(crate::design::ToastTone::Info, msg.clone()), msg, false, cx);
 }
 
 /// Resolve or create the inbox Markdown document used for quick-adding to-dos.

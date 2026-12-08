@@ -436,17 +436,18 @@ fn update_rail(cx: &mut App) {
     }
 }
 
-pub fn show_receipt(text: String, cx: &mut App) {
+pub fn show_receipt(text: String, cx: &mut App) -> bool {
     if let Some(h) = cx.try_global::<Runtime>().and_then(|r| r.rail) {
-        let _ = h.update(cx, |v, _, cx| {
+        return h.update(cx, |v, _, cx| {
             v.receipt = Some(text);
             v.receipt_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(2600)).await;
                 let _ = this.update(cx, |v, cx| { v.receipt = None; cx.notify(); });
             }));
             cx.notify();
-        });
+        }).is_ok();
     }
+    false
 }
 
 pub fn refresh_labels(cx: &mut App) {
@@ -710,19 +711,41 @@ fn toggle_queue(cx: &mut App) {
     dispatch(Event::QueueToggled { folded }, cx);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SlotState { OnDesktop, Hidden, Docked }
 
 impl SlotState {
     pub fn label(self) -> &'static str {
         match self {
             Self::OnDesktop => tr("已在桌面", "On desktop"),
-            Self::Hidden => tr("桌面已隐藏", "Desktop card hidden"),
-            Self::Docked => tr("已收回胶囊", "Docked in capsule"),
+            Self::Hidden => tr("已暂时隐藏", "Hidden"),
+            Self::Docked => tr("已收回胶囊", "In capsule"),
         }
     }
-    fn glyph(self) -> &'static str {
-        match self { Self::OnDesktop => "layer-front", Self::Hidden => "minus", Self::Docked => "pin" }
+    pub fn glyph(self) -> &'static str {
+        match self { Self::OnDesktop => "layer-front", Self::Hidden => "minus", Self::Docked => "sticky-note" }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StatusTone { Receipt, Urgent, Today, Idle }
+
+/// Single status-tone decision shared by the retracted pill, expanded capsule
+/// header, and note slots: amber only for due-today, red only for overdue/error.
+pub fn status_tone(receipt: bool, urgent: bool, due_today: bool) -> StatusTone {
+    if receipt { StatusTone::Receipt }
+    else if urgent { StatusTone::Urgent }
+    else if due_today { StatusTone::Today }
+    else { StatusTone::Idle }
+}
+
+pub fn status_tone_color(tone: StatusTone, on_dark_pill: bool) -> Hsla {
+    match tone {
+        // Tailwind green-500: distinct save/receipt confirmation on both light surface and dark pill.
+        StatusTone::Receipt => rgb(0x22C55E).into(),
+        StatusTone::Urgent => color::destructive(),
+        StatusTone::Today => color::warning(),
+        StatusTone::Idle => if on_dark_pill { rgb(0x8A837A).into() } else { color::muted_foreground() },
     }
 }
 
@@ -734,55 +757,50 @@ pub fn slot_state(mode: StickyDisplayMode, hidden: bool) -> SlotState {
     }
 }
 
-pub fn slot_row(id: impl Into<ElementId>, doc_id: &str, title: String, _snippet: &str, deadline: Option<i64>, pending: usize, state: SlotState, selected: bool) -> Stateful<Div> {
+pub fn slot_row(id: impl Into<ElementId>, doc_id: &str, title: String, deadline: Option<i64>, pending: usize, state: SlotState, selected: bool) -> Stateful<Div> {
     let dark = crate::theme::dark();
+    let g = crate::design::geo();
     let (accent, _) = sticky_accent(doc_id, dark);
+    let now_ms = crate::time::now_ms() as i64;
+    let today = fdl_core::tasks::local_day(now_ms);
     let urgent_dot = match deadline {
-        Some(t) if t < crate::time::now_ms() as i64 => Some(color::destructive()),
-        Some(_) => Some(rgb(0xF5C528).into()),
-        None => None,
+        Some(t) if t < now_ms => Some(status_tone_color(StatusTone::Urgent, false)),
+        Some(t) if fdl_core::tasks::local_day(t) <= today => Some(status_tone_color(StatusTone::Today, false)),
+        _ => None,
     };
-    div().id(id).w_full().h(px(SLOT_H)).px(px(6.)).py(px(3.)).flex_none().flex().items_center().cursor_pointer()
+    div().id(id).w_full().h(px(SLOT_H)).px(px(6.)).py(px(3.)).flex_none().flex().items_center().cursor_default()
         .child(
             div().w_full().h_full().px(px(7.)).rounded(px(8.)).flex().items_center().gap(px(7.))
-                .text_size(px(12.5)).when(selected, |d| d.bg(color::accent_hover())).hover(|d| d.bg(color::accent_hover()))
+                .text_size(px(g.text_xs)).when(selected, |d| d.bg(color::accent_hover())).hover(|d| d.bg(color::accent_hover()))
                 .child(div().w(px(3.)).h(px(14.)).flex_none().rounded_full().bg(accent))
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .children(urgent_dot.map(|c| div().size(px(5.)).flex_none().rounded_full().bg(c)))
-                .when(pending > 0, |d| d.child(count_badge(pending)))
-                .child(icon(state.glyph(), 11.5, color::muted_foreground())),
+                .when(pending > 0, |d| d.child(crate::design::Badge::new(pending.to_string())))
+                .child(icon(state.glyph(), 12., color::muted_foreground())),
         )
 }
 
-fn count_badge(count: usize) -> Div {
-    div().flex_none().px(px(5.)).py(px(1.)).rounded_full().bg(color::muted())
-        .text_size(px(10.)).font_weight(FontWeight::MEDIUM).text_color(color::muted_foreground()).child(count.to_string())
-}
-
-pub fn retracted_pill(id: impl Into<ElementId>, urgent: bool, active: bool, receipt: bool) -> Stateful<Div> {
+pub fn retracted_pill(id: impl Into<ElementId>, tone: StatusTone) -> Stateful<Div> {
     let dark = crate::theme::dark();
     let body = if dark { rgb(0x23201E) } else { rgb(0x2C2724) };
-    let glow = if receipt { rgb(0x22C55E) }
-        else if urgent { rgb(0xEF5350) }
-        else if active { rgb(0xF5C528) }
-        else { rgb(0x8A837A) };
+    let glow = status_tone_color(tone, true);
     div().id(id).w(px(RETRACTED_W)).h(px(RETRACTED_H)).rounded_full().overflow_hidden()
         .bg(body).border_1().border_color(alpha(rgb(0xFFFFFF).into(), 0.16))
-        .flex().flex_col().items_center().justify_center().cursor_pointer()
+        .flex().flex_col().items_center().justify_center().cursor_default()
         .child(div().w(px(10.)).h(px(22.)).rounded_full().bg(glow))
 }
 
-pub fn master_face(label: String, tasks: usize, folded_notes: usize, urgent: bool, receipt: bool) -> Stateful<Div> {
-    let dot: Hsla = if receipt { rgb(0x22C55E).into() } else if urgent { rgb(0xEF5350).into() }
-        else if tasks > 0 { rgb(0xF5C528).into() } else { color::muted_foreground() };
+pub fn master_face(label: String, tasks: usize, folded_notes: usize, tone: StatusTone) -> Stateful<Div> {
+    let g = crate::design::geo();
+    let dot = status_tone_color(tone, false);
     div().id("capsule-master-face").min_w_0().flex_1().h(px(28.)).px(px(6.)).rounded(px(8.))
-        .flex().items_center().gap(px(5.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM)
-        .cursor_pointer().hover(|d| d.bg(color::accent_hover()))
+        .flex().items_center().gap(px(5.)).text_size(px(g.text_xs)).font_weight(FontWeight::MEDIUM)
+        .cursor_default().hover(|d| d.bg(color::accent_hover()))
         .child(div().w(px(5.)).h(px(11.)).flex_none().rounded_full().bg(dot))
         .when(!label.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().child(label)))
-        .when(tasks > 0, |d| d.child(count_badge(tasks)))
+        .when(tasks > 0, |d| d.child(crate::design::Badge::new(tasks.to_string())))
         .when(folded_notes > 0, |d| d.child(div().flex().flex_none().items_center().gap(px(2.))
-            .child(icon("sticky-note", 10., color::muted_foreground())).child(count_badge(folded_notes))))
+            .child(icon("sticky-note", 12., color::muted_foreground())).child(crate::design::Badge::new(folded_notes.to_string()))))
 }
 
 fn hover_surface(
@@ -808,12 +826,16 @@ impl Render for StickyNoteView {
         let instance = window.window_handle().window_id().as_u64();
         let first = rt.scheduler.first_visible;
         let master = sticky_content::master(cx);
+        let now_ms = crate::time::now_ms() as i64;
+        let today = fdl_core::tasks::local_day(now_ms);
         let earliest = master.pending.first().and_then(|t| t.reminder);
         let (label, urgent) = if let Some(receipt) = self.receipt.clone() { (receipt, false) }
             else if let Some(error) = rt.error.as_ref() { (error.clone(), true) }
-            else if let Some(r) = earliest { compact_time_label(r.expire, r.whole_day, crate::time::now_ms() as i64) }
+            else if let Some(r) = earliest { compact_time_label(r.expire, r.whole_day, now_ms) }
             else if master.pending.is_empty() { (String::new(), false) }
             else { (tr("待办", "Todos").into(), false) };
+        let due_today = earliest.is_some_and(|r| fdl_core::tasks::local_day(r.expire) <= today);
+        let tone = status_tone(self.receipt.is_some(), urgent, due_today);
         let (total, folded, hidden, pins) = sticky_store::with_state(cx, |s| (
             s.pinned.len(), s.rail_folded, s.desktop_hidden,
             s.pinned.iter().skip(first).take(self.layout.visible_slots).map(|p| (p.doc_id.clone(), p.mode)).collect::<Vec<_>>(),
@@ -823,10 +845,7 @@ impl Render for StickyNoteView {
         if retracted {
             let dark = crate::theme::dark();
             let body: Hsla = if dark { rgb(0x23201E).into() } else { rgb(0x2C2724).into() };
-            let glow: Hsla = if self.receipt.is_some() { rgb(0x22C55E).into() }
-                else if urgent { rgb(0xEF5350).into() }
-                else if !master.pending.is_empty() || total > 0 { rgb(0xF5C528).into() }
-                else { rgb(0x8A837A).into() };
+            let glow = status_tone_color(tone, true);
             let drag = div().id("capsule-mini-grip").w_full().h(px(22.)).flex_none().flex().items_center().justify_center().gap(px(2.))
                 .cursor_move()
                 .child(div().size(px(2.5)).rounded_full().bg(alpha(rgb(0xFFFFFF).into(), 0.36)))
@@ -838,7 +857,7 @@ impl Render for StickyNoteView {
                     if ev.click_count == 1 { v.begin_settle(w, cx); w.start_window_move(); }
                 }))
             };
-            let core = div().id("capsule-mini-face").w_full().flex_1().flex().items_center().justify_center().pb(px(5.)).cursor_pointer()
+            let core = div().id("capsule-mini-face").w_full().flex_1().flex().items_center().justify_center().pb(px(5.)).cursor_default()
                 .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.defer(|cx| open_overview(true, cx))))
                 .on_click(cx.listener(|v, _, w, cx| { v.selection = 0; v.focus.focus(w, cx); cx.defer(toggle_queue); }))
                 .child(div().w(px(10.)).h(px(22.)).rounded_full().bg(glow));
@@ -873,7 +892,7 @@ impl Render for StickyNoteView {
                 if ev.click_count == 1 { v.begin_settle(w, cx); w.start_window_move(); }
             }))
         };
-        let face = master_face(label, master.pending.len(), if folded { total } else { 0 }, urgent, self.receipt.is_some())
+        let face = master_face(label, master.pending.len(), if folded { total } else { 0 }, tone)
             .on_click(cx.listener(|v, _, w, cx| { v.selection = 0; v.focus.focus(w, cx); cx.defer(toggle_queue); }));
         let face = hover_surface(face, Target::Master, instance, cx);
         let fold_icon = match self.dock {
@@ -886,16 +905,16 @@ impl Render for StickyNoteView {
             let paging = |delta| cx.listener(move |_, _, _, cx| cx.defer(move |cx| dispatch(Event::ScrollSlots { delta, total, max_visible: visible }, cx)));
             div().h(px(PAGER_H)).border_t_1().border_color(color::border()).px(px(6.)).flex_none().flex().items_center().justify_between()
                 .child(Button::ghost("rail-prev").sized(ButtonSize::Xs).label("↑").disabled(first == 0).on_click(paging(-1)))
-                .child(div().text_size(px(11.)).text_color(color::muted_foreground()).child(format!("+{}", total.saturating_sub(visible))))
+                .child(div().text_size(px(crate::design::geo().text_xs)).text_color(color::muted_foreground()).child(format!("+{}", total.saturating_sub(visible))))
                 .child(Button::ghost("rail-next").sized(ButtonSize::Xs).label("↓").disabled(first + visible >= total).on_click(paging(1)))
         });
         let key_pins = pins.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         let slots = pins.into_iter().enumerate().map(|(ix, (id, mode))| {
             let cache = sticky_content::card(&id, cx);
-            let (title, snippet, deadline, pending) = cache.as_ref().map_or_else(|| (tr("文档暂不可用", "Document unavailable").into(), "", None, 0),
-                |c| (c.title.clone(), c.snippet.as_str(), c.deadline.map(|d| d.expire), c.pending));
+            let (title, deadline, pending) = cache.as_ref().map_or_else(|| (tr("文档暂不可用", "Document unavailable").into(), None, 0),
+                |c| (c.title.clone(), c.deadline.map(|d| d.expire), c.pending));
             let state = slot_state(mode, hidden);
-            let row = slot_row(("capsule-slot", first + ix), &id, title, snippet, deadline, pending, state,
+            let row = slot_row(("capsule-slot", first + ix), &id, title, deadline, pending, state,
                 self.selection == ix + 1 && self.focus.is_focused(window));
             let row = hover_surface(row, Target::Note(Arc::from(id.as_str())), instance, cx);
             row.on_click(cx.listener(move |_, _, _, cx| { let id = id.clone(); cx.defer(move |cx| focus_or_open_sticky(id, cx)); }))
@@ -948,9 +967,17 @@ impl Render for StickyNoteView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Runtime, SlotState, StickyCardView, slot_state, window_id};
+    use super::{Runtime, SlotState, StatusTone, StickyCardView, slot_state, status_tone, window_id};
     use crate::sticky_store::{StickyDesktopState, StickyDisplayMode};
     use gpui::{WindowHandle, WindowId};
+
+    #[test]
+    fn status_tone_precedence_and_quiet_idle() {
+        assert_eq!(status_tone(true, true, true), StatusTone::Receipt);
+        assert_eq!(status_tone(false, true, true), StatusTone::Urgent);
+        assert_eq!(status_tone(false, false, true), StatusTone::Today);
+        assert_eq!(status_tone(false, false, false), StatusTone::Idle);
+    }
 
     #[test]
     fn late_close_cannot_remove_replacement_for_same_note() {
