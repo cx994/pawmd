@@ -16,6 +16,11 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.6", &[
+        ("重构便签三层模型：保留默认「便签/」目录（含子文件夹）的同时，任意文件夹的笔记均可通过「加入便签」开关或拖到侧栏「便签」行原地收录，独立于桌面贴纸；移出便签夹默认保留收录并支持撤销", "Redesigned Stickies with a three-layer model: keep the default Sticky Notes folder (including subfolders) while letting any note in any folder join Stickies in place via the Add to Stickies switch or sidebar drag, decoupled from desktop pinning, with undoable retain-on-move"),
+        ("新增 `#` 行内标签与标签页：正文输入 `#` 触发拼音/模糊补全与嵌套 `#a/b` 标签，兼容只读 YAML frontmatter `tags`，支持侧栏「标签」树状浏览、多标签 AND/OR 筛选、搜索 `#tag` 过滤以及便签/待办标签筛选", "Added inline #tags and a dedicated Tags view: typing # triggers fuzzy/pinyin autocomplete with nested #a/b tags and read-only YAML frontmatter tags, plus a hierarchical Tags browser, multi-tag AND/OR filtering, #tag search, and tag filters in Stickies and Todos"),
+        ("增强 Alt+Q 速记、胶囊与 CLI/MCP：Alt+Q 支持切换速记目标与 Ctrl/⌘+Enter 新建独立便签，胶囊支持从便签库添加，`paw` CLI 与 MCP 新增 `stickies` / `sticky`、`tags` / `tagged` 及 `find --tag`", "Upgraded Quick Capture, Capsule, and CLI/MCP: Alt+Q switches targets and creates standalone stickies with Ctrl/⌘+Enter, the capsule adds from your stickies library, and `paw` CLI/MCP add `stickies`/`sticky`, `tags`/`tagged`, and `find --tag`"),
+    ]),
     ("0.2.5", &[
         ("统一待办、速记与提醒反馈闭环：勾选完成、推迟与清除提醒支持 Toast 撤销；Alt+Q 在胶囊隐藏时自动降级提示，待办快速添加命中其他筛选时可一键跳转查看", "Unified feedback & Undo across todos, quick capture, and reminders: completing, snoozing, or clearing shows an Undo toast, Alt+Q falls back cleanly when the capsule is hidden, and out-of-filter quick-adds offer one-click Jump"),
         ("强提醒弹窗安全语义：关闭窗口或按 Esc 默认推迟 15 分钟（「全部忽略」保留为显式按钮），支持全键盘 Tab / Enter 推迟，并按是否逾期区分警示色", "Safer reminder alerts: closing the window or pressing Esc snoozes all alerts by 15 minutes (explicit Dismiss stays available), snooze controls are keyboard-accessible, and header tone distinguishes overdue vs due-now"),
