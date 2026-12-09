@@ -48,7 +48,11 @@ judgement on the previous result.
 
 ```
 paw ls [FOLDER] [-r] [--kind doc|md|board|table|folder] [--sort path|place|modified|created|title]   place: the sidebar's order
-paw find WORDS… [--in FOLDER] [--limit N]    documents holding every word, best first, with matching blocks
+paw find [WORDS…] [--tag TAG]… [--in FOLDER] [--limit N]
+                                          documents matching the keywords and tags, with matching blocks
+paw tags [--tree] [--in FOLDER] [--min N]   list tags and document counts
+paw tagged TAG… [--any] [--in FOLDER] [--limit N]
+                                          list notes matching all tags (or any with --any)
 paw outline DOC                              headings with refs and section sizes; rev
 paw read DOC[#REF] [--section|--no-heading] [--as md|text|xml|json] [--max-chars N]   the body (the title is the document's name); 40000 chars by default, 0: all
 paw blocks DOC[#REF] [--kind K] [--grep TEXT] [--done|--undone]
@@ -230,6 +234,16 @@ to show the user what you wrote (`paw open 周报#风险` after an insert there)
 It changes nothing in the library. `--dry-run` prints the link without
 opening it.
 
+### Tags
+
+Use `paw find "budget" --tag work --tag planning` to require both tags. Each
+`--tag` takes one tag; other words are search terms. To search by tag alone,
+use `paw find --tag work`. You can also use
+`paw find "#work budget"` to put the tag in the query. Quote queries containing
+`#` in the shell. A parent such as `work` matches `work/q4` and counts each
+document once. Matching is case-insensitive. Markdown front matter contributes
+read-only tags. To add a body tag, edit the text as usual.
+
 ## Script API
 
 Write the script to a file and run `paw run script.js`; short ones go in
@@ -244,6 +258,7 @@ Top-level `await` and `return` work; a returned value is printed. `help()` and
 - `lib.mkdir(name, {folder})`
 - `lib.check()` → `{documents, issues: [{path, code, message}]}`
 - `lib.trash()` → `[{id, title, folder, deleted}]`; `lib.untrash(name)`; `lib.purge(name | "all", {force})`
+- `lib.stickies(source?)` lists notes from the Stickies folder or notes collected elsewhere. `lib.sticky(doc, on = true)` changes collection without moving files. Folder members must be moved out before removal.
 - `lib.rename(path, title)`, `lib.move(path, folder, {before, after, to})`, `lib.remove(path)`, `lib.pin(path, on = true)`, `lib.duplicate(path, title?)` — documents and folders (`"工作/项目/"`) alike, applied when the script ends
 - `lib.info(path)` → `{path, id, kind, folder, created, modified, words?, chars?, size?, versions?, documents?, disk}`
 - `lib.settings({folder, trashDays, historyLimit})` → `{folders: [{folder, trash_days, history_limit}], quick_note_folder}`; `lib.unusedAssets()` → `[{path, size}]`
@@ -287,6 +302,9 @@ edited in the same script; it is written when the script ends (so it cannot
 be mentioned with `[[…]]` until the next run). A new 数据库 can be filled from
 the next run. Renames, moves and trashing also take effect when the script
 ends, so later reads in the same script see the old paths.
+
+Use `lib.tags({tree: true})` for counts, `lib.tagged("work")` to list matching notes,
+and `lib.find("budget", {tags: ["work"]})` to combine both filters.
 
 ### Examples
 

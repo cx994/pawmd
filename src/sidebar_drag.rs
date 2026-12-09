@@ -46,7 +46,6 @@ struct RowCache {
     order: Option<crate::folder_page::Order>,
     overrides: Rc<crate::folder_page::FolderSorts>,
     expanded: HashSet<String>,
-    hidden: Option<String>,
     rows: Rc<Vec<Row>>,
     by_id: Rc<Vec<usize>>,
     parents: HashSet<String>,
@@ -226,8 +225,9 @@ pub(crate) struct SidebarDrag {
     pub icon_alt: bool,
     /// The tree's rows, and the folders with something in them (they get a chevron).
     rows: std::cell::RefCell<RowCache>,
-    /// The dedicated sticky-notes folder id hidden from the sidebar tree.
-    pub sticky_folder: Option<String>,
+    /// Alt was held when the current drag was released.
+    stickies_move: bool,
+    pub stickies_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// 置顶's rows, dragged into an order of their own (`pin_drag`).
     pub pins: crate::pin_drag::PinRows,
 }
@@ -289,19 +289,18 @@ impl Workspace {
         let (key, order) = (self.list_key(), self.folder_page.order());
         // 文件夹级排序 travels with the rows: a new map (`set_override`) is a new `Rc`.
         let overrides = self.folder_page.overrides().clone();
-        let hidden = self.folder_drag.sticky_folder.clone()
-            .or_else(|| crate::sticky_store::find_sticky_folder(&self.entries, ""));
         let mut c = self.folder_drag.rows.borrow_mut();
-        if c.key != key || c.order != Some(order) || !Rc::ptr_eq(&c.overrides, &overrides) || c.expanded != self.expanded || c.hidden != hidden {
+        if c.key != key || c.order != Some(order) || !Rc::ptr_eq(&c.overrides, &overrides) || c.expanded != self.expanded {
+            let sticky = self.sticky_index();
             c.rows = crate::tree::Tree::with_overrides(&self.entries, Some(order), Some(&overrides))
-                .rows_without(hidden.as_deref(), |id| self.expanded.contains(id)).into_iter()
+                .rows_without(|id| sticky.folder_ids.contains(id), |id| self.expanded.contains(id)).into_iter()
                 .map(|(e, depth)| Row { entry: Rc::new(crate::tree::face(e)), depth }).collect::<Vec<_>>().into();
             // A folder's 正文 is its own row, not something inside it.
             let notes: HashSet<&str> = self.entries.iter().filter_map(|e| e.note.as_deref()).collect();
-            let parents = self.entries.iter().filter(|e| !notes.contains(e.id.as_str()) && hidden.as_deref() != Some(e.id.as_str())).filter_map(|e| e.meta.parent.clone()).collect();
+            let parents = self.entries.iter().filter(|e| !notes.contains(e.id.as_str()) && !sticky.folder_ids.contains(&e.id)).filter_map(|e| e.meta.parent.clone()).collect();
             let mut by_id: Vec<usize> = (0..c.rows.len()).collect();
             by_id.sort_by(|&a, &b| c.rows[a].entry.id.cmp(&c.rows[b].entry.id));
-            *c = RowCache { by_id: by_id.into(), key, order: Some(order), overrides, expanded: self.expanded.clone(), hidden, rows: std::mem::take(&mut c.rows), parents };
+            *c = RowCache { by_id: by_id.into(), key, order: Some(order), overrides, expanded: self.expanded.clone(), rows: std::mem::take(&mut c.rows), parents };
         }
         let Some(drag) = self.folder_drag.active.as_ref().filter(|d| d.started) else { return c.rows.clone() };
         Rc::new(c.rows.iter().filter(|r| !drag.excluded.contains(&r.entry.id)).cloned().collect())
@@ -481,6 +480,7 @@ impl Workspace {
     }
 
     pub(crate) fn end_folder_drag(&mut self, cancel: bool, cx: &mut Context<Self>) {
+        let stickies_move = std::mem::take(&mut self.folder_drag.stickies_move);
         if self.folder_drag.pins.active.is_some() { return self.end_pin_drag(cancel, cx); }
         let rows = self.drag_rows();
         // 自动排序 decides the order among siblings: a drop that only reorders them springs back.
@@ -489,6 +489,22 @@ impl Workspace {
         let Some(d) = self.folder_drag.active.as_mut() else { return };
         if !d.started { self.folder_drag.active = None; cx.notify(); return; }
         let b = self.list_scroll.bounds();
+        if !cancel && self.folder_drag.stickies_bounds.get().is_some_and(|bounds| bounds.contains(&d.at)) {
+            let row = d.id.clone();
+            let id = self.note_or(&row);
+            let valid = self.entries.iter().any(|e| e.id == id && fdl_core::stickies::is_document(e));
+            self.end_folder_drag(true, cx);
+            if valid {
+                if stickies_move {
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| match crate::sticky_store::ensure_sticky_folder(cx) {
+                        Ok(folder) => { let _ = this.update(cx, |w, cx| w.move_docs(&[row], Some(folder), cx)); }
+                        Err(e) => { let _ = this.update(cx, |w, cx| w.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx)); }
+                    });
+                } else { cx.defer(move |cx| crate::sticky_store::change_collection(vec![id], true, cx)); }
+            }
+            return;
+        }
         let cancel = cancel || d.at.x < b.left() || d.at.x > b.right() || d.at.y < b.top() || d.at.y > b.bottom();
         let top = crate::shared_store::top_of_row(&d.id).map(str::to_string);
         let reorder = !cancel && sorted && top.is_none() && held.as_ref() == Some(&d.parent);
@@ -503,7 +519,7 @@ impl Workspace {
         });
         let cancel = cancel || reorder || tops.as_ref().is_some_and(|(was, now)| was == now);
         let Some(d) = self.folder_drag.active.as_mut() else { return };
-        let mut movement = PendingMove { id: d.id.clone(), parent: d.parent.clone(), before, history: 0, joined: false };
+        let mut movement = PendingMove { id: d.id.clone(), parent: d.parent.clone(), before, history: 0, joined: false, stickies: vec![] };
         let depth = if cancel { d.original_depth } else { d.depth };
         let index = if cancel { d.original_index } else { d.index };
         // Drop the overlay immediately: normal row color and hit testing resume this frame.
@@ -536,6 +552,7 @@ impl Workspace {
         } else if !cancel {
             if let Some(parent) = &movement.parent { self.expanded.insert(parent.clone()); }
             let file_before = self.entries.to_vec();
+            self.plan_sticky_move(&mut movement);
             self.apply_tree_move(&movement);
             movement.history = self.remember_tree_move(file_before, crate::settings::tr("拖拽移动", "Drag move"));
             self.queue_tree_write(TreeWrite::Move(movement), cx);
@@ -548,8 +565,9 @@ impl Workspace {
 
     /// Put `id` last in `folder` (a drop on a folder card), saved like a sidebar drop.
     pub(crate) fn move_into_folder(&mut self, id: &str, folder: &str, cx: &mut Context<Self>) {
-        let mut movement = PendingMove { id: id.to_string(), parent: Some(folder.to_string()), before: None, history: 0, joined: false };
+        let mut movement = PendingMove { id: id.to_string(), parent: Some(folder.to_string()), before: None, history: 0, joined: false, stickies: vec![] };
         let file_before = self.entries.to_vec();
+        self.plan_sticky_move(&mut movement);
         self.apply_tree_move(&movement);
         movement.history = self.remember_tree_move(file_before, crate::settings::tr("拖拽移动", "Drag move"));
         self.queue_tree_write(TreeWrite::Move(movement), cx);
@@ -561,8 +579,9 @@ impl Workspace {
     /// saved and undone like a sidebar drop.
     pub(crate) fn reorder_page_item(&mut self, id: &str, before: Option<String>, cx: &mut Context<Self>) {
         let parent = self.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone());
-        let mut movement = PendingMove { id: id.to_string(), parent, before, history: 0, joined: false };
+        let mut movement = PendingMove { id: id.to_string(), parent, before, history: 0, joined: false, stickies: vec![] };
         let file_before = self.entries.to_vec();
+        self.plan_sticky_move(&mut movement);
         self.apply_tree_move(&movement);
         movement.history = self.remember_tree_move(file_before, crate::settings::tr("拖拽移动", "Drag move"));
         self.queue_tree_write(TreeWrite::Move(movement), cx);
@@ -1030,7 +1049,7 @@ impl Workspace {
             .on_mouse_up(MouseButton::Left, cx.listener(|w, _, window, cx| {
                 let click = w.folder_drag.active.as_ref().filter(|d| !d.started).map(|d| d.id.clone());
                 if let Some(id) = click { w.folder_drag.active = None; w.sidebar_click(&id, window, cx); }
-                else { w.end_folder_drag(false, cx); }
+                else { w.folder_drag.stickies_move = window.modifiers().alt; w.end_folder_drag(false, cx); }
             }));
         if d.started && let Some(e) = self.entries.iter().find(|e| e.id == d.id) {
             // Lifted: a touch wider and higher than the row, with a shadow that grows in.
@@ -1102,7 +1121,7 @@ mod tests {
     fn row(kind: &str, depth: usize) -> Row {
         let meta = crate::store::Meta { folder: (kind != "doc").then(String::new), ..Default::default() };
         let note = (kind == "page").then(|| "note".to_string());
-        Row { entry: Entry { id: kind.into(), meta, title: String::new(), icon: None, body: "".into(), reminders: vec![], tasks: vec![], links: vec![], note, top: String::new() }.into(), depth }
+        Row { entry: Entry { id: kind.into(), meta, title: String::new(), icon: None, body: "".into(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note, top: String::new() }.into(), depth }
     }
 
     /// A top-level folder's heading lands before another's heading or after the last group, never inside one.

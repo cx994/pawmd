@@ -14,6 +14,7 @@ use crate::design::{Button, ButtonSize, Kbd, Toast, ToastTone, chip, color, geo,
 use crate::input::{TextField, TextFieldEvent};
 use crate::reminder_service;
 use crate::settings::tr;
+use crate::ui::TipExt;
 use fdl_core::tasks;
 use gpui::*;
 
@@ -49,6 +50,8 @@ pub struct QuickCaptureView {
     mode: CaptureMode,
     input: Entity<TextField>,
     suppress_time_for: Option<String>,
+    target: Option<(String, String)>,
+    default_label: String,
     prev_hwnd: usize,
     closing: bool,
     _subs: Vec<Subscription>,
@@ -76,23 +79,28 @@ fn time_chip_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> String {
     }
 }
 
-fn placeholder_for(mode: CaptureMode, cx: &App) -> String {
+fn tr_target(target: &str) -> String { crate::localized_format!("随手记一行到 {target}…", "Jot a line to {target}…") }
+
+fn default_label(mode: CaptureMode, cx: &App) -> String {
+    if mode == CaptureMode::Note { crate::sticky_store::default_sticky_label(cx) } else { String::new() }
+}
+
+fn placeholder_for(mode: CaptureMode, label: &str) -> String {
     match mode {
         CaptureMode::Todo => tr("输入待办，如 18:30 发会议纪要…", "Add to-do, e.g. 18:30 send notes…").to_string(),
-        CaptureMode::Note => {
-            let target = crate::sticky_store::default_sticky_label(cx);
-            crate::localized_format!("随手记一行到 {target}…", "Jot a line to {target}…")
-        }
+        CaptureMode::Note => tr_target(label),
     }
 }
 
 /// Reusable visual shell for the Quick Capture Bar (used by both the live HUD window and 组件库).
+#[allow(clippy::too_many_arguments)]
 pub fn render_capture_shell(
     id: impl Into<ElementId>,
     mode: CaptureMode,
     input_el: AnyElement,
     has_text: bool,
     time_chip: Option<String>,
+    target_chip: Option<AnyElement>,
     on_toggle_mode: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_clear_time: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_submit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -175,6 +183,7 @@ pub fn render_capture_shell(
         .child(mode_btn)
         .child(div().flex_1().min_w_0().px(px(2.)).child(input_el))
         .children(chip_el)
+        .children(target_chip)
         .child(right_el)
 }
 
@@ -190,7 +199,8 @@ impl QuickCaptureView {
         crate::on_top::set(window, true);
         crate::on_top::force_foreground(window);
 
-        let ph = placeholder_for(mode, cx);
+        let default_label = default_label(mode, cx);
+        let ph = placeholder_for(mode, &default_label);
         let input = cx.new(|cx| {
             let mut f = TextField::new(ph, cx);
             f.size = 14.;
@@ -213,10 +223,10 @@ impl QuickCaptureView {
                 v.toggle_mode(window, cx);
             }
             TextFieldEvent::Submit => {
-                v.submit(false, window, cx);
+                v.submit(false, false, window, cx);
             }
             TextFieldEvent::ShiftSubmit => {
-                v.submit(true, window, cx);
+                v.submit(true, false, window, cx);
             }
             TextFieldEvent::Cancel => {
                 v.dismiss(window, cx);
@@ -239,6 +249,8 @@ impl QuickCaptureView {
             mode,
             input,
             suppress_time_for: None,
+            target: None,
+            default_label,
             prev_hwnd,
             closing: false,
             _subs: vec![s1, s2],
@@ -250,8 +262,8 @@ impl QuickCaptureView {
             CaptureMode::Todo => CaptureMode::Note,
             CaptureMode::Note => CaptureMode::Todo,
         };
-        let ph = placeholder_for(self.mode, cx);
-        self.input.update(cx, |f, cx| f.set_placeholder(ph, cx));
+        self.target = None;
+        self.refresh_target_label(cx);
         let focus_h = self.input.read(cx).focus_handle(cx);
         window.focus(&focus_h, cx);
 
@@ -277,10 +289,30 @@ impl QuickCaptureView {
         window.remove_window();
     }
 
-    fn submit(&mut self, keep_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn cycle_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default = crate::sticky_store::default_sticky_id(cx);
+        let notes = crate::sticky_store::library_members(cx).into_iter()
+            .filter(|(id, _)| default.as_ref() != Some(id)).take(8).collect::<Vec<_>>();
+        let next = self.target.as_ref().and_then(|(id, _)| notes.iter().position(|(key, _)| key == id)).map_or(0, |i| i + 1);
+        self.target = notes.get(next).map(|(id, title)| (id.clone(), fdl_core::model::display_title(title)));
+        self.refresh_target_label(cx);
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn refresh_target_label(&mut self, cx: &mut Context<Self>) {
+        self.default_label = default_label(self.mode, cx);
+        let label = self.target.as_ref().map_or(self.default_label.as_str(), |(_, title)| title);
+        let ph = placeholder_for(self.mode, label);
+        self.input.update(cx, |f, cx| f.set_placeholder(ph, cx));
+    }
+
+    fn submit(&mut self, keep_open: bool, separate: bool, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).text.trim().to_string();
         if raw.is_empty() { return; }
         let mode = self.mode;
+        let target = self.target.as_ref().map(|(id, _)| id.clone());
         let parse_time = self.suppress_time_for.as_deref() != Some(raw.as_str());
         let now_ms = crate::time::now_ms() as i64;
         let parsed_label = if mode == CaptureMode::Todo && parse_time {
@@ -298,8 +330,19 @@ impl QuickCaptureView {
                         None => tr("已记入待办", "Saved to todos").to_string(),
                     }
                 }),
-                CaptureMode::Note => crate::sticky_note::append_sticky_line(&raw, cx)
-                    .map(|()| tr("已记入便签", "Saved to note").to_string()),
+                CaptureMode::Note if separate => {
+                    let title: String = raw.lines().next().unwrap_or_default().chars().take(60).collect();
+                    crate::sticky_store::create_sticky_note(Some(&title), Some(&raw), cx)
+                        .map(|_| tr("已新建便签", "New sticky created").to_string())
+                }
+                CaptureMode::Note => {
+                    let valid = target.as_ref().filter(|id| crate::sticky_store::is_library_member(id, cx));
+                    let fallback = (target.is_some() && valid.is_none()) || (target.is_none() && crate::sticky_store::default_target_missing(cx));
+                    let saved = if let Some(id) = valid { crate::sticky_store::append_line_to_doc(id, &raw, cx) }
+                        else { crate::sticky_note::append_sticky_line(&raw, cx) };
+                    saved.map(|()| if fallback { tr("原速记目标不可用，已记入默认便签", "Original target unavailable. Saved to the default sticky.") }
+                        else { tr("已记入便签", "Saved to note") }.to_string())
+                },
             };
             match result {
                 Ok(msg) => {
@@ -308,7 +351,11 @@ impl QuickCaptureView {
                         let _ = handle.update(cx, |v, window, cx| {
                             v.input.update(cx, |f, cx| f.set_text("", cx));
                             v.suppress_time_for = None;
+                            if v.target.as_ref().is_some_and(|(id, _)| !crate::sticky_store::is_library_member(id, cx)) {
+                                v.target = None;
+                            }
                             if keep_open {
+                                v.refresh_target_label(cx);
                                 let focus_h = v.input.read(cx).focus_handle(cx);
                                 window.focus(&focus_h, cx);
                                 cx.notify();
@@ -408,6 +455,14 @@ impl Render for QuickCaptureView {
             self.input.clone().into_any_element(),
             has_text,
             time_chip,
+            (self.mode == CaptureMode::Note).then(|| {
+                let label = self.target.as_ref().map_or(&self.default_label, |(_, title)| title);
+                let caption: String = if label.chars().count() > 15 { label.chars().take(14).chain(['…']).collect() } else { label.to_string() };
+                Button::outline("qc-target").sized(ButtonSize::Sm).icon("sticky-note").label(caption)
+                    .tip(&format!("{label} · {}\n{}", tr("切换最近便签", "Switch recent sticky"), tr("新建独立便签", "New separate sticky")),
+                        Some(if cfg!(target_os = "macos") { "⌘ + Enter" } else { "Ctrl + Enter" }))
+                    .on_click(cx.listener(|v, _, window, cx| v.cycle_target(window, cx))).into_any_element()
+            }),
             cx.listener(|v, _, window, cx| v.toggle_mode(window, cx)),
             cx.listener(|v, _, window, cx| {
                 let cur = v.input.read(cx).text.trim().to_string();
@@ -416,7 +471,7 @@ impl Render for QuickCaptureView {
                 window.focus(&focus_h, cx);
                 cx.notify();
             }),
-            cx.listener(|v, _, window, cx| v.submit(false, window, cx)),
+            cx.listener(|v, _, window, cx| v.submit(false, false, window, cx)),
         );
 
         div()
@@ -429,6 +484,13 @@ impl Render for QuickCaptureView {
             .justify_center()
             .font_family(crate::theme::ui_family())
             .text_color(color::foreground())
+            .capture_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+                let key = &ev.keystroke;
+                if v.mode == CaptureMode::Note && key.key == "enter" && (key.modifiers.control || key.modifiers.platform) {
+                    v.submit(false, true, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(bar)
     }
 }

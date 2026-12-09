@@ -78,7 +78,7 @@ mod tests {
     use super::*;
 
     fn pin(id: &str, key: Option<&str>, at: u64, modified: u64) -> Entry {
-        let mut e = Entry { id: id.into(), meta: Meta::default(), title: String::new(), icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() };
+        let mut e = Entry { id: id.into(), meta: Meta::default(), title: String::new(), icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() };
         e.meta.pinned = true; e.meta.pin_order = key.map(str::to_string); e.meta.pinned_at = at; e.meta.modified = modified;
         e
     }

@@ -1,14 +1,11 @@
-//! Sidebar "便签" management view (`View::Stickies`): manages all sticky notes
-//! inside the dedicated `便签/` folder alongside any external documents pinned to
-//! the desktop, with one-click pin/unpin to independent floating desktop windows,
-//! quick creation, default `Alt+Q` target binding, and group hide/show control.
+//! Manage library Stickies separately from their local desktop placement.
 
 use crate::app::Workspace;
-use crate::design::{Badge, Button, ButtonSize, Card, Field, FieldSize, Segment, Segmented, Toast, ToastTone, alpha, color, geo, icon};
+use crate::design::{Badge, Button, ButtonSize, Card, Field, FieldSize, MenuItem, Popover, Segment, Segmented, Toast, ToastTone, alpha, color, geo, icon};
 use crate::input::{TextField, TextFieldEvent};
 use crate::settings::tr;
 use crate::sticky_note::SlotState;
-use crate::sticky_store;
+use crate::sticky_store::{self, StickySource};
 use crate::store::Entry;
 use crate::ui::{TipExt, TitleBarExt};
 use gpui::{prelude::FluentBuilder, *};
@@ -23,8 +20,10 @@ pub enum StickyFilter {
 
 pub struct StickiesState {
     pub filter: StickyFilter,
+    pub(crate) tags: crate::tags_view::TagFilter,
     pub input: Entity<TextField>,
     pub scroll: ScrollHandle,
+    pub(crate) more: Option<String>,
     _sub: Subscription,
 }
 
@@ -54,13 +53,13 @@ impl StickiesState {
                 });
             }
         });
-        Self { filter: StickyFilter::All, input, scroll: ScrollHandle::new(), _sub: sub }
+        Self { filter: StickyFilter::All, tags: crate::tags_view::TagFilter::new(crate::tags_view::TagFilterPage::Stickies, cx), input, scroll: ScrollHandle::new(), more: None, _sub: sub }
     }
 }
 
-/// Number of documents currently pinned to the desktop (for the sidebar badge).
-pub fn pinned_count(cx: &App) -> usize {
-    sticky_store::with_state(cx, |s| s.pinned.len())
+fn collection_error(e: anyhow::Error, cx: &mut App) {
+    let msg = crate::settings::diagnostic(&e.to_string());
+    crate::reminder_service::report_feedback(Toast::new(ToastTone::Error, msg.clone()), msg, false, cx);
 }
 
 fn preview_lines(body: &str) -> Vec<String> {
@@ -93,6 +92,7 @@ pub fn render_sticky_card(
     lines: Vec<String>,
     is_default: bool,
     source: Option<String>,
+    collected: bool,
     progress: Option<(usize, usize)>,
     slot_state: Option<SlotState>,
     is_pinned: bool,
@@ -158,7 +158,9 @@ pub fn render_sticky_card(
                                                 .child(title),
                                         )
                                         .when(is_default, |d| d.child(Badge::chip(tr("Alt+Q 默认", "Alt+Q Default"), 8)))
-                                        .when_some(source, |d, src| d.child(Badge::chip(src, 2))),
+                                        .when_some(source, |d, src| d.child(div().flex().items_center().gap(px(3.)).max_w(px(120.)).overflow_hidden()
+                                            .when(collected, |d| d.child(icon("link", 11., color::muted_foreground())))
+                                            .child(Badge::chip(src, 2)))),
                                 )
                                 .child(if lines.is_empty() {
                                     div()
@@ -235,31 +237,28 @@ impl Workspace {
         let g = geo();
         let st = sticky_store::state(cx);
         let entries: &[Entry] = &self.entries;
-        let folder_id = sticky_store::find_sticky_folder(entries, &st.folder_id).unwrap_or_else(|| st.folder_id.clone());
+        let folder_id = sticky_store::find_sticky_folder(entries, &st.folder_id);
         let folder_title = entries
             .iter()
-            .find(|e| e.id == folder_id && e.meta.folder.is_some())
+            .find(|e| Some(e.id.as_str()) == folder_id.as_deref())
             .map(|e| fdl_core::model::display_title(&e.title))
             .unwrap_or_else(|| tr("便签", "Sticky Notes").to_string());
 
-        let folder_docs = sticky_store::folder_sticky_docs(entries, &folder_id);
-        let pinned_entries: Vec<Entry> = st
-            .pinned
-            .iter()
-            .filter_map(|p| entries.iter().find(|e| e.id == p.doc_id && e.meta.folder.is_none()).cloned())
-            .collect();
-        let unpinned_folder_docs: Vec<Entry> = folder_docs
-            .into_iter()
-            .filter(|e| !st.is_pinned(&e.id))
-            .collect();
-
+        let index = self.sticky_index();
+        let tags = self.tag_index();
+        let selected = self.stickies.tags.selected.as_deref();
+        let docs = sticky_store::sticky_docs(entries, &index).into_iter()
+            .filter(|(e, _)| selected.is_none_or(|k| tags.has(k, &e.id)));
+        let (pinned_entries, unpinned): (Vec<_>, Vec<_>) = docs.partition(|(e, _)| st.is_pinned(&e.id));
+        let (folder_docs, collected): (Vec<_>, Vec<_>) = unpinned.into_iter().partition(|(_, source)| *source == StickySource::Folder);
         let pinned_n = pinned_entries.len();
-        let unpinned_n = unpinned_folder_docs.len();
+        let unpinned_n = folder_docs.len() + collected.len();
         let total_n = pinned_n + unpinned_n;
+        let default = self.store.active_top().and_then(|top| sticky_store::default_sticky_entry(entries, &index, &top, &st));
         let hidden = st.desktop_hidden;
         let filter = self.stickies.filter;
 
-        let reveal_dir = (!folder_id.is_empty()).then(|| self.store.folder_dir(Some(&folder_id))).flatten();
+        let reveal_dir = folder_id.as_deref().and_then(|id| self.store.folder_dir(Some(id)));
         let can_reveal = reveal_dir.is_some() && !cfg!(target_family = "wasm");
         let title_el = div()
             .flex()
@@ -332,7 +331,7 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| { w.stickies.filter = StickyFilter::Pinned; cx.notify(); })),
             )
             .child(
-                Segment::new("sf-unpinned", format!("{} ({unpinned_n})", tr("未贴桌面", "In Folder")))
+                Segment::new("sf-unpinned", format!("{} ({unpinned_n})", tr("未贴桌面", "Not on Desktop")))
                     .selected(filter == StickyFilter::Unpinned)
                     .on_click(cx.listener(|w, _, _, cx| { w.stickies.filter = StickyFilter::Unpinned; cx.notify(); })),
             );
@@ -383,7 +382,7 @@ impl Workspace {
                             cx.defer(move |cx| {
                                 let arg = (!title.is_empty()).then_some(title.as_str());
                                 match sticky_store::create_sticky_note(arg, None, cx) {
-                                    Ok(id) => crate::sticky_note::pin_to_desktop(id, cx),
+                                    Ok(id) => { crate::sticky_note::pin_to_desktop(id, cx); }
                                     Err(e) => {
                                         let desc = crate::settings::diagnostic(&e.to_string());
                                         crate::reminder_service::report_feedback(
@@ -399,14 +398,14 @@ impl Workspace {
                 )
             });
 
-        let render_card = |ix: usize, entry: Entry, is_pinned: bool, section_tag: &'static str, cx: &mut Context<Self>| -> AnyElement {
+        let render_card = |ix: usize, entry: &Entry, source_kind: StickySource, is_pinned: bool, section_tag: &'static str, cx: &mut Context<Self>| -> AnyElement {
             let doc_id = entry.id.clone();
             let title = fdl_core::model::display_title(&entry.title);
             let lines = preview_lines(&entry.body);
-            let progress = todo_progress(&entry);
-            let source = sticky_store::external_source_label(entries, &entry, &folder_id);
-            let is_external = source.is_some();
-            let is_default = st.default_doc_id == doc_id;
+            let progress = todo_progress(entry);
+            let source = sticky_store::source_label(entries, entry, source_kind);
+            let is_external = source_kind == StickySource::Collected;
+            let is_default = default.is_some_and(|e| e.id == doc_id);
             let key = format!("{section_tag}-{ix}");
             let row_group = SharedString::from(format!("stk-card-grp-{key}"));
 
@@ -462,8 +461,10 @@ impl Workspace {
                         .tip(tr("设为速记默认", "Set Default"), None)
                         .on_click(cx.listener(move |w, _, _, cx| {
                             let id = id_def.clone();
+                            let top_changed = w.store.set_active(&id);
                             cx.defer(move |cx| {
                                 sticky_store::set_default_sticky_doc(&id, cx);
+                                if top_changed { crate::settings::top_switched(cx); }
                                 crate::sticky_note::refresh(cx);
                             });
                             w.show_toast(tr("已设为 Alt+Q 速记默认便签", "Set as Alt+Q default sticky"), cx);
@@ -471,7 +472,53 @@ impl Workspace {
                         .into_any_element(),
                 );
             }
-            if !is_external {
+            if is_external {
+                let id = doc_id.clone();
+                hover_actions.push(Button::ghost(SharedString::from(format!("stk-remove-{key}"))).sized(ButtonSize::Xs)
+                    .icon("x").opacity(0.).group_hover(row_group.clone(), |s| s.opacity(1.))
+                    .tip(tr("移出便签", "Remove from Stickies"), None)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let id = id.clone();
+                        cx.defer(move |cx| match crate::sticky_note::remove_from_stickies(&id, cx) {
+                            Ok(()) => {
+                                let msg = tr("已移出便签", "Removed from Stickies");
+                                let toast = Toast::new(ToastTone::Success, msg).action(tr("撤销", "Undo"), move |_, cx| sticky_store::change_collection(vec![id.clone()], true, cx));
+                                crate::reminder_service::report_feedback(toast, msg.into(), false, cx);
+                            }
+                            Err(e) => collection_error(e, cx),
+                        });
+                    })).into_any_element());
+                let id = doc_id.clone();
+                hover_actions.push(Button::ghost(SharedString::from(format!("stk-reveal-{key}"))).sized(ButtonSize::Xs)
+                    .icon("folder").opacity(0.).group_hover(row_group.clone(), |s| s.opacity(1.))
+                    .tip(tr("在所在文件夹中显示", "Show in containing folder"), None)
+                    .on_click(cx.listener(move |w, _, window, cx| {
+                        let parent = w.entries.iter().find(|e| e.id == id).and_then(|e| e.meta.parent.clone());
+                        if let Some(parent) = parent { w.open(&parent, window, cx); } else { w.open(&id, window, cx); }
+                        w.reveal_in_tree(&id);
+                    })).into_any_element());
+                let id = doc_id.clone();
+                let more = self.stickies.more.as_deref() == Some(&id);
+                hover_actions.push(div().relative().child(Button::ghost(SharedString::from(format!("stk-more-{key}"))).sized(ButtonSize::Xs).icon("ellipsis")
+                    .when(!more, |b| b.opacity(0.).group_hover(row_group.clone(), |s| s.opacity(1.)))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.stickies.more = (!more).then(|| id.clone());
+                        cx.notify();
+                    })))
+                    .when(more, |d| d.child(deferred(Popover::new("sticky-more").menu().absolute().right_0().bottom_full().w(px(176.))
+                        .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.stickies.more = None; cx.notify(); }))
+                        .child(MenuItem::new("sticky-trash").icon("bin").label(tr("移至回收站", "Move to Trash")).destructive(true)
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                w.stickies.more = None;
+                                w.ask_delete(&id_del, cx);
+                            })))).with_priority(2)))
+                    .into_any_element());
+            } else {
+                let id = doc_id.clone();
+                hover_actions.push(Button::ghost(SharedString::from(format!("stk-move-{key}"))).sized(ButtonSize::Xs)
+                    .icon("folder-input").opacity(0.).group_hover(row_group.clone(), |s| s.opacity(1.))
+                    .tip(tr("移出便签夹…", "Move out of Stickies folder…"), None)
+                    .on_click(cx.listener(move |w, _, window, cx| w.open_move(vec![id.clone()], window, cx))).into_any_element());
                 hover_actions.push(
                     Button::ghost(SharedString::from(format!("stk-del-{key}")))
                         .sized(ButtonSize::Xs)
@@ -493,6 +540,7 @@ impl Workspace {
                 lines,
                 is_default,
                 source,
+                is_external,
                 progress,
                 slot_st,
                 is_pinned,
@@ -506,109 +554,33 @@ impl Workspace {
         };
 
         let mut sections = div().flex().flex_col().gap(px(20.));
-        let show_pinned = matches!(filter, StickyFilter::All | StickyFilter::Pinned);
-        let show_unpinned = matches!(filter, StickyFilter::All | StickyFilter::Unpinned);
-
-        if show_pinned {
-            let content_el: AnyElement = if pinned_entries.is_empty() {
-                Card::new("stk-pinned-empty")
-                    .w_full()
-                    .py(px(28.))
-                    .px(px(16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(g.text))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color::foreground())
-                            .child(tr("当前没有贴到桌面的便签", "No notes pinned to desktop yet")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(g.text_xs))
-                            .text_color(color::muted_foreground())
-                            .child(tr("点击任意便签或库内文档的「贴到桌面」，即可作为独立便签悬浮在桌面上。", "Click “Pin to Desktop” on any sticky or library document to pin it to your desktop.")),
-                    )
-                    .into_any_element()
-            } else {
-                let mut grid = div().grid().grid_cols(2).gap(px(12.));
-                for (ix, e) in pinned_entries.into_iter().enumerate() {
-                    grid = grid.child(render_card(ix, e, true, "pin", cx));
-                }
-                grid.into_any_element()
-            };
-            sections = sections.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(g.text_xs))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color::muted_foreground())
-                                    .child(crate::localized_format!("已贴桌面（{pinned_n}）", "On Desktop ({pinned_n})")),
-                            )
-                            .when(hidden && pinned_n > 0, |d| {
-                                d.child(Badge::new(SlotState::Hidden.label()))
-                            }),
-                    )
-                    .child(content_el),
-            );
-        }
-
-        if show_unpinned {
-            let content_el: AnyElement = if unpinned_folder_docs.is_empty() {
-                if !show_pinned || pinned_n == 0 {
-                    Card::new("stk-folder-empty")
-                        .w_full()
-                        .py(px(28.))
-                        .px(px(16.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(g.text))
-                                .text_color(color::muted_foreground())
-                                .child(tr("便签目录下暂无未贴出的便签，可在上方快速新建。", "No unpinned stickies in this folder yet. Create one above.")),
-                        )
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }
-            } else {
-                let mut grid = div().grid().grid_cols(2).gap(px(12.));
-                for (ix, e) in unpinned_folder_docs.into_iter().enumerate() {
-                    grid = grid.child(render_card(ix, e, false, "dir", cx));
-                }
-                grid.into_any_element()
-            };
-            if unpinned_n > 0 || filter == StickyFilter::Unpinned || pinned_n == 0 {
-                sections = sections.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(g.text_xs))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color::muted_foreground())
-                                .child(crate::localized_format!("{folder_title}/ 目录内未贴出（{unpinned_n}）", "In {folder_title}/ ({unpinned_n})")),
-                        )
-                        .child(content_el),
-                );
+        for (key, title, list, pinned) in [
+            ("pin", tr("桌面上", "On Desktop"), pinned_entries, true),
+            ("dir", tr("便签夹", "Stickies Folder"), folder_docs, false),
+            ("collected", tr("从其他文件夹收录", "Collected from Other Folders"), collected, false),
+        ] {
+            if (pinned && filter == StickyFilter::Unpinned) || (!pinned && filter == StickyFilter::Pinned) { continue; }
+            let n = list.len();
+            let mut grid = div().grid().grid_cols(if f32::from(window.viewport_size().width) < 760. { 1 } else { 2 }).gap(px(12.));
+            for (ix, (e, source)) in list.into_iter().enumerate() {
+                grid = grid.child(render_card(ix, e, source, pinned, key, cx));
             }
+            sections = sections.child(div().flex().flex_col().gap(px(10.))
+                .child(div().flex().items_center().gap(px(8.)).text_size(px(g.text_xs)).font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color::muted_foreground()).child(format!("{title} ({n})"))
+                    .when(pinned && hidden && n > 0, |d| d.child(Badge::new(SlotState::Hidden.label()))))
+                .when(n > 0, |d| d.child(grid)));
+        }
+        let empty = match filter { StickyFilter::All => total_n == 0, StickyFilter::Pinned => pinned_n == 0, StickyFilter::Unpinned => unpinned_n == 0 };
+        if empty {
+            sections = sections.child(Card::new("stk-empty").p(px(20.)).flex().flex_col().items_center().gap(px(8.))
+                .child(if selected.is_some() { tr("没有匹配的便签", "No matching stickies") } else if filter == StickyFilter::Pinned { tr("当前没有贴到桌面的便签", "No notes pinned to desktop yet") }
+                    else { tr("暂无便签", "No stickies yet") })
+                .when(selected.is_none() && folder_id.is_none() && filter != StickyFilter::Pinned, |d| d.child(Button::outline("stk-create-folder")
+                    .label(tr("创建便签夹", "Create Stickies Folder"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.defer(|cx| {
+                        if let Err(e) = sticky_store::ensure_sticky_folder(cx) { collection_error(e, cx); }
+                    }))))));
         }
 
         div()
@@ -638,6 +610,7 @@ impl Workspace {
                             .flex_col()
                             .gap(px(14.))
                             .child(seg)
+                            .child(self.tag_filter(crate::tags_view::TagFilterPage::Stickies, cx))
                             .child(quick_bar)
                             .child(sections),
                     )

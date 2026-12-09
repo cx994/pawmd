@@ -89,6 +89,12 @@ const ROW_H_MIN: f32 = 64.;
 pub const PAD: f32 = G.menu_pad;
 /// A row's height.
 pub const ROW_H: f32 = G.menu_row_h;
+const DESCRIPTION_PAD: f32 = 6.;
+
+/// Additional height of a menu row with a one-line description.
+pub fn described_extra() -> f32 {
+    (super::text::SM_LINE + super::text::XS_LINE + 2. * DESCRIPTION_PAD - super::geo().menu_row_h).max(0.)
+}
 /// A separator with its margin (my-1).
 pub const SEP_H: f32 = SEP_W + 2. * SEP_MY;
 const SEP_MY: f32 = 4.;
@@ -662,7 +668,7 @@ impl RenderOnce for MenuItem {
         let key = id.clone();
         let probe = lab.clone().and_then(crate::devtools::row_probe);
         under(base, |d| {
-            d.relative().children(probe).flex_none().when(!two_lines, |d| d.h(px(g.menu_row_h))).when(two_lines, |d| d.min_h(px(g.menu_row_h)).py(px(6.)))
+            d.relative().children(probe).flex_none().when(!two_lines, |d| d.h(px(g.menu_row_h))).when(two_lines, |d| d.min_h(px(g.menu_row_h)).py(px(DESCRIPTION_PAD)))
                 .mx(px(g.menu_pad)).px(px(g.menu_row_px)).flex().items_center().gap(px(g.menu_gap)).rounded(px(g.menu_row_r))
                 .text_size(px(g.text)).line_height(px(super::text::SM_LINE)).text_color(fg)
                 .when(off, |d| d.opacity(0.5)).when(!off, |d| d.cursor_default())

@@ -551,6 +551,11 @@ impl Workspace {
                     // A folder that is (or holds) a top-level folder of its own (workspaces.md 2.6): it leaves the sidebar too.
                     let dirs: Vec<std::path::PathBuf> = ids.iter().filter(|id| self.entries.iter().any(|e| e.id == **id && e.meta.folder.is_some())).filter_map(|id| self.store.folder_dir(Some(id))).collect();
                     match self.store.tops_within(&dirs).as_slice() {
+                        [] if ids.len() == 1 && self.view == crate::app::View::Stickies => {
+                            let doc = self.note_or(&ids[0]);
+                            if self.sticky_index().members.get(&doc) == Some(&crate::sticky_store::StickySource::Collected)
+                                && let Some(path) = self.store.file_path(&doc) { format!("{body}\n{}", path.display()) } else { body }
+                        }
                         [] => body,
                         [(_, name)] => format!("{} {}", crate::localized_format!("「{}」也是侧栏里的一个顶层文件夹，会一起从侧栏移除。", "“{}” is also a top-level folder in the sidebar and leaves it too.", name), body),
                         more => format!("{} {}", crate::localized_count!(more.len(), "其中有 {} 个也是侧栏里的顶层文件夹，会一起从侧栏移除。", "{} of them is also a top-level folder in the sidebar and leaves it too.", "{} of them are also top-level folders in the sidebar and leave it too.", more.len()), body),

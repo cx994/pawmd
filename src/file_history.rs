@@ -6,6 +6,8 @@ use std::collections::{HashMap, VecDeque};
 struct Record { token: u64, label: &'static str, changes: Vec<FileDelta>, entries: Vec<(Option<Entry>, Option<Entry>)>,
     /// Pages this step moved into another top-level folder: undone by moving them back (`Store::move_across`).
     across: Vec<Across>,
+    /// Explicit collection flags changed by this move, apart from folder membership.
+    stickies: Vec<StickyChange>,
     /// Top-level folders this step took off the sidebar with their folder (deleted through the one
     /// holding them): back on it when undone, off again when redone.
     tops: Vec<fdl_core::top_folders::TopFolderEntry>,
@@ -24,6 +26,19 @@ fn rows_only(c: &FileDelta) -> bool {
 /// A page (or folder) moved from top-level folder `from` to `to`, with its place in each as that library has it.
 #[derive(Clone)]
 struct Across { id: String, from: String, to: String, before: FileState, after: FileState }
+#[derive(Clone)]
+struct StickyChange { id: String, before: bool, after: bool }
+
+fn apply_sticky_history(writers: &mut [(String, u64, crate::store::Store)], changes: &[StickyChange], redo: bool) -> anyhow::Result<()> {
+    for change in changes {
+        // A cross-library move may have just changed the document's owner.
+        let (_, _, store) = writers.iter_mut().find(|(_, _, s)| s.has(&change.id))
+            .ok_or_else(|| anyhow::anyhow!("文档或文件夹不存在"))?;
+        store.set_sticky(&change.id, if redo { change.after } else { change.before })?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct FileHistory {
     undo: Vec<Record>, redo: Vec<Record>, next: u64,
@@ -45,7 +60,7 @@ impl Workspace {
         changes.iter().map(|c| {
             let entry = self.entries.iter().find(|e| e.id == c.id).cloned();
             let make = |state: &FileState| {
-                let mut e = entry.clone().unwrap_or_else(|| Entry { id: c.id.clone(), meta: Default::default(), title: String::new(), icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() });
+                let mut e = entry.clone().unwrap_or_else(|| Entry { id: c.id.clone(), meta: Default::default(), title: String::new(), icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() });
                 e.title = state.title.clone(); e.meta.folder = state.folder.then(|| state.title.clone());
                 e.meta.parent = state.parent.clone(); e.meta.order = state.order; e.meta.top_order = state.top_order;
                 e
@@ -125,10 +140,16 @@ impl Workspace {
         if changes.is_empty() { return 0; }
         self.file_history.next += 1;
         let token = self.file_history.next;
-        self.file_history.undo.push(Record { token, label, changes, entries, across: vec![], tops: vec![], places: Places::default() });
+        self.file_history.undo.push(Record { token, label, changes, entries, across: vec![], stickies: vec![], tops: vec![], places: Places::default() });
         if self.file_history.undo.len() > 100 { self.file_history.undo.remove(0); }
         self.file_history.redo.clear();
         token
+    }
+
+    pub(crate) fn remember_sticky_move(&mut self, token: u64, id: &str, before: bool, after: bool) {
+        let Some(record) = self.file_history.undo.iter_mut().find(|r| r.token == token) else { return };
+        if let Some(change) = record.stickies.iter_mut().find(|c| c.id == id) { change.after = after; }
+        else { record.stickies.push(StickyChange { id: id.to_string(), before, after }); }
     }
 
     /// A step that only places things (`Places`): undone and redone at once, without the libraries' file history.
@@ -136,7 +157,7 @@ impl Workspace {
         if places.pins.is_empty() && places.tops.is_none() { return; }
         self.file_history.next += 1;
         let token = self.file_history.next;
-        self.file_history.undo.push(Record { token, label, changes: vec![], entries: vec![], across: vec![], tops: vec![], places });
+        self.file_history.undo.push(Record { token, label, changes: vec![], entries: vec![], across: vec![], stickies: vec![], tops: vec![], places });
         if self.file_history.undo.len() > 100 { self.file_history.undo.remove(0); }
         self.file_history.redo.clear();
     }
@@ -272,8 +293,15 @@ impl Workspace {
             let Some(k) = self.store.top_of(&c.id).or_else(|| self.store.trash_top(&c.id)).or_else(|| first.clone()) else { continue };
             match groups.iter_mut().find(|g| g.0 == k) { Some(g) => g.1.push(c.clone()), None => groups.push((k, vec![c.clone()])) }
         }
+        for change in &record.stickies {
+            if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == change.id) {
+                e.meta.sticky = if redo { change.after } else { change.before };
+            }
+        }
         let across = record.across.clone();
-        let mut keys: Vec<String> = groups.iter().map(|g| g.0.clone()).chain(across.iter().flat_map(|a| [a.from.clone(), a.to.clone()])).collect();
+        let stickies = record.stickies.clone();
+        let mut keys: Vec<String> = groups.iter().map(|g| g.0.clone()).chain(across.iter().flat_map(|a| [a.from.clone(), a.to.clone()]))
+            .chain(stickies.iter().filter_map(|c| self.store.top_of(&c.id))).collect();
         keys.dedup();
         let keys: Vec<String> = keys.iter().enumerate().filter(|(i, k)| !keys[..*i].contains(k)).map(|(_, k)| k.clone()).collect();
         let writers = self.store.writers(&keys);
@@ -292,6 +320,7 @@ impl Workspace {
             if redo { for a in &across { result = result.and_then(|_| cross(&mut ws, a)); } }
             for (k, changes) in &groups { let i = at(&ws, k); result = result.and_then(|_| ws[i].2.apply_file_history(changes, redo)); }
             if !redo { for a in across.iter().rev() { result = result.and_then(|_| cross(&mut ws, a)); } }
+            result = result.and_then(|_| apply_sticky_history(&mut ws, &stickies, redo));
             let lists: Vec<(String, u64, crate::store::Store, Vec<Entry>)> = ws.into_iter().map(|(k, n, mut w)| { let e = w.list(); (k, n, w, e) }).collect();
             (result, lists)
         });
@@ -335,6 +364,10 @@ impl Workspace {
                         w.show_toast_kind(crate::ui::ToastKind::Error, &e.to_string(), cx);
                     }
                 }
+                if !record.stickies.is_empty() {
+                    w.sync_peers(cx, &w.entries, None);
+                    cx.defer(crate::sticky_note::refresh);
+                }
                 w.sort();
                 w.run_file_history(window, cx); cx.notify();
             });
@@ -352,13 +385,39 @@ mod tests {
     // (`test` here is GPUI's, through the glob)
     use super::*;
 
+    #[core::prelude::v1::test]
+    fn undo_redo_restores_sticky_metadata_with_the_move() {
+        let dir = fdl_core::vfs::temp_dir().join(format!("pawmd-sticky-history-{}", fdl_core::vfs::process_id()));
+        let mut store = crate::store::Store::open_library(dir.clone()).unwrap();
+        let folder = store.create_folder("Stickies", None).unwrap();
+        store.set_sticky(&folder, true).unwrap();
+        let note = store.create_markdown_in(&Default::default(), "", Some(&folder)).unwrap();
+        let journal = store.track_file_changes();
+        store.set_parent(&note, None).unwrap();
+        let before = store.replace_sticky(&note, true).unwrap();
+        assert!(!before);
+        let changes = journal.take();
+        let stickies = [StickyChange { id: note.clone(), before, after: true }];
+        let mut writers = [(String::new(), 0, store)];
+        for redo in [false, true] {
+            writers[0].2.apply_file_history(&changes, redo).unwrap();
+            apply_sticky_history(&mut writers, &stickies, redo).unwrap();
+            let entries = writers[0].2.list();
+            let entry = entries.iter().find(|e| e.id == note).unwrap();
+            assert_eq!(entry.meta.parent.as_deref(), if redo { None } else { Some(folder.as_str()) });
+            assert_eq!(entry.meta.sticky, redo);
+        }
+        drop(writers);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The report (2026-11-27): 创建副本 of a 数据库 on a folder's page, the copy opened and a cell edited,
     /// ⌘Z undid the 创建副本. Whatever the folders did last, the document's keys keep its ⌘Z, its own
     /// history spent or not; back in the sidebar or a folder's page, ⌘Z is the folders' again.
     #[core::prelude::v1::test]
     fn the_folders_undo_only_without_the_document() {
         let mut h = FileHistory::default();
-        h.undo.push(Record { token: 1, label: "创建副本", changes: vec![], entries: vec![], across: vec![], tops: vec![], places: Places::default() });
+        h.undo.push(Record { token: 1, label: "创建副本", changes: vec![], entries: vec![], across: vec![], stickies: vec![], tops: vec![], places: Places::default() });
         let mut table = fdl_core::table::Doc::new(fdl_core::table::Base::blank_seeded(0, 2));
         let (t, f) = (table.base.tables[0].id, table.base.tables[0].fields[0].id);
         let r = table.base.tables[0].records[0].id;

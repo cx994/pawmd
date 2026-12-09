@@ -116,6 +116,8 @@ pub static PROPS: LazyLock<Vec<Prop>> = LazyLock::new(|| {
         p("a", "color", "a.color", Color, Tok("link"), Tok("link")),
         p("a", "text-decoration", "a.underline", Underline, B(false), B(false)),
         p("a", "text-decoration-color", "a.underline-color", Color, Inherit, Inherit),
+        p("tag", "color", "tag.color", Color, Inherit, Inherit),
+        p("tag", "background-color", "tag.background", Color, Inherit, Inherit),
         p("a:hover", "color", "a.hover", Color, Tok("link_hover"), Tok("link_hover")),
         p("code", "color", "code.color", Color, Inherit, Inherit),
         p("code", "background-color", "code.bg", Color, Tok("code_chip"), Like("bg_overlay")),

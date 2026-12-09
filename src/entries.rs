@@ -41,7 +41,7 @@ impl<'a> IntoIterator for &'a Entries {
 mod tests {
     use super::*;
 
-    fn entry(id: &str) -> Entry { Entry { id: id.into(), meta: Default::default(), title: String::new(), icon: None, body: "".into(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() } }
+    fn entry(id: &str) -> Entry { Entry { id: id.into(), meta: Default::default(), title: String::new(), icon: None, body: "".into(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() } }
 
     #[test]
     fn every_change_moves_the_generation() {

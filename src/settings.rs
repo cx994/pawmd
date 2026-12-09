@@ -1988,7 +1988,7 @@ impl Workspace {
                     ).into_any_element(),
                     row(
                         tr("独立桌面便签与收纳目录", "Desktop Stickies & Folder"),
-                        desc(tr("所有新建便签统一保存在「便签/」目录，可在侧边栏「便签」页自由勾选哪些文档以独立浮窗贴到桌面。", "New sticky notes live in the Sticky Notes/ folder. Pick which notes float on your desktop from the sidebar Stickies view.")),
+                        desc(tr("新建的便签存放在「便签/」。其他文件夹里的笔记可以通过「加入便签」收录，文件位置不变。", "New stickies live in the Sticky Notes/ folder. Add notes from other folders to Stickies without moving their files.")),
                         div().flex().items_center().gap(px(8.))
                             .child(
                                 crate::design::Button::outline("pref-stickies-mgr")
@@ -2494,6 +2494,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "文档信息" => "Document information",
         "快捷键" => "Keyboard shortcuts",
         "最近浏览" => "Recently viewed",
+        "在结果中搜索" => "Search within results",
+        "查找标签" => "Find a tag",
         "所有文档" => "All documents",
         "按名称" => "By name",
         "上次浏览" => "Last viewed",

@@ -47,6 +47,10 @@ impl Editor {
         self.core.break_coalescing();
         self.menu = None;
         self.slash = None;
+        self.tag_pick = None;
+        self.tag_hover = false;
+        self.tag_click = None;
+        self.tag_click_task = None;
         self.marked = None;
         self.hover = None;
         self.img.hover = None;

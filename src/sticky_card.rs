@@ -5,11 +5,12 @@ use crate::settings::tr;
 use crate::sticky_content::{self, StickyNoteBody};
 use crate::sticky_store::{self, MAX_CARD_H, MAX_CARD_W, MIN_CARD_H, MIN_CARD_W};
 use crate::ui::{TipExt, TitleBarExt};
-use gpui::*;
+use gpui::{prelude::FluentBuilder, *};
 use std::time::Duration;
 
 pub struct StickyCardView {
     doc_id: String,
+    source: Option<String>,
     body: Entity<StickyNoteBody>,
     focus: FocusHandle,
     menu: bool,
@@ -49,7 +50,8 @@ impl StickyCardView {
             if window.is_window_active() && window.focused(cx).is_none() { v.focus.focus(window, cx); }
             else if !window.is_window_active() && v.menu { v.menu = false; cx.notify(); }
         });
-        Self { doc_id, body, focus, menu: false, resize: None,
+        let source = sticky_store::collected_label(&doc_id, cx);
+        Self { doc_id, source, body, focus, menu: false, resize: None,
             programmatic_until: Some(web_time::Instant::now() + Duration::from_millis(240)),
             save: None, _subs: vec![bounds, activation] }
     }
@@ -80,7 +82,8 @@ impl StickyCardView {
         });
     }
 
-    pub fn invalidate(&self, cx: &mut Context<Self>) {
+    pub fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.source = sticky_store::collected_label(&self.doc_id, cx);
         self.body.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -102,6 +105,7 @@ impl Render for StickyCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = sticky_content::card(&self.doc_id, cx).map_or_else(|| tr("便签", "Sticky").into(), |c| c.title.clone());
         let (opacity, top) = sticky_store::with_state(cx, |s| s.get_pinned(&self.doc_id).map_or((94, true), |p| (p.opacity, p.on_top)));
+        let source = self.source.clone();
         let more = self.menu.then(|| {
             let displays = on_top::list_displays(cx);
             let current_display = on_top::window_anchor_on_display(window, cx).map(|(d, _)| d.id());
@@ -133,7 +137,26 @@ impl Render for StickyCardView {
                         })));
                 }
             }
-            menu
+            menu.child(MenuSeparator::new())
+                .child(MenuItem::new("card-open-main").label(tr("在主窗打开", "Open in main window"))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.menu = false;
+                        let id = v.doc_id.clone();
+                        cx.defer(move |cx| crate::reminder_service::jump_to_item(id, String::new(), cx));
+                        cx.notify();
+                    })))
+                .child(MenuItem::new("card-menu-fold").label(tr("收回胶囊", "Dock in capsule"))
+                    .on_click(cx.listener(|v, _, w, cx| v.fold(w, cx))))
+                .child(MenuItem::new("card-menu-unpin").label(tr("取消贴到桌面", "Unpin from Desktop"))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let id = v.doc_id.clone();
+                        cx.defer(move |cx| crate::sticky_note::unpin_from_desktop(&id, cx));
+                    })))
+                .when(source.is_some(), |m| m.child(MenuItem::new("card-remove-sticky").label(tr("移出便签", "Remove from Stickies"))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let id = v.doc_id.clone();
+                        cx.defer(move |cx| sticky_store::change_collection(vec![id], false, cx));
+                    }))))
         });
         let (accent, _) = crate::sticky_note::sticky_accent(&self.doc_id, crate::theme::dark());
         let (surface_bg, surface_rim) = crate::sticky_note::surface_chrome(opacity);
@@ -172,6 +195,7 @@ impl Render for StickyCardView {
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| { v.resize = None; }))
             .child(div().h(px(40.)).flex_none().flex().items_center().px(px(6.)).gap(px(4.)).border_b_1().border_color(color::border())
                 .child(drag_title)
+                .children(source.map(|path| div().max_w(px(100.)).overflow_hidden().child(crate::design::Badge::chip(path, 2))))
                 .child(Button::ghost("card-more").sized(ButtonSize::Xs).icon("ellipsis").on_click(cx.listener(|v, _, _, cx| { v.menu = !v.menu; cx.notify(); })))
                 .child(Button::ghost("card-fold").sized(ButtonSize::Xs).icon("minus").tip(tr("收回胶囊", "Fold into capsule"), None)
                     .on_click(cx.listener(|v, _, window, cx| v.fold(window, cx))))

@@ -271,6 +271,11 @@ a {
   text-decoration-color: inherit;
 }
 
+tag {
+  color: inherit;
+  background-color: inherit;
+}
+
 a:hover {
   color: var(--text-accent-hover);
 }

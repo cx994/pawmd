@@ -40,6 +40,7 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         },
         has_text,
         time_chip,
+        None,
         tap(cx, |g, _, _| g.flip(("qc-mode", 0))),
         tap(cx, |g, _, _| { g.on.insert(("qc-no-time", 0)); }),
         cx.listener(|g, _, _, cx| {
@@ -125,7 +126,8 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         "今日灵感便签".into(),
         vec!["确认待办反馈与撤销链路".into(), "核对组件库浅色/深色对比".into()],
         true,
-        None,
+        Some("项目 / 备忘".into()),
+        true,
         Some((1, 3)),
         card_pinned.then_some(SlotState::OnDesktop),
         card_pinned,
@@ -150,5 +152,7 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .child(group("贴边胶囊 · 展开态（圆角队列）", pills))
         .child(group("强提醒弹窗行（Tab 可达推迟与定位）", div().child(alert_preview)))
         .child(group("待办聚合行（焦点/悬停显现操作）", div().child(todo_preview)))
+        .child(group("便签夹内的收录开关", div().w(px(224.)).child(crate::design::Popover::new("g-sticky-menu").menu()
+            .child(crate::design::MenuItem::new("g-sticky-locked").label("加入便签").icon("sticky-note").description("位于便签夹").checked(true).disabled(true)))))
         .child(group("便签管理卡片（统一 SlotState 图标与标签）", card_preview))
 }

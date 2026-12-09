@@ -195,7 +195,15 @@ pub fn badges(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
             .on_click(tap(cx, move |g, _, cx| { g.rows.get_mut("chips").unwrap().retain(|&c| c != i); g.say("去掉了一个筛选条件", cx); })));
     }
     if g.rows["chips"].is_empty() { chips = chips.child(ghost_btn("cx-reset", "undo", "恢复").on_click(tap(cx, |g, _, _| { g.rows.insert("chips", vec![0, 1, 2]); }))); }
-    let live = row().child(item("Badge · 选项颜色（点一下换成深一档）", tags)).child(item("Badge · 可删除（点一下去掉）", chips));
+    let chosen = ["工作", "工作/季度计划"][g.at(("hashtag", 0)).min(1)];
+    let live = row().child(item("Badge · 选项颜色（点一下换成深一档）", tags)).child(item("Badge · 可删除（点一下去掉）", chips))
+        .child(item("正文标签与补全", div().flex().flex_col().items_start().gap(px(8.))
+            .child(crate::tags_view::tag_chip("gallery-hashtag", chosen, false).on_click(tap(cx, |g, _, _| g.open = Some(("hashtag", 0)))))
+            .when(g.open == Some(("hashtag", 0)), |d| d.child(Popover::new("gallery-hashtag-popover").menu().w(px(crate::design::menu_w::SM))
+                .children(["工作", "工作/季度计划"].into_iter().enumerate().map(|(i, tag)| MenuItem::new(("gallery-hashtag-pick", i))
+                    .icon("ft-number").label(format!("#{tag}")).shortcut([12, 4][i].to_string())
+                    .on_click(tap(cx, move |g, _, _| { g.pick.insert(("hashtag", 0), i); g.open = None; }))))))));
+
     let still = row()
         .child(item("Badge · secondary / default / outline / destructive", div().flex().gap(px(8.)).child(Badge::new("草稿")).child(Badge::primary("新")).child(Badge::outline("只读")).child(Badge::destructive("过期"))))
         .child(item("关联 / 人员", div().flex().gap(px(8.)).child(link_chip("Objectivity")).child(person("Okafor", 0)).child(person("Lin", 4))))

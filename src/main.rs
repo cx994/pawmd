@@ -20,6 +20,8 @@ mod reminder_service;
 mod reminder_alert;
 mod todos_view;
 mod stickies_view;
+mod tags_index;
+mod tags_view;
 mod capsule_scheduler;
 mod sticky_store;
 mod sticky_card;

@@ -1972,6 +1972,13 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_tags_keep_markdown_bytes() {
+        let text = "#tag #a/b #项目\n\n# 计划 #q4\n";
+        let doc = super::parse_file(text, "Tags", None);
+        assert_eq!(super::write_file(&doc, "", None).as_bytes(), text.as_bytes());
+    }
+
     /// What a page holds, as typed: an empty paragraph, a row of them, one of
     /// only spaces, spaces at the start, in the middle and at the end, a line
     /// break (and a blank line) inside a paragraph.

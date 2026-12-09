@@ -49,6 +49,96 @@ fn script(lib: &Path, code: &str, extra: &[&str]) -> Output {
 /// A ref's position, without its fingerprint.
 fn at(r: &serde_json::Value) -> String { r.as_str().unwrap().split('~').next().unwrap().to_string() }
 
+#[test]
+fn tag_catalog_search_and_script_agree() {
+    let lib = library(&[("One", "#Work/Q4 #work/q4 budget #项目"), ("Two", "#work #ops budget"), ("Three", "#work/Q4 `#ops`")]);
+    std::fs::create_dir(lib.join("Archive")).unwrap();
+    std::fs::write(lib.join("Archive/Four.md"), "---\ntags: [project, Work/Q4]\n---\n\nbudget #Status\n").unwrap();
+    let tree = json(&lib, &["tags", "--tree", "--min", "3"]);
+    assert_eq!(tree, serde_json::json!([{"tag":"work","docs":4,"children":[{"tag":"Work/Q4","docs":3,"children":[]}]}]));
+    let scoped = json(&lib, &["tags", "--in", "Archive"]);
+    assert_eq!(scoped.as_array().unwrap().len(), 4);
+    assert_eq!(json(&lib, &["tagged", "work", "ops"])[0]["title"], "Two");
+    assert_eq!(json(&lib, &["tagged", "PROJECT", "项目", "--any", "--limit", "1"]).as_array().unwrap().len(), 1);
+    assert_eq!(json(&lib, &["tagged", "work", "--in", "Archive"])[0]["title"], "Four");
+    assert_eq!(json(&lib, &["find", "#work budget", "--tag", "project", "--tag", "STATUS"])["total"], 1);
+    assert_eq!(json(&lib, &["find", "#work/q4"])["total"], 3);
+    assert!(!quiet(&lib, &["tagged", "123"]).status.success());
+    let result = script(&lib, "if (lib.tags({min: 3}).length !== 2 || lib.tagged('Work/Q4').length !== 3 || lib.find('budget', {tags: ['项目']}).total !== 1) throw Error('tags')", &[]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn find_accepts_repeatable_single_tag_options_with_or_without_words() {
+    let lib = library(&[("Plan", "budget planning #work #q4"), ("Costs", "budget #work"),
+        ("Personal", "budget #q4"), ("Tagged planning", "#work #planning")]);
+    std::fs::create_dir(lib.join("Archive")).unwrap();
+    std::fs::write(lib.join("Archive/Old.md"), "old notes #work\n").unwrap();
+    assert_eq!(json(&lib, &["find", "--tag", "work"])["total"], 4);
+    assert_eq!(json(&lib, &["find", "--tag", "work", "--tag", "q4"])["results"][0]["title"], "Plan");
+    let scoped = json(&lib, &["find", "--tag", "work", "--in", "Archive"]);
+    assert_eq!(scoped["total"], 1);
+    assert_eq!(scoped["results"][0]["title"], "Old");
+    assert_eq!(json(&lib, &["find", "budget", "--tag", "work"])["total"], 2);
+    let words = json(&lib, &["find", "--tag", "work", "planning"]);
+    assert_eq!(words, json(&lib, &["find", "planning", "--tag", "work"]));
+    assert_eq!(words["total"], 2); // The word also appears in the other note's title.
+    assert!(!quiet(&lib, &["find", "--tag", "--in", "Archive"]).status.success());
+    assert!(!quiet(&lib, &["find"]).status.success());
+}
+
+#[test]
+fn find_by_tag_centers_the_excerpt_on_the_first_body_match() {
+    let body = format!("`#work` {} #work/q4 first {} #work second\n\n```txt\n#work\n```\n", "开头".repeat(90), "后续".repeat(90));
+    let lib = library(&[("Long", &body)]);
+    let result = json(&lib, &["find", "--tag", "work"]);
+    let hits = result["results"][0]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let excerpt = hits[0]["text"].as_str().unwrap();
+    assert!(excerpt.starts_with('…') && excerpt.contains("#work/q4 first") && !excerpt.contains("second"), "{excerpt}");
+}
+
+#[test]
+fn sticky_commands_keep_membership_separate_from_file_location() {
+    let lib = library(&[("Outside", "Keep this file."), ("Sibling", "Another file.")]);
+    assert_eq!(json(&lib, &["stickies"]), serde_json::json!([]));
+    let body_before = std::fs::read(lib.join("Outside.xml")).unwrap();
+    ok(&lib, &["sticky", "add", "Outside", "Sibling"]);
+    assert_eq!(json(&lib, &["stickies", "--source", "collected"]).as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read(lib.join("Outside.xml")).unwrap(), body_before);
+    ok(&lib, &["sticky", "new", "Project", "--md", "First line"]);
+    ok(&lib, &["sticky", "append", "Second line", "--to", "Project"]);
+    ok(&lib, &["sticky", "append", "Capture one"]);
+    ok(&lib, &["sticky", "append", "Capture two"]);
+    assert!(ok(&lib, &["read", "Project"]).contains("Second line"));
+    let capture = ok(&lib, &["read", "Quick Sticky"]);
+    assert!(capture.contains("Capture one") && capture.contains("Capture two"));
+    assert!(!quiet(&lib, &["sticky", "remove", "Project"]).status.success());
+    assert_eq!(json(&lib, &["stickies", "--source", "folder"]).as_array().unwrap().len(), 2);
+    let aborted = script(&lib, r#"lib.sticky('Outside', false); throw Error('abort');"#, &[]);
+    assert!(!aborted.status.success());
+    let result = script(&lib, r#"lib.sticky('Outside', false); if (lib.stickies('collected').length !== 1) throw Error('staged list');"#, &[]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    ok(&lib, &["sticky", "remove", "Sibling"]);
+    assert!(lib.join("Outside.xml").is_file());
+    assert_eq!(json(&lib, &["stickies", "--source", "collected"]), serde_json::json!([]));
+}
+
+#[test]
+fn sticky_appends_in_one_script_share_the_staged_capture() {
+    for existing_folder in [false, true] {
+        let lib = library(&[]);
+        if existing_folder { ok(&lib, &["sticky", "new", "Other"]); }
+        let result = script(&lib, r#"lib.call('sticky_append', { text: 'first capture' });
+            lib.call('sticky_append', { text: 'second capture' });"#, &[]);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let notes = json(&lib, &["stickies", "--source", "folder"]);
+        assert_eq!(notes.as_array().unwrap().len(), if existing_folder { 2 } else { 1 });
+        let body = ok(&lib, &["read", "Quick Sticky"]);
+        assert!(body.contains("first capture") && body.contains("second capture"));
+    }
+}
+
 const PLAN: &str = "# Goals\nShip the CLI.\n\n## Tasks\n- [ ] write the guide\n- [x] parse arguments\n- [ ] measure agents\n\n# Notes\nNothing yet.";
 
 #[test]

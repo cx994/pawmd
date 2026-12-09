@@ -31,6 +31,7 @@ pub enum EditorEvent {
     Catalogue(bool),
     /// A 子页面列表 item or an @文档 link was clicked.
     OpenDoc(String),
+    OpenTag(String),
     OpenRelative(String),
     /// An attachment PawMD edits itself (`local_files::opens_here`): in a window of its own.
     OpenFile(std::path::PathBuf),
@@ -195,6 +196,15 @@ pub struct Editor {
     pub mention_scroll: ScrollHandle,
     pub links: super::links::Links,
     pub mention: Option<super::links::Mention>,
+    pub(super) tag_index: std::rc::Rc<crate::tags_index::TagIndex>,
+    pub(super) tag_current: String,
+    pub(super) doc_tags: Vec<(String, String)>,
+    pub(super) tag_ranges: super::tags::TagRanges,
+    pub(super) tag_pick: Option<super::tags::TagPick>,
+    pub(super) tag_scroll: ScrollHandle,
+    pub(super) tag_hover: bool,
+    pub(super) tag_click: Option<(String, Point<Pixels>)>,
+    pub(super) tag_click_task: Option<Task<()>>,
     /// Window origin of the editor (last frame); overlays are placed relative
     /// to it.
     pub content_origin: Rc<Cell<Point<Pixels>>>,
@@ -507,6 +517,15 @@ impl Editor {
             mention_scroll: ScrollHandle::new(),
             links: Default::default(),
             mention: None,
+            tag_index: Default::default(),
+            tag_current: String::new(),
+            doc_tags: vec![],
+            tag_ranges: Default::default(),
+            tag_pick: None,
+            tag_scroll: ScrollHandle::new(),
+            tag_hover: false,
+            tag_click: None,
+            tag_click_task: None,
             content_origin: Rc::new(Cell::new(Point::default())),
             probes: RefCell::new(vec![]),
             marked: None,
@@ -706,6 +725,10 @@ impl Editor {
         if self.core.block(at).is_some_and(|b| b.folded && matches!(b.kind, crate::model::BlockKind::Code { .. })) { self.core.select_block(at); }
         self.core.break_coalescing();
         self.marked = None;
+        self.tag_pick = None;
+        self.tag_hover = false;
+        self.tag_click = None;
+        self.tag_click_task = None;
         self.menu = None;
         self.slash = None;
         self.cat_generation = None;
@@ -747,6 +770,7 @@ impl Editor {
         }
         self.sync_slash();
         self.sync_mention();
+        self.sync_tag();
         self.autoscroll = reveal;
         if !reveal && matches!(self.reveal, Some((super::render::Reveal::Caret, _))) {
             self.reveal = None;
@@ -940,6 +964,13 @@ impl Editor {
 
     /// Keys while the slash menu or the "+" panel is open. Returns true when consumed.
     fn list_menu_key(&mut self, key: ListKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.tag_pick.is_some() && self.marked.is_none() {
+            match key {
+                ListKey::Up | ListKey::Down => { self.step_tag(matches!(key, ListKey::Up), cx); return true; }
+                ListKey::Enter => return self.accept_tag(window, cx),
+                ListKey::Left | ListKey::Right | ListKey::Close | ListKey::CloseAndPass => { self.tag_pick = None; }
+            }
+        }
         if self.mention.is_some() {
             return match key {
                 ListKey::Up | ListKey::Down => self.mention_key(Some(matches!(key, ListKey::Up)), false, false, window, cx),
@@ -2084,9 +2115,7 @@ impl Editor {
     }
 
     fn on_tab(&mut self, _: &k::Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard(window, cx) {
-            return;
-        }
+        if !self.guard(window, cx) || self.accept_tag(window, cx) { return; }
         if !self.core.in_block_mode() && self.core.is_code(self.core.sel.head.block) {
             self.core.insert_text("    ");
         } else if self.core.in_block_mode() || !self.core.cell_step(true) {
@@ -2133,6 +2162,7 @@ impl Editor {
         if self.cropping() {
             return self.cancel_crop(cx);
         }
+        if self.tag_pick.take().is_some() { return cx.notify(); }
         if self.mention.is_some() {
             self.mention = None;
         } else if self.slash.is_some() || self.menu.is_some() {
@@ -2760,6 +2790,9 @@ impl Editor {
 
     pub fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.tag_pick = None;
+        self.tag_click = None;
+        self.tag_click_task = None;
         let was = self.core.sel.is_collapsed().then_some(self.core.sel.head);
         self.touch.menu = false;
         self.touch_down(ev, window, cx);
@@ -2810,9 +2843,12 @@ impl Editor {
             window.prevent_default();
             return self.open_equation_editor(Pos::new(pos.block, ix), window, cx);
         }
-        // A plain click opens a link (the caret still lands).
-        if ev.click_count == 1 && !ev.modifiers.shift && self.link_under(ev.position).is_some() {
-            self.link_press(pos);
+        // A plain click opens a link or tag on release (the caret still lands).
+        if ev.click_count == 1 && !ev.modifiers.shift {
+            if self.read_only || crate::shortcuts::secondary(&ev.modifiers) {
+                self.tag_click = self.tag_at(ev.position).map(|tag| (tag, ev.position));
+            }
+            if self.tag_click.is_none() && self.link_under(ev.position).is_some() { self.link_press(pos); }
         }
         self.core.clear_block_sel();
         self.goal_x = None;
@@ -2858,6 +2894,9 @@ impl Editor {
         self.menu = None;
         self.menu_hovered = false;
         self.slash = None;
+        self.tag_pick = None;
+        self.tag_click = None;
+        self.tag_click_task = None;
         self.marked = None;
         self.hide_link_card(cx);
         if self.read_only {
@@ -2957,6 +2996,16 @@ impl Editor {
     }
 
     pub fn drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        self.extend_drag(p, cx);
+        if let Some((_, from)) = self.tag_click {
+            let d = p - from;
+            if !self.core.sel.is_collapsed() || f32::from(d.x).hypot(f32::from(d.y)) > 4. {
+                self.tag_click = None;
+            }
+        }
+    }
+
+    fn extend_drag(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
         self.drag_at = Some(p);
         if self.marquee.is_some() {
             return self.marquee_to(p, cx);
@@ -3045,10 +3094,10 @@ impl Editor {
     /// Mouse-up (or a move without the button) ends a text drag. Events can
     /// arrive before the frame that registers the window-level drag listeners,
     /// so the element-level handlers call this too.
-    pub fn end_drag(&mut self, p: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+    pub fn end_drag(&mut self, p: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging {
             if let Some(p) = p {
-                self.drag_to(p, cx);
+                self.extend_drag(p, cx);
                 self.link_release(cx);
             }
             self.link_ui.click = None;
@@ -3059,6 +3108,14 @@ impl Editor {
             self.drag_active = None;
             self.vim_after_pointer();
             cx.notify();
+        }
+        if let Some((tag, from)) = self.tag_click.take()
+            && self.core.sel.is_collapsed()
+            && p.is_some_and(|p| {
+                let d = p - from;
+                f32::from(d.x).hypot(f32::from(d.y)) <= 4. && self.tag_at(p).as_deref() == Some(&tag)
+            }) {
+            self.finish_tag_click(tag, window, cx);
         }
     }
 
@@ -3094,7 +3151,7 @@ impl Editor {
         if self.dragging {
             match ev.pressed_button {
                 Some(MouseButton::Left) => self.drag_to(ev.position, cx),
-                _ => self.end_drag(None, cx),
+                _ => self.end_drag(None, window, cx),
             }
         }
         let p = ev.position;
@@ -3106,6 +3163,7 @@ impl Editor {
         if matches!(self.menu, Some(Menu::CalloutColor { .. })) {
             return;
         }
+        self.update_tag_hover(ev.pressed_button.is_none() && (self.read_only || crate::shortcuts::secondary(&ev.modifiers)), p, cx);
         if self.read_only {
             return;
         }
@@ -3265,6 +3323,9 @@ impl Editor {
         if s == "\n" {
             return;
         }
+        // Space remains normal input even when the query is empty: the
+        // Markdown shortcut below owns a line-leading "# ".
+        if s == " " { self.tag_pick = None; }
         self.core.insert_text(&s);
         self.vim.note_inserted_text(&s);
         if crate::settings::prefs().cjk_spacing { self.core.space_typed(s.len()); }
@@ -3274,7 +3335,9 @@ impl Editor {
             self.core.markdown_divider();
         }
         self.core.markdown_inline_shortcut();
-        if s == "/" || s == "、" {
+        if matches!(s.as_str(), "#" | "＃") {
+            self.maybe_open_tag(s.len());
+        } else if (s == "/" || s == "、") && self.tag_pick.is_none() {
             self.maybe_open_slash(s.len());
         } else if let Some(c) = s.chars().last().filter(|c| matches!(c, '@' | '＠')) {
             self.maybe_open_mention(c.len_utf8());
@@ -3378,8 +3441,9 @@ impl EntityInputHandler for Editor {
         Some(to16(&t.text, r.start)..to16(&t.text, r.end))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        if self.tag_pick.is_some() { self.sync_tag(); cx.notify(); }
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {

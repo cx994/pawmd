@@ -42,7 +42,7 @@ impl Drop for FileTaskGuard {
 /// With two or more top-level folders, each shows as a row at the top of the sidebar's
 /// tree, its own top level inside it; this is that row's id. Only the
 /// window sees these rows: a library is handed its own top level (`None`).
-const TOP_ROW: &str = "top:";
+use fdl_core::stickies::TOP_ROW;
 pub fn top_row(key: &str) -> String { format!("{TOP_ROW}{key}") }
 /// The top-level folder whose row `id` is.
 pub fn top_of_row(id: &str) -> Option<&str> { id.strip_prefix(TOP_ROW) }
@@ -378,7 +378,7 @@ impl SharedStore {
         // a top-level folder gone from the disk has no row (`check_presence`)
         for (i, (key, name, _, _)) in self.shown_tops().into_iter().enumerate() {
             let meta = Meta { folder: Some(name.clone()), top_order: Some(i as u64 + 1), ..Default::default() };
-            entries.push(Entry { id: top_row(&key), meta, title: name, icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: key });
+            entries.push(Entry { id: top_row(&key), meta, title: name, icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: key });
         }
         entries
     }
@@ -620,6 +620,7 @@ impl SharedStore {
         if stray || parent.is_some_and(|p| self.top_of(p) != self.top_of(id)) { anyhow::bail!("{}", crate::settings::tr("暂不支持在文件夹之间移动", "Moving between folders isn't supported yet")); }
         Ok(())
     }
+    pub fn set_sticky(&self, id: &str, on: bool) -> Result<()> { self.on_res(id, |s| s.set_sticky(id, on)) }
     /// `Store::set_pin`: 置顶 at a place of its own (`fdl_core::pins`), or off.
     pub fn set_pin(&mut self, id: &str, pin: Option<Option<String>>) -> Result<()> { self.on_res(id, |s| s.set_pin(id, pin)) }
     pub fn is_markdown(&self, id: &str) -> bool { self.on(id, |s| s.is_markdown(id)).unwrap_or(false) }

@@ -47,6 +47,7 @@ Themes with `--theme-base: feishu` use Feishu block rendering. The base only sup
 | `h1`–`h9` | `font-family` `font-size` `line-height` `font-weight` `color` `margin-top` `margin-bottom` | Heading levels | ✓ |
 | `strong` (`b`) | `font-weight` `color` | Bold text | ✓ |
 | `em` (`i`) | `color` | Italic text. Inside bold text, the `strong` color applies. | ✓ |
+| `tag` | `color` `background-color` | Inline hashtag text and fill. The fill does not add width or affect wrapping. | ✓ |
 | `a` | `color` `text-decoration` (`underline` / `none`) `text-decoration-color` | Links. With `underline`, the line is always visible. | ✓ |
 | `a:hover` | `color` | Hovered link | ✓ |
 | `code` | `color` `background-color` `border-color` `border-radius` `padding-left` | Inline code. `padding-left` widens the background on both sides without moving the text. | ✓ |

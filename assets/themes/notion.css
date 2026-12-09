@@ -269,6 +269,11 @@ a {
   text-decoration-color: rgba(55, 53, 47, 0.4);
 }
 
+tag {
+  color: inherit;
+  background-color: inherit;
+}
+
 a:hover {
   color: var(--notion-blue);
 }

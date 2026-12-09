@@ -80,6 +80,7 @@ struct AttentionCache {
 
 pub struct TodosState {
     pub filter: TodoFilter,
+    pub(crate) tags: crate::tags_view::TagFilter,
     pub input: Entity<TextField>,
     pub scroll: ScrollHandle,
     attention_cache: AttentionCache,
@@ -104,7 +105,7 @@ impl TodosState {
                 }
             }
         });
-        Self { filter: TodoFilter::Today, input, scroll: ScrollHandle::new(), attention_cache: AttentionCache::default(), _sub: sub }
+        Self { filter: TodoFilter::Today, tags: crate::tags_view::TagFilter::new(crate::tags_view::TagFilterPage::Todos, cx), input, scroll: ScrollHandle::new(), attention_cache: AttentionCache::default(), _sub: sub }
     }
 }
 
@@ -325,9 +326,11 @@ impl Workspace {
         });
         let all = reminder_service::all_items_with_live(live, cx);
         let filter = self.todos.filter;
+        let tags = self.tag_index();
         let (mut today_n, mut upcoming_n, mut all_n, mut done_n) = (0usize, 0usize, 0usize, 0usize);
         let mut list = Vec::new();
         for it in all {
+            if self.todos.tags.selected.as_deref().is_some_and(|k| !tags.has(k, &it.doc_id)) { continue; }
             if it.done {
                 if it.is_todo {
                     done_n += 1;
@@ -495,6 +498,7 @@ impl Workspace {
             .flex_col()
             .gap(px(16.))
             .child(seg)
+            .child(self.tag_filter(crate::tags_view::TagFilterPage::Todos, cx))
             .child(quick_bar)
             .child(rows);
 

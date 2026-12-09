@@ -26,11 +26,26 @@ fn size(n: u64) -> String { if n >= 1000 { format!("{:.1}k", n as f64 / 1000.) }
 
 fn cell(v: &Value, k: &str) -> String { s(v, k).replace('|', "\\|").replace('\n', " ") }
 
+fn tag_lines(v: &Value, depth: usize, out: &mut String) {
+    for row in v.as_array().into_iter().flatten() {
+        *out += &format!("{}#{}  {}\n", "  ".repeat(depth), s(row, "tag"), row["docs"]);
+        tag_lines(&row["children"], depth + 1, out);
+    }
+}
+
 /// Compact text for people and agents alike; `--json` has every field.
 /// Paths start with the top-level folder's name.
 pub fn text(op: &str, v: &Value) -> String {
     let mut o = String::new();
     match op {
+        "tags" => tag_lines(v, 0, &mut o),
+        "tagged" => for e in v.as_array().into_iter().flatten() {
+            let tags = e["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|s| format!("#{s}")).collect::<Vec<_>>().join(" ");
+            o += &format!("{}  {tags}\n", s(e, "path"));
+        },
+        "stickies" => for e in v.as_array().into_iter().flatten() {
+            o += &format!("{}  [{}]\n", s(e, "path"), s(e, "source"));
+        },
         "ls" => for e in v.as_array().into_iter().flatten() {
             let mark = if e.get("pinned").is_some() { " pinned" } else { "" };
             if e.get("top").is_some() {
@@ -240,7 +255,7 @@ pub fn text(op: &str, v: &Value) -> String {
         "table_delete" => o += &format!("deleted {} row(s){}\n", s(v, "deleted"), if list(v, "rows").count() > 0 { format!(": {}", list(v, "rows").filter_map(Value::as_str).collect::<Vec<_>>().join(", ")) } else { String::new() }),
         "board_add" => o += &format!("added {}\n", refs(&v["added"])),
         "board_remove" => o += &format!("removed {} element(s)\n", s(v, "removed")),
-        "create" | "mkdir" | "rename" | "mv" | "trash" | "restore" | "untrash" | "import" | "pin" | "unpin" | "duplicate" | "guide_import" => {}
+        "create" | "mkdir" | "rename" | "mv" | "trash" | "restore" | "untrash" | "import" | "pin" | "unpin" | "duplicate" | "guide_import" | "sticky" | "sticky_new" | "sticky_append" => {}
         _ => o += &format!("{}\n", serde_json::to_string_pretty(v).unwrap_or_default()),
     }
     o

@@ -458,15 +458,16 @@ impl Run {
         if !text.contains(TITLE) || !text.contains(BODY) { return Err(format!("reopened text: {text:?}")) }
         if !self.carry.sticky_folder.is_empty() {
             let sf = self.carry.sticky_folder.clone();
-            if !self.ws(move |w, _, _| w.entries.iter().any(|e| e.id == sf && e.meta.folder.is_some()))? {
+            if !self.ws(move |w, _, _| w.entries.iter().any(|e| e.id == sf && e.meta.folder.is_some() && e.meta.sticky))? {
                 return Err("sticky folder disappeared after relaunch".into());
             }
             let persisted = self.cx.update(|cx| {
                 crate::sticky_store::init(cx);
                 crate::sticky_store::state(cx)
             });
-            for id in &self.carry.sticky_pinned {
-                if !persisted.is_pinned(id) {
+            for id in self.carry.sticky_pinned.clone() {
+                let member = self.ws(|w, _, _| w.sticky_index().members.contains_key(&id))?;
+                if !persisted.is_pinned(&id) || !member {
                     return Err(format!("pinned sticky {id} did not persist across relaunch"));
                 }
             }
@@ -499,6 +500,10 @@ impl Run {
         })?;
 
         self.ws(|w, _, cx| w.show_view(crate::app::View::Stickies, cx))?;
+        if self.ws(|w, _, _| !w.sticky_index().folder_ids.is_empty())? {
+            return Err("opening Stickies created a folder".into());
+        }
+        self.cx.update(|cx| crate::sticky_store::ensure_sticky_folder(cx).map_err(|e| e.to_string()))?;
         self.until("sticky folder and legacy migration", 10, move |w, _, cx| {
             let st = crate::sticky_store::state(cx);
             !st.folder_id.is_empty()

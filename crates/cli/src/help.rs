@@ -7,12 +7,16 @@ use crate::fail::{R, fail};
 pub const HELP: &str = "paw — read, search, edit and script a PawMD library
 
   paw ls [FOLDER] [-r] [--kind doc|md|board|table|folder] [--sort path|place|modified|created|title]
-  paw find WORDS… [--in FOLDER] [--limit N]
+  paw find [WORDS…] [--tag TAG]… [--in FOLDER] [--limit N]
+  paw tags [--tree] [--in FOLDER] [--min N]
+  paw tagged TAG… [--any] [--in FOLDER] [--limit N]
   paw outline DOC                      headings with refs and sizes
   paw read DOC[#REF] [--section] [--as md|text|xml|json] [--max-chars N]
   paw blocks DOC[#REF] [--kind K] [--grep TEXT] [--done|--undone]
   paw todos [--status pending|done|overdue|today|upcoming|all] [--doc DOC] [--with-reminder] [--limit N]
   paw todo add DOC TEXT [--due TIME] [--repeat RULE] [--notify-before DUR] | paw todo done|undone DOC#REF
+  paw stickies [--source folder|collected]
+  paw sticky add|remove|new|append …
   paw remind set DOC#REF --at TIME [--before DUR] [--repeat RULE] | clear DOC#REF | snooze DOC#REF --for DUR|--until TIME
   paw links DOC                        mentions out of and into DOC
   paw path DOC|FOLDER [--relative]     where it is on disk (PawMD's 复制路径)
@@ -87,12 +91,17 @@ path, [kind], last modified. --sort place: the sidebar's order (as dragged);
 modified and created: newest first; the default is by path.
 
   paw ls 工作 -r --kind doc"),
-    (&["find", "search"], "paw find WORDS… [--in FOLDER] [--limit N]
+    (&["find", "search"], "paw find [WORDS…] [--tag TAG]… [--in FOLDER] [--limit N]
 
 Documents holding every word (any case) in their title or text, best first,
 each with up to 5 matching blocks and their refs. Default limit 20.
+Each --tag takes one tag; repeat it to require all the tags. Other words
+are search terms, wherever they appear. Use --tag without words to find by tag alone.
 
-  paw find 季度 预算 --in 工作"),
+  paw find 季度 预算 --in 工作
+  paw find 预算 --tag work --tag planning
+  paw find --tag work --in Archive
+  paw find \"#工作 预算\""),
     (&["outline"], "paw outline DOC
 
 The document's rev, size and headings, each with its ref, level, seq_auto
@@ -421,7 +430,7 @@ is written. Top-level await and return work; a returned value is printed.
     (&["call"], "paw call OP [JSON|-]
 
 Any operation by its name with JSON arguments, as `lib.call` in a script.
-Operations: ls find load outline read blocks links check history trash_list
+Operations: ls find tags tagged load outline read blocks links check history trash_list
 info props settings assets (reading; props and settings also write);
 insert replace remove move set create mkdir rename mv trash pin unpin
 duplicate restore untrash import convert replace_text tidy_spacing
@@ -479,6 +488,17 @@ the folder (FOLDER/, with all it holds) beside it, titled TITLE or \"<title> 副
 copy still point where they pointed.
 
   paw duplicate 工作/周报 \"周报 模板\""),
+    (&["tags"], "paw tags [--tree] [--in FOLDER] [--min N]
+List tags and document counts. Parent counts include descendants without double-counting."),
+    (&["tagged"], "paw tagged TAG… [--any] [--in FOLDER] [--limit N]
+List documents matching every tag (or at least one with --any). A tag also matches its descendants."),
+    (&["stickies"], "paw stickies [--source folder|collected]
+List notes in marked Stickies folders (including descendants) and collected notes. Add --json for ids, titles, paths and sources."),
+    (&["sticky"], "paw sticky add DOC… | paw sticky remove DOC…
+paw sticky new [TITLE] [--md TEXT|-]
+paw sticky append TEXT [--to DOC]
+Collection changes only metadata. A note inside a Stickies folder must be moved before it can be removed.
+Without --to, append writes to Quick Sticky in the default library. Desktop pins are managed in the app."),
     (&["pin", "unpin"], "paw pin ITEM… | paw unpin ITEM…
 
 添加到「置顶」/ 从「置顶」移除: the document or folder shows in the sidebar's 置顶

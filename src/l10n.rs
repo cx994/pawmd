@@ -138,6 +138,16 @@ fn plural(lang: Lang, forms: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tags_navigation_and_filter_strings_are_translated() {
+        for lang in [super::Lang::ZhTw, super::Lang::Ja, super::Lang::Ko, super::Lang::Fr,
+            super::Lang::Es, super::Lang::Ar, super::Lang::Tr, super::Lang::Vi] {
+            for key in ["标签", "按标签筛选", "匹配全部标签", "匹配任一标签", "新建标签 {}"] {
+                assert!(super::get(lang, key).is_some(), "{key}");
+            }
+        }
+    }
+
     use fdl_core::vfs::PathExt as _;
     use super::*;
 
@@ -202,6 +212,15 @@ mod tests {
 
     /// Every key must still be a Chinese string somewhere in the source;
     /// a typo or an upstream rewording would otherwise go unnoticed.
+    #[test]
+    fn stickies_labels_exist_in_every_locale() {
+        for lang in Lang::ALL.into_iter().filter(|l| !matches!(l, Lang::Zh | Lang::En)) {
+            for key in ["加入便签", "位于便签夹", "移出便签", "从便签中添加…", "{total} 张便签 · {desktop} 张在桌面"] {
+                assert!(get(lang, key).is_some(), "{lang:?}: {key}");
+            }
+        }
+    }
+
     #[test]
     fn capsule_visibility_labels_are_distinct_in_traditional_chinese() {
         assert_ne!(get(Lang::ZhTw, "已收回胶囊"), get(Lang::ZhTw, "桌面已隐藏"));

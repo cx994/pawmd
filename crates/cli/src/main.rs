@@ -41,7 +41,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "todos", "seq-auto", "no-seq-auto", "relative", "all", "regex", "with-reminder", "clear", "silent"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "todos", "seq-auto", "no-seq-auto", "relative", "all", "regex", "with-reminder", "clear", "silent", "tree"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -60,6 +60,10 @@ fn parse_as(raw: Vec<String>, table: bool) -> R<Args> {
             Some(n) if n.contains('=') => { let (k, v) = n.split_once('=').unwrap(); a.opt.entry(k.to_string()).or_default().push(v.to_string()); }
             // `--stats` alone, or `--stats sum,average` / `--stats 页数=sum` (after DOC, any word: a wrong one is reported)
             Some(n) if table && n == "stats" && it.peek().is_some_and(|v| !v.starts_with("--") && (a.pos.len() >= 2 || v.contains('=') || v.split(',').all(|x| tables::stat_named(x).is_some()))) => { let v = it.next().unwrap(); a.opt.entry(n).or_default().push(v); }
+            Some(n) if n == "tag" => {
+                let v = it.next_if(|v| !v.starts_with('-')).ok_or_else(|| fail("usage", "--tag needs a tag"))?;
+                a.opt.entry(n).or_default().push(v);
+            }
             Some(n) if FLAGS.contains(&n.as_str()) && !(table && matches!(n.as_str(), "start" | "end" | "clear")) => a.flags.push(n),
             Some(n) => { let v = it.next().ok_or_else(|| fail("usage", format!("--{n} needs a value")))?; a.opt.entry(n).or_default().push(v); }
             None => a.pos.push(s),
@@ -138,7 +142,7 @@ fn cells(a: &Args) -> R<Option<Value>> {
     Ok(Some(Value::Object(o)))
 }
 
-const WRITES: &[&str] = &["insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
+const WRITES: &[&str] = &["sticky", "sticky_new", "sticky_append", "insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
     "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
     "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean",
     "todo_add", "todo_done", "remind_set", "remind_snooze"];
@@ -236,6 +240,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
     let sub = match (cmd, a.pos.first().map(String::as_str)) {
         ("table", Some(s @ ("add" | "update" | "delete" | "rm" | "duplicate" | "copy" | "move" | "field" | "view" | "new" | "rename" | "remove" | "import")))
         | ("board", Some(s @ ("add" | "rm" | "remove" | "set" | "duplicate" | "front" | "back" | "forward" | "backward" | "group" | "ungroup" | "align" | "distribute" | "flip" | "lock" | "unlock")))
+        | ("sticky", Some(s @ ("add" | "remove" | "new" | "append")))
         | ("todo", Some(s @ ("add" | "done" | "undone")))
         | ("remind", Some(s @ ("set" | "clear" | "snooze"))) => { let s = s.to_string(); a.pos.remove(0); Some(s) }
         _ => None,
@@ -261,8 +266,26 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
     };
     let num = |k: &str| a.get(k).and_then(|n| n.parse::<u64>().ok());
     let op = match (cmd, sub.as_deref()) {
+        ("stickies", _) if a.pos.is_empty() => { put(&mut v, "source", a.get("source")); "stickies" }
+        ("sticky", Some(on @ ("add" | "remove"))) if !a.pos.is_empty() => {
+            return Ok((a.pos.iter().map(|doc| ("sticky".into(), json!({ "doc": doc, "on": on == "add" }))).collect(), true));
+        }
+        ("sticky", Some("new")) if a.pos.len() <= 1 => {
+            put(&mut v, "title", a.pos.first().map(String::as_str)); put(&mut v, "md", input.value(a, "md")?); "sticky_new"
+        }
+        ("sticky", Some("append")) if a.pos.len() == 1 => {
+            v["text"] = json!(a.pos[0]); put(&mut v, "doc", a.get("to")); "sticky_append"
+        }
+        ("sticky" | "stickies", _) => return Err(fail("usage", "see paw help sticky or paw help stickies")),
+        ("tags", _) if a.pos.is_empty() => {
+            put(&mut v, "folder", a.get("in")); put(&mut v, "min", num("min")); v["tree"] = json!(a.has("tree")); "tags"
+        }
+        ("tagged", _) if !a.pos.is_empty() => {
+            v["tags"] = json!(a.pos); v["any"] = json!(a.has("any")); put(&mut v, "folder", a.get("in")); put(&mut v, "limit", num("limit")); "tagged"
+        }
+        ("tags" | "tagged", _) => return Err(fail("usage", "see paw help tags or paw help tagged")),
         ("ls", _) => { put(&mut v, "folder", a.pos.first().cloned()); if a.has("recursive") { v["recursive"] = json!(true); } put(&mut v, "kind", a.get("kind")); put(&mut v, "sort", a.get("sort")); "ls" }
-        ("find" | "search", _) => { if a.pos.is_empty() { return Err(fail("usage", "find needs a query")); } v["query"] = json!(a.pos.join(" ")); put(&mut v, "folder", a.get("in")); put(&mut v, "limit", num("limit")); "find" }
+        ("find" | "search", _) => { if a.pos.is_empty() && a.all("tag").is_empty() { return Err(fail("usage", "find needs words or --tag")); } v["query"] = json!(a.pos.join(" ")); if !a.all("tag").is_empty() { v["tags"] = json!(a.all("tag")); } put(&mut v, "folder", a.get("in")); put(&mut v, "limit", num("limit")); "find" }
         ("outline", _) => { with_doc(&mut v, false)?; "outline" }
         ("read" | "cat", _) => {
             with_doc(&mut v, false)?;

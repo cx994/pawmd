@@ -17,12 +17,13 @@
 
 use crate::{app::Workspace, store::{Entry, FileDelta, Store}, ui::ToastKind};
 use gpui::*;
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::{HashMap, VecDeque}, time::Duration};
 
 #[derive(Clone)]
 pub(crate) struct PendingMove { pub id: String, pub parent: Option<String>, pub before: Option<String>, pub history: u64,
     /// One of several pages moved together (移动到), under one record of the file history.
-    pub joined: bool }
+    pub joined: bool,
+    pub stickies: Vec<(String, bool)> }
 
 #[derive(Clone)]
 pub(crate) struct PendingRename {
@@ -45,6 +46,22 @@ impl TreeWrite {
     fn history(&self) -> u64 { match self { TreeWrite::Move(m) => m.history, TreeWrite::Rename(r) => r.gesture.as_ref().map_or(0, |g| g.history) } }
 }
 
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn sticky_batch_drains_after_its_last_move_only() {
+    let mut writes = TreeWrites::default();
+    let movement = |history| TreeWrite::Move(PendingMove {
+        id: String::new(), parent: None, before: None, history, joined: true, stickies: vec![],
+    });
+    writes.pending.extend([movement(7), movement(8)]);
+    writes.retained.insert(7, vec!["a".into()]);
+    assert!(writes.finish_sticky_batch(7).is_none());
+    writes.pending.pop_front();
+    writes.retained.get_mut(&7).unwrap().push("b".into());
+    assert_eq!(writes.finish_sticky_batch(7).unwrap(), ["a", "b"]);
+    assert!(writes.finish_sticky_batch(7).is_none());
+}
+
 type Later = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
 #[derive(Default)]
@@ -57,6 +74,15 @@ pub(crate) struct TreeWrites {
     epoch: u64,
     /// What waits for the queue to empty, in the order it was asked for.
     after: VecDeque<Later>,
+    /// Successful membership writes for a file history step, until its last move lands.
+    retained: HashMap<u64, Vec<String>>,
+}
+
+impl TreeWrites {
+    fn finish_sticky_batch(&mut self, history: u64) -> Option<Vec<String>> {
+        if self.pending.iter().any(|w| matches!(w, TreeWrite::Move(m) if m.history == history)) { return None; }
+        self.retained.remove(&history)
+    }
 }
 
 /// What a writer brings back from the background.
@@ -118,6 +144,15 @@ impl Workspace {
             self.tree_writes.pending.retain(|w| { i += 1; i <= first || !matches!(w, TreeWrite::Rename(r) if r.gesture.is_none() && r.id == *id) });
         }
         self.tree_writes.pending.push_back(write);
+        self.start_tree_writes(cx);
+    }
+
+    pub(crate) fn queue_tree_moves(&mut self, moves: Vec<PendingMove>, cx: &mut Context<Self>) {
+        self.tree_writes.pending.extend(moves.into_iter().map(TreeWrite::Move));
+        self.start_tree_writes(cx);
+    }
+
+    fn start_tree_writes(&mut self, cx: &mut Context<Self>) {
         self.save_next_tree_write(cx);
         // A 数据库 writes its file as it is edited, by path: the open one's move lands before the next cell does.
         if self.editor.as_ref().is_some_and(|e| e.read(cx).table_file) && self.current.clone().is_some_and(|c| self.awaits_tree_write(&c)) { self.settle_tree_writes(cx); }
@@ -145,6 +180,55 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn plan_sticky_move(&self, m: &mut PendingMove) {
+        use crate::sticky_store::StickySource::{Collected, Folder};
+        if self.entries.iter().find(|e| e.id == m.id).is_none_or(|e| e.meta.parent == m.parent) { return; }
+        let was = self.sticky_index();
+        if was.folder_ids.is_empty() { return; }
+        let mut after = self.entries.to_vec();
+        if let Some(e) = after.iter_mut().find(|e| e.id == m.id) { e.meta.parent = m.parent.clone(); }
+        let now = crate::sticky_store::StickyIndex::new(&after);
+        m.stickies = after.iter().filter_map(|e| match (was.members.get(&e.id), now.members.get(&e.id)) {
+            (Some(Folder), next) if next != Some(&Folder) => Some((e.id.clone(), true)),
+            (Some(Collected), Some(Folder)) => Some((e.id.clone(), false)),
+            _ => None,
+        }).collect();
+    }
+
+    fn finish_sticky_move(&mut self, m: &PendingMove, cx: &mut Context<Self>) {
+        for (id, on) in &m.stickies {
+            match self.store.with(Some(id), |s| s.replace_sticky(id, *on)) {
+                Ok(before) => {
+                    if let Some(e) = self.entries.edit().iter_mut().find(|e| e.id == *id) { e.meta.sticky = *on; }
+                    if before != *on { self.remember_sticky_move(m.history, id, before, *on); }
+                    let retained = self.tree_writes.retained.entry(m.history).or_default();
+                    if *on && !retained.contains(id) { retained.push(id.clone()); }
+                    if !*on { retained.retain(|kept| kept != id); }
+                }
+                Err(e) => self.show_toast_kind(ToastKind::Error, &crate::settings::diagnostic(&e.to_string()), cx),
+            }
+        }
+    }
+
+    fn finish_sticky_batch(&mut self, write: &TreeWrite, cx: &mut Context<Self>) {
+        if let TreeWrite::Move(m) = write
+            && let Some(retained) = self.tree_writes.finish_sticky_batch(m.history)
+        {
+            cx.defer(|cx| {
+                crate::sticky_store::sync_entries_to_workspaces(cx);
+                crate::sticky_note::refresh(cx);
+            });
+            if !retained.is_empty() {
+                use crate::settings::tr;
+                self.show_toast_with(crate::design::Toast::new(ToastKind::Success,
+                    tr("已移出便签夹，仍保留在便签中", "Moved out of the Stickies folder and kept in Stickies"))
+                    .action(tr("同时移出便签", "Remove from Stickies too"), move |_, cx| {
+                        crate::sticky_store::change_collection(retained.clone(), false, cx);
+                    }), cx);
+            }
+        }
+    }
+
     pub(crate) fn apply_tree_move(&mut self, movement: &PendingMove) {
         // Into another top-level folder: the row and all under it are that one's from now on.
         if let Some((_, to)) = self.store.crossing(&movement.id, movement.parent.as_deref()) {
@@ -158,6 +242,7 @@ impl Workspace {
         siblings.insert(pos, movement.id.clone());
         for e in self.entries.edit().iter_mut() {
             if e.id == movement.id { e.meta.parent = movement.parent.clone(); }
+            if let Some((_, on)) = movement.stickies.iter().find(|(id, _)| *id == e.id) { e.meta.sticky = *on; }
             if let Some(i) = siblings.iter().position(|id| *id == e.id) {
                 if movement.parent.is_none() { e.meta.top_order = Some(i as u64 + 1); }
                 else { e.meta.order = i as u64 + 1; e.meta.top_order = None; }
@@ -195,7 +280,11 @@ impl Workspace {
         let Some(write) = self.tree_writes.pending.front().cloned() else { return self.run_after_tree_writes(cx) };
         // Asked as it starts: a move queued behind one into another top-level folder finds its pages there.
         if let TreeWrite::Move(m) = &write && let Some((from, to)) = self.store.crossing(&m.id, m.parent.as_deref()) { return self.save_cross_write(m.clone(), from, to, cx); }
-        let Some((key, n, mut writer)) = self.store.tree_writer_at(write.id()) else { self.tree_writes.pending.pop_front(); return self.save_next_tree_write(cx); };
+        let Some((key, n, mut writer)) = self.store.tree_writer_at(write.id()) else {
+            self.tree_writes.pending.pop_front();
+            self.finish_sticky_batch(&write, cx);
+            return self.save_next_tree_write(cx);
+        };
         self.tree_writes.saving = true;
         let (epoch, window, place) = (self.tree_writes.epoch, self.window, self.tree_write_place(&write));
         let job = write.clone();
@@ -222,7 +311,8 @@ impl Workspace {
                     if w.tree_writes.epoch != epoch { return; }
                     w.tree_writes.pending.pop_front();
                     w.tree_writes.saving = false;
-                    w.tree_write_done(&key, n, write, done, window, cx);
+                    w.tree_write_done(&key, n, &write, done, window, cx);
+                    w.finish_sticky_batch(&write, cx);
                     w.save_next_tree_write(cx);
                     cx.notify();
                 });
@@ -234,7 +324,11 @@ impl Workspace {
     /// (`Store::move_across`), both listed afterwards and taken over.
     fn save_cross_write(&mut self, m: PendingMove, from: String, to: String, cx: &mut Context<Self>) {
         let mut writers = self.store.writers(&[from.clone(), to.clone()]);
-        if writers.len() != 2 { self.tree_writes.pending.pop_front(); return self.save_next_tree_write(cx); }
+        if writers.len() != 2 {
+            self.tree_writes.pending.pop_front();
+            self.finish_sticky_batch(&TreeWrite::Move(m), cx);
+            return self.save_next_tree_write(cx);
+        }
         self.tree_writes.saving = true;
         let (epoch, window) = (self.tree_writes.epoch, self.window);
         let (parent, before) = (self.store.real_parent(m.parent.as_deref()).map(str::to_string), self.store.real_parent(m.before.as_deref()).map(str::to_string));
@@ -257,6 +351,7 @@ impl Workspace {
                     w.tree_writes.pending.pop_front();
                     w.tree_writes.saving = false;
                     w.cross_write_done(&m, &from, &to, done, cx);
+                    w.finish_sticky_batch(&TreeWrite::Move(m), cx);
                     w.save_next_tree_write(cx);
                     cx.notify();
                 });
@@ -276,13 +371,14 @@ impl Workspace {
             Ok(()) => {
                 self.cross_tree_history(m.history, from, to, &m.id, changes);
                 self.moved_open_document(&m.id, from, to);
+                self.finish_sticky_move(m, cx);
             }
             Err(e) => {
                 self.forget_file_change(m.history);
-                self.reapply_pending_tree_writes();
                 self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx);
             }
         }
+        self.reapply_pending_tree_writes();
         self.sort();
         self.sync_sub_pages(cx);
     }
@@ -296,14 +392,20 @@ impl Workspace {
         self.store.hand_loaded(from, to, &open, self.unsaved);
     }
 
-    fn tree_write_done(&mut self, key: &str, n: u64, write: TreeWrite, done: Written, window: &mut Window, cx: &mut Context<Self>) {
+    fn tree_write_done(&mut self, key: &str, n: u64, write: &TreeWrite, done: Written, window: &mut Window, cx: &mut Context<Self>) {
         let Written { result, entries, changes, writer, warnings } = done;
         for warning in warnings { crate::logging::write(&warning); }
-        match (&write, result) {
+        match (write, result) {
             (TreeWrite::Move(m), Ok(())) => {
                 self.tree_move_written(m, changes);
                 // Into another folder: the library takes over the writer, so paths are right from here on.
-                if let Some(entries) = entries { self.entries.set(self.store.adopt_written(key, n, writer, entries)); self.sort(); self.sync_sub_pages(cx); self.tops_moved(cx); }
+                let relisted = entries.is_some();
+                if let Some(entries) = entries { self.entries.set(self.store.adopt_written(key, n, writer, entries)); }
+                self.finish_sticky_move(m, cx);
+                if relisted {
+                    self.reapply_pending_tree_writes();
+                    self.sort(); self.sync_sub_pages(cx); self.tops_moved(cx);
+                }
             }
             (TreeWrite::Move(m), Err(e)) => {
                 self.forget_file_change(m.history);
@@ -314,6 +416,7 @@ impl Workspace {
                             entry.meta.parent = saved.meta.parent.clone();
                             entry.meta.order = saved.meta.order;
                             entry.meta.top_order = saved.meta.top_order;
+                            if m.stickies.iter().any(|(id, _)| *id == entry.id) { entry.meta.sticky = saved.meta.sticky; }
                         }
                     }
                 }
@@ -369,7 +472,7 @@ impl Workspace {
         if !self.tree_writes_pending() { return; }
         self.tree_writes.epoch += 1;
         self.tree_writes.saving = false;
-        for write in std::mem::take(&mut self.tree_writes.pending) {
+        while let Some(write) = self.tree_writes.pending.pop_front() {
             let journal = self.store.track_file_changes();
             if let TreeWrite::Move(m) = &write && let Some((from, to)) = self.store.crossing(&m.id, m.parent.as_deref()) {
                 let (parent, before) = (self.store.real_parent(m.parent.as_deref()).map(str::to_string), self.store.real_parent(m.before.as_deref()).map(str::to_string));
@@ -378,16 +481,17 @@ impl Workspace {
                 if result.is_err() { self.store.list(); if self.store.top_of(&m.id).as_deref() == Some(to.as_str()) { result = Ok(()); } }
                 let changes = journal.take();
                 match result {
-                    Ok(()) => { if !changes.is_empty() { self.cross_tree_history(m.history, &from, &to, &m.id, changes); } self.moved_open_document(&m.id, &from, &to); }
+                    Ok(()) => { if !changes.is_empty() { self.cross_tree_history(m.history, &from, &to, &m.id, changes); } self.moved_open_document(&m.id, &from, &to); self.finish_sticky_move(m, cx); }
                     Err(e) => { self.forget_file_change(m.history); self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx); }
                 }
+                self.finish_sticky_batch(&write, cx);
                 continue;
             }
             let result = self.tree_write_place(&write).and_then(|(parent, before)| self.store.with(Some(write.id()), |s| Self::write_tree(s, &write, parent.as_deref(), before.as_deref())));
             let changes = journal.take();
             match (result, &write) {
                 // Nothing recorded: the writer on its way had made it; what the rows recorded stands.
-                (Ok(()), TreeWrite::Move(m)) => if !changes.is_empty() { self.tree_move_written(m, changes); },
+                (Ok(()), TreeWrite::Move(m)) => { if !changes.is_empty() { self.tree_move_written(m, changes); } self.finish_sticky_move(m, cx); }
                 (Ok(()), TreeWrite::Rename(_)) => if !changes.is_empty() { self.confirm_tree_history(write.history(), changes); },
                 (Err(e), TreeWrite::Rename(r)) => {
                     self.forget_file_change(write.history());
@@ -396,6 +500,7 @@ impl Workspace {
                 }
                 (Err(e), TreeWrite::Move(_)) => { self.forget_file_change(write.history()); self.show_toast_kind(ToastKind::Error, &move_failed(&e), cx); }
             }
+            self.finish_sticky_batch(&write, cx);
         }
         self.entries.set(self.store.list());
         self.sort();

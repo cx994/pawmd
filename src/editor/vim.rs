@@ -96,7 +96,7 @@ impl Editor {
 
     /// Something in front of the text takes the keys (a menu, the find bar, a dialog).
     pub(super) fn vim_overlay_busy(&self) -> bool {
-        self.cd.dialog.is_some() || self.cropping() || self.slash.is_some() || self.mention.is_some() || self.menu.is_some() || self.find.is_some()
+        self.cd.dialog.is_some() || self.cropping() || self.slash.is_some() || self.mention.is_some() || self.tag_pick.is_some() || self.menu.is_some() || self.find.is_some()
     }
 
     pub(super) fn handle_vim_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

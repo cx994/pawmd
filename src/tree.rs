@@ -121,16 +121,16 @@ impl<'a> Tree<'a> {
 
     /// Pre-order rows with their depth, descending into pages `open` says yes to.
     pub fn rows(&self, open: impl Fn(&str) -> bool) -> Vec<(&'a Entry, usize)> {
-        self.rows_without(None, open)
+        self.rows_without(|_| false, open)
     }
 
     /// Pre-order rows skipping `hidden` (and its subtree), used to avoid duplicating
     /// the dedicated `便签/` folder in the sidebar tree below the top Stickies entry.
-    pub fn rows_without(&self, hidden: Option<&str>, open: impl Fn(&str) -> bool) -> Vec<(&'a Entry, usize)> {
+    pub fn rows_without(&self, hidden: impl Fn(&str) -> bool, open: impl Fn(&str) -> bool) -> Vec<(&'a Entry, usize)> {
         let mut out = vec![];
         let mut stack: Vec<(&Entry, usize)> = self.children(None).iter().rev().map(|e| (*e, 0)).collect();
         while let Some((e, d)) = stack.pop() {
-            if hidden == Some(e.id.as_str()) { continue; }
+            if hidden(&e.id) { continue; }
             out.push((e, d));
             if open(&e.id) {
                 stack.extend(self.children(Some(&e.id)).iter().rev().map(|c| (*c, d + 1)));
@@ -177,7 +177,7 @@ impl<'a> Tree<'a> {
 /// What a sidebar row or a folder page's card shows of `e`: its links, reminders and body stay behind.
 pub(crate) fn face(e: &Entry) -> Entry {
     Entry { id: e.id.clone(), meta: e.meta.clone(), title: e.title.clone(), icon: e.icon.clone(), body: Default::default(),
-        reminders: vec![], tasks: vec![], links: vec![], note: e.note.clone(), top: e.top.clone() }
+        reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: e.note.clone(), top: e.top.clone() }
 }
 
 /// Of row `id` under the folders `above` (top level first), the row that shows it: the
@@ -396,7 +396,7 @@ impl Workspace {
     /// sidebar is (`tree_writes.rs`): moving a folder rewrites the links across
     /// its edge. One that fails goes back where it was, with a toast saying why.
     pub(crate) fn move_docs(&mut self, ids: &[String], target: Option<String>, cx: &mut Context<Self>) {
-        use crate::tree_writes::{PendingMove, TreeWrite};
+        use crate::tree_writes::PendingMove;
         let ids: Vec<String> = ids.iter().map(|id| self.row_of(id)).collect();
         let tree = Tree::new(&self.entries);
         // 上层优先: what a moved folder holds goes with it, not out of it.
@@ -408,18 +408,20 @@ impl Workspace {
             return;
         }
         let file_before = self.entries.to_vec();
-        let mut moves: Vec<PendingMove> = ids.iter().map(|id| PendingMove { id: id.clone(), parent: target.clone(), before: None, history: 0, joined: ids.len() > 1 }).collect();
-        for m in &moves { self.apply_tree_move(m); }
+        let mut moves: Vec<PendingMove> = ids.iter().map(|id| PendingMove { id: id.clone(), parent: target.clone(), before: None, history: 0, joined: ids.len() > 1, stickies: vec![] }).collect();
+        for m in &mut moves { self.plan_sticky_move(m); self.apply_tree_move(m); }
         // One step of the file history for all of them.
         let history = self.remember_tree_move(file_before, crate::settings::tr("移动", "Move"));
-        for mut m in moves.drain(..) { m.history = history; self.queue_tree_write(TreeWrite::Move(m), cx); }
+        let retained = moves.iter().any(|m| m.stickies.iter().any(|(_, on)| *on));
+        for m in &mut moves { m.history = history; }
+        self.queue_tree_moves(moves, cx);
         if let Some(t) = &target {
             self.expanded.insert(t.clone());
             self.reveal_in_tree(&t.clone());
         }
         self.sync_sub_pages(cx);
         self.sort();
-        self.show_toast(crate::settings::text("移动成功"), cx);
+        if !retained { self.show_toast(crate::settings::text("移动成功"), cx); }
         cx.notify();
     }
 
@@ -699,7 +701,7 @@ mod tests {
 
     fn entry(id: String, folder: bool, parent: Option<String>, place: u64) -> Entry {
         let meta = Meta { folder: folder.then(|| id.clone()), parent, top_order: Some(place % 7), modified: place, created: place / 3, ..Meta::default() };
-        Entry { id, meta, title: format!("t{}", place % 5), icon: None, body: "".into(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() }
+        Entry { id, meta, title: format!("t{}", place % 5), icon: None, body: "".into(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() }
     }
 
     fn shape<'a>(t: &Tree<'a>, entries: &[Entry]) -> (Vec<(String, usize)>, Vec<(String, Vec<String>)>) {
@@ -822,7 +824,7 @@ mod tests {
         let tree = Tree::new(&entries);
         let all: Vec<&str> = tree.rows(|_| true).into_iter().map(|(e, _)| e.id.as_str()).collect();
         assert_eq!(all, ["top", "other_dir", "other_doc", "sticky_dir", "sticky_note"]);
-        let filtered: Vec<&str> = tree.rows_without(Some("sticky_dir"), |_| true).into_iter().map(|(e, _)| e.id.as_str()).collect();
+        let filtered: Vec<&str> = tree.rows_without(|id| id == "sticky_dir", |_| true).into_iter().map(|(e, _)| e.id.as_str()).collect();
         assert_eq!(filtered, ["top", "other_dir", "other_doc"]);
     }
 }

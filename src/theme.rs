@@ -373,6 +373,8 @@ impl Theme {
     /// text colour, #0F5492 measured.
     pub fn link() -> Hsla { lift(mix(0x0087ff, craft::N900, 0.5), 4.5) }
     /// A hovered link or document chip: a step closer to the text colour.
+    pub fn tag_text() -> Hsla { Self::text_caption() }
+    pub fn tag_bg() -> Hsla { if dark() { ca(craft::N00, 0.09) } else { c(craft::N100) } }
     pub fn link_hover() -> Hsla { lift(mix(0x0087ff, craft::N900, 0.65), 4.5) }
     pub fn primary() -> Hsla { c(craft::B500) }
     pub fn primary_500() -> Hsla { c(craft::B500) }

@@ -259,6 +259,11 @@ a {
   text-decoration-color: #a94c2959;
 }
 
+tag {
+  color: inherit;
+  background-color: inherit;
+}
+
 a:hover {
   color: #873a1d;
 }

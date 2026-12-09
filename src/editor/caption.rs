@@ -141,7 +141,7 @@ fn caption_label(id: BlockId, text: &str) -> RichTextElement {
         block_caret: false,
         line_select: false,
         highlight: None,
-        found: vec![],
+        tags: Default::default(), found: vec![],
         eq_counter: 0,
         button_edit: None,
         scroll: None,

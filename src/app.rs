@@ -330,6 +330,7 @@ pub enum View {
     Folder,
     Todos,
     Stickies,
+    Tags,
     Trash,
     Settings,
 }
@@ -438,6 +439,9 @@ pub struct Workspace {
     native_sidebar: crate::native_header::NativeSidebar,
     pub store: SharedStore,
     /// Changed only through `set` / `edit` / `take`, which move its `generation` (entries.rs).
+    pub(crate) tag_index: std::cell::RefCell<(u64, std::rc::Rc<crate::tags_index::TagIndex>)>,
+    pub(crate) tags: crate::tags_view::TagsState,
+    pub(crate) sticky_index: std::cell::RefCell<(u64, fdl_core::stickies::StickyIndex)>,
     pub entries: crate::entries::Entries,
     pub current: Option<String>,
     pub editor: Option<Entity<Editor>>,
@@ -677,7 +681,7 @@ impl Workspace {
                     if let Some(id) = &this.current { crate::quick_note::used(id, cx); }
                     // Several windows share one top-level folder in front: the one coming forward
                     // puts its own back (its pasted images, its look).
-                    if let Some(id) = this.current.clone().or_else(|| this.folder_current.clone()) && this.store.set_active(&id) { cx.defer(crate::settings::top_switched); }
+                    if this.view != View::Stickies && let Some(id) = this.current.clone().or_else(|| this.folder_current.clone()) && this.store.set_active(&id) { cx.defer(crate::settings::top_switched); }
                     // A write of the tree on its way holds the library's lock, and lists it when it lands.
                     // Listed off the main thread, as the 2 s look lists (`relist`): listing here took 40 ms
                     // in a library of 15,000 notes, the first frames after coming forward dropped.
@@ -852,6 +856,9 @@ impl Workspace {
             quick_path_field,
             quick_name_field,
             store,
+            tag_index: Default::default(),
+            tags: crate::tags_view::TagsState::new(window, cx),
+            sticky_index: Default::default(),
             entries: entries.into(),
             current: None,
             editor: None,
@@ -1182,6 +1189,8 @@ impl Workspace {
         if let Some(note) = self.entries.iter().find(|e| e.id == id).and_then(|e| e.note.clone()) { return self.try_open(&note, window, cx); }
         if self.entries.iter().any(|e| e.id == id && e.meta.folder.is_some()) { return self.open_folder(id, window, cx); }
         if self.view != View::Doc {
+            self.stickies.more = None;
+            self.close_tag_filters_except(View::Doc);
             self.view = View::Doc;
             cx.notify();
         }
@@ -1277,6 +1286,7 @@ impl Workspace {
             }
             EditorEvent::OpenRelative(url) => this.open_relative(url, window, cx),
             EditorEvent::OpenFile(path) => this.open_in_own_window(path, window, cx),
+            EditorEvent::OpenTag(tag) => { if this.view == View::Doc { this.open_tag(tag.clone(), cx); } }
             EditorEvent::OpenDoc(id) => this.open(id, window, cx),
             EditorEvent::OpenDocAt(id, ordinal) => this.open_at(id, *ordinal, window, cx),
             EditorEvent::HideRefs => this.ask_refs(false, cx),
@@ -1596,12 +1606,8 @@ impl Workspace {
         if view == View::Trash {
             self.trash = self.store.list_trash();
         }
-        if view == View::Stickies {
-            cx.defer(|cx| {
-                let _ = crate::sticky_store::ensure_sticky_folder(cx);
-                cx.defer(crate::sticky_note::on_library_listed);
-            });
-        }
+        if view != View::Stickies { self.stickies.more = None; }
+        self.close_tag_filters_except(view);
         self.view = view;
         self.row_menu = None;
         self.trash_menu = None;
@@ -1851,6 +1857,14 @@ impl Workspace {
     /// revision in each of them before a sibling's pending autosave can run.
     fn adopt_external(&mut self, id: &str, doc: crate::model::Document, cx: &mut Context<Self>) {
         let core = crate::editor::core::Core::new(doc);
+        let mut tags = core.doc.tags();
+        if let Ok(front) = self.store.with(Some(id), |s| Ok(s.front_matter_of(id))) {
+            let properties = fdl_core::tags::front_matter_tags(&front);
+            tags.extend(properties.into_iter().map(|shown| fdl_core::tags::DocTag {
+                key: fdl_core::tags::key(&shown), shown, count: 1, excerpt: None,
+            }));
+        }
+        let twins = self.store.twin_ids(id);
         let install = |w: &mut Self, cx: &mut Context<Self>| {
             if let Some(p) = &mut w.preview { p.core = core.clone(); }
             else if let Some(ed) = &w.editor { ed.update(cx, |e, cx| e.receive_markdown(&core, cx)); }
@@ -1858,13 +1872,15 @@ impl Workspace {
             w.unsaved = false;
             w.dirty_since = None;
             w.status = SaveStatus::Saved;
-            if let Some(entry) = w.entries.edit().iter_mut().find(|e| e.id == id) {
+            for entry in w.entries.edit().iter_mut().filter(|e| e.id == id || twins.contains(&e.id)) {
                 entry.title = core.doc.title.text.clone();
                 entry.body = core.doc.plain_text().into();
                 entry.reminders = core.doc.reminders();
                 entry.tasks = core.doc.tasks_and_reminders();
                 entry.links = core.doc.doc_links();
+                entry.tags = tags.clone();
             }
+            w.sync_links(cx);
             cx.notify();
         };
         install(self, cx);
@@ -1880,6 +1896,7 @@ impl Workspace {
             e.reminders = core.doc.reminders();
             e.tasks = core.doc.tasks_and_reminders();
             e.links = core.doc.doc_links();
+            e.tags = tags.clone();
         });
         crate::reminder_service::poke(cx);
         crate::sticky_note::refresh_doc(id, cx);
@@ -1918,6 +1935,10 @@ impl Workspace {
                 // The file's name follows the new title off this thread (links to it are rewritten, a 正文's folder moves).
                 if name_due { self.queue_tree_write(crate::tree_writes::TreeWrite::Rename(crate::tree_writes::PendingRename { id: id.clone(), title: title.trim().to_string(), gesture: None }), cx); }
                 let body_arc: std::sync::Arc<str> = body.into();
+                let mut tags = ed.read(cx).core.doc.tags();
+                if let Some(e) = self.entries.iter().find(|e| e.id == id) {
+                    tags.extend(e.tags.iter().filter(|t| t.excerpt.is_none()).cloned());
+                }
                 self.store.update_listed(&id, |e| {
                     e.title = title.clone();
                     e.icon = icon.clone();
@@ -1925,6 +1946,7 @@ impl Workspace {
                     e.reminders = reminders.clone();
                     e.tasks = tasks.clone();
                     e.links = links.clone();
+                    e.tags = tags.clone();
                     e.meta.rel = meta.rel.clone();
                     e.meta.modified = meta.modified;
                 });
@@ -1935,6 +1957,7 @@ impl Workspace {
                     e.reminders = reminders;
                     e.tasks = tasks;
                     e.links = links;
+                    e.tags = tags;
                     e.meta = self.store.as_row(&id, meta.clone());
                 }
                 // The same file through a nested top-level folder: what was written is its baseline too.
@@ -2116,7 +2139,19 @@ impl Workspace {
             crate::tree::Tree::with_overrides(&self.entries, Some(self.folder_page.order()), Some(self.folder_page.overrides())).doc_children(&id).iter().map(|e| crate::tree::child_ref(e)).collect()
         } else { vec![] };
         let hidden = self.entries.iter().find(|e| e.id == id).is_some_and(|e| e.meta.refs_hidden);
-        ed.update(cx, |e, cx| e.set_links(id, docs, backlinks, children, hidden, cx));
+        let tags = self.tag_index();
+        let mut shown = std::collections::BTreeMap::new();
+        if let Some(entry) = self.entries.iter().find(|e| e.id == id) {
+            for tag in &entry.tags {
+                let label = tags.nodes.get(&tag.key).map_or(&tag.shown, |n| &n.shown);
+                shown.entry(tag.key.clone()).or_insert_with(|| label.clone());
+            }
+        }
+        let shown: Vec<_> = shown.into_iter().collect();
+        ed.update(cx, |e, cx| {
+            e.set_tag_index(tags, id.clone(), &shown);
+            e.set_links(id, docs, backlinks, children, hidden, cx);
+        });
     }
 
     /// A 反向引用 line: open that document at its `ordinal`th block.
@@ -2592,6 +2627,7 @@ impl Render for Workspace {
             View::Folder => self.render_folder(window, cx),
             View::Todos => self.render_todos_view(window, cx),
             View::Stickies => self.render_stickies_view(window, cx),
+            View::Tags => self.render_tags_view(window, cx),
             View::Trash => self.render_trash(cx),
             View::Settings => self.render_settings(window, cx),
         };

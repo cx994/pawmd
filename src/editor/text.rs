@@ -371,6 +371,7 @@ pub struct RichTextElement {
     /// Vim 整行可视 (`V`): selected rows fill the block's width.
     pub line_select: bool,
     pub highlight: Option<Box<dyn Fn(&str) -> Vec<crate::highlight::Span>>>,
+    pub tags: Rc<[Range<usize>]>,
     /// 查找和替换 hits as (range, is_current), tinted over the glyphs.
     pub found: Vec<(Range<usize>, bool)>,
     /// Equation numbers shown before this block (`katexEqnNo`).
@@ -839,6 +840,13 @@ pub fn build_runs(
     marked: Option<&Range<usize>>,
     highlight: Option<&Vec<crate::highlight::Span>>,
 ) -> Vec<TextRun> {
+    tagged_runs(text, spec, marked, highlight, &[])
+}
+
+fn tagged_runs(
+    text: &RichText, spec: &TextSpec, marked: Option<&Range<usize>>,
+    highlight: Option<&Vec<crate::highlight::Span>>, tags: &[Range<usize>],
+) -> Vec<TextRun> {
     let mut runs = vec![];
     let chinese_quotes = if text.text.chars().any(is_quote) { cjk_quotes(&text.text) } else { vec![] };
     for (range, m) in text.spans() {
@@ -854,6 +862,13 @@ pub fn build_runs(
                 cuts.push(r.end.clamp(range.start, range.end));
             }
         }
+        let first = tags.partition_point(|t| t.end <= range.start);
+        let last = tags.partition_point(|t| t.start < range.end);
+        let local = &tags[first..last];
+        for t in local {
+            cuts.push(t.start.max(range.start));
+            cuts.push(t.end.min(range.end));
+        }
         // Curly quotes render in a Latin-width face (QUOTE_FONT) rather
         // than the body face's full-width ones, but in Chinese text in the
         // Chinese one (`cjk_quotes`).
@@ -865,12 +880,15 @@ pub fn build_runs(
         }
         cuts.sort();
         cuts.dedup();
+        let mut tag = local.iter().peekable();
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
             if a >= b {
                 continue;
             }
-            let mut color = span_color(spec, m);
+            while tag.peek().is_some_and(|t| t.end <= a) { tag.next(); }
+            let tagged = tag.peek().is_some_and(|t| t.start <= a);
+            let mut color = if tagged { Theme::tag_text() } else { span_color(spec, m) };
             let mut hl_italic = false;
             if let Some(h) = highlight
                 && let Some((_, hc, it)) = h.iter().find(|(r, _, _)| r.start <= a && b <= r.end)
@@ -980,7 +998,7 @@ impl Element for RichTextElement {
             }
         } else {
             let hl = self.highlight.as_ref().map(|f| f(&self.text.text));
-            let mut runs = build_runs(&self.text, &self.spec, self.marked.as_ref(), hl.as_ref());
+            let mut runs = tagged_runs(&self.text, &self.spec, self.marked.as_ref(), hl.as_ref(), &self.tags);
             let mut text = self.text.text.clone();
             for (r, m) in self.text.spans() {
                 let Some(obj) = m.inline.as_ref() else { continue };
@@ -1258,6 +1276,13 @@ impl Element for RichTextElement {
                         quad(r, px(radius), if crate::settings::feishu() { theme::style().color("code.bg").unwrap_or_else(Theme::bg_overlay) } else { Theme::code_chip() }, px(1.), if crate::settings::feishu() { theme::style().color("code.border").unwrap_or_else(Theme::line_border) } else { Theme::code_chip_border() }, BorderStyle::Solid),
                     );
                 }
+            }
+        }
+        for range in self.tags.iter() {
+            let h = px(self.spec.size * 1.33).min(lh);
+            for r in layout.rects_for(range.clone()) {
+                let rect = Bounds::new(point(r.left() - px(1.), r.top() + (lh - h) / 2.), size(r.size.width + px(2.), h));
+                window.paint_quad(quad(rect, px(self.spec.size * 0.25), Theme::tag_bg(), px(0.), Hsla::transparent_black(), BorderStyle::Solid));
             }
         }
         // Text backgrounds sit below selection; glyphs are painted above both.

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{Input, execute};
 
-const INSTRUCTIONS: &str = "PawMD is a notes library of documents, boards, databases, todos and reminders. Read the guide first: call `paw` with args [\"skill\"]. Use `paw` for one step (outline, read, todos, todo add/done, remind set/snooze, insert…) and `paw_run` for anything with a loop or several steps.";
+const INSTRUCTIONS: &str = "PawMD is a notes library of documents, boards, databases, todos and reminders. Read the guide first: call `paw` with args [\"skill\"]. Use `paw` for one step (outline, read, todos, todo add/done, remind set/snooze, insert…) and `paw_run` for loops or several steps. List stickies with [\"stickies\", \"--json\"] and collect an existing note with [\"sticky\", \"add\", \"Work/Plan\"]. List tags with [\"tags\"] or filter search with [\"find\", \"budget\", \"--tag\", \"work\"].";
 
 fn tools() -> Value {
     json!([

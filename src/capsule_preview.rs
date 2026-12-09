@@ -15,6 +15,7 @@ pub struct CapsulePreviewView {
     target: Target,
     held: bool,
     menu: bool,
+    pick: Option<(Entity<crate::input::TextField>, Vec<(String, String)>)>,
     focus: FocusHandle,
     body: Option<Entity<StickyNoteBody>>,
     body_id: Option<String>,
@@ -49,12 +50,12 @@ impl CapsulePreviewView {
         cx.subscribe(&default_input, |v, _, _: &Submit, cx| v.submit(true, cx)).detach();
         cx.observe_window_activation(window, move |v, window, cx| {
             if !window.is_window_active() {
-                if v.menu { v.menu = false; cx.notify(); }
+                if v.menu { v.menu = false; v.pick = None; cx.notify(); }
                 cx.defer(move |cx| sticky_note::preview_event(instance, Event::PreviewBlurred { instance: instance.as_u64() }, cx));
             }
         }).detach();
         let note_tab = settings::prefs().sticky_mode == "note";
-        let mut view = Self { target, held, menu: false, focus, body: None, body_id: None,
+        let mut view = Self { target, held, menu: false, pick: None, focus, body: None, body_id: None,
             master_input, default_input, list: ListState::new(0, ListAlignment::Top, px(96.)),
             summary: Rc::default(), note_tab, show_done: false, error: None, undo: None, undo_timer: None,
             requested: (display.id(), rect) };
@@ -66,8 +67,7 @@ impl CapsulePreviewView {
         let doc = match &self.target {
             Target::Note(id) => Some(id.to_string()),
             Target::Master if self.note_tab => {
-                let id = sticky_store::with_state(cx, |s| s.default_doc_id.clone());
-                if id.is_empty() { None } else { Some(id) }
+                sticky_store::default_sticky_id(cx)
             }
             Target::Master => None,
         };
@@ -84,6 +84,7 @@ impl CapsulePreviewView {
         if self.target != target {
             self.target = target;
             self.menu = false;
+            self.pick = None;
             self.error = None;
             self.prepare_body(window, cx);
         }
@@ -96,6 +97,7 @@ impl CapsulePreviewView {
 
     pub fn invalidate(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_body(window, cx);
+        if let Some((_, candidates)) = &mut self.pick { *candidates = sticky_store::library_members(cx); }
         self.held = held;
         if let Some(body) = &self.body { body.update(cx, |_, cx| cx.notify()); }
         cx.notify();
@@ -107,6 +109,7 @@ impl CapsulePreviewView {
 
     fn set_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         self.menu = open;
+        if !open { self.pick = None; }
         cx.defer(move |cx| sticky_note::dispatch(Event::MenuOpenChanged(open), cx));
         cx.notify();
     }
@@ -215,6 +218,25 @@ impl CapsulePreviewView {
     }
 
     fn menu(&self, height: f32, cx: &Context<Self>) -> impl IntoElement {
+        if let Some((field, candidates)) = &self.pick {
+            let query = field.read(cx).text.trim().to_lowercase();
+            let rows = candidates.iter().filter(|(id, title)| {
+                !sticky_note::is_pinned_to_desktop(id, cx)
+                    && (query.is_empty() || title.to_lowercase().contains(&query) || fdl_core::spell::matches(title, &query))
+            }).collect::<Vec<_>>();
+            return Popover::new("capsule-sticky-picker").menu().fit((height - 46.).max(0.)).absolute().top(px(38.)).right(px(6.)).w(px(236.))
+                .child(Field::new("capsule-sticky-search").sized(FieldSize::Sm).child(field.clone()))
+                .when(rows.is_empty(), |m| m.child(MenuLabel::new(tr("没有可添加的便签", "No stickies to add"))))
+                .children(rows.into_iter().map(|(id, title)| {
+                    let id = id.clone();
+                    MenuItem::new(SharedString::from(id.clone())).icon("sticky-note").label(fdl_core::model::display_title(title))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.set_menu(false, cx);
+                            let id = id.clone();
+                            cx.defer(move |cx| sticky_note::dock_sticky(&id, cx));
+                        }))
+                }));
+        }
         let p = settings::prefs();
         let hidden = sticky_note::desktop_stickies_hidden(cx);
         let displays = on_top::list_displays(cx);
@@ -249,6 +271,14 @@ impl CapsulePreviewView {
             .child(MenuItem::new("capsule-hide-cards")
                 .label(if hidden { tr("恢复桌面便签", "Restore desktop cards") } else { tr("隐藏全部桌面便签", "Hide all desktop cards") })
                 .on_click(cx.listener(|v, _, _, cx| { v.set_menu(false, cx); cx.defer(sticky_note::toggle_desktop_stickies_visible); })))
+            .child(MenuItem::new("capsule-add-sticky").label(tr("从便签中添加…", "Add from Stickies…"))
+                .on_click(cx.listener(|v, _, window, cx| {
+                    let field = cx.new(|cx| crate::input::TextField::new(tr("搜索便签", "Search stickies"), cx));
+                    cx.subscribe(&field, |_, _, _: &crate::input::TextFieldEvent, cx| cx.notify()).detach();
+                    window.focus(&field.read(cx).focus_handle(cx), cx);
+                    v.pick = Some((field, sticky_store::library_members(cx)));
+                    cx.notify();
+                })))
             .child(MenuItem::new("capsule-manage").label(tr("管理全部便签", "Manage all stickies"))
                 .on_click(cx.listener(|v, _, _, cx| { v.set_menu(false, cx); cx.defer(sticky_note::open_stickies_manager); })))
             .child(MenuItem::new("capsule-hide").label(tr("关闭贴边胶囊", "Close edge capsule"))

@@ -479,6 +479,8 @@ mod tests {
         a.list();
         b.list();
 
+        a.set_sticky(&f, true).unwrap();
+        a.set_sticky(&p1, true).unwrap();
         a.move_across(&mut b, &f, None, Place::Before(None)).unwrap();
         assert!(lb.0.join("项目/甲.xml").fs_is_file() && lb.0.join("项目/子/乙.xml").fs_is_file());
         assert!(!la.0.join("项目").fs_exists());
@@ -487,6 +489,8 @@ mod tests {
         let (mut a, mut b) = (la.open(), lb.open());
         assert!(entry(&mut a, &p1).is_none() && entry(&mut a, &f).is_none() && entry(&mut a, &p2).is_none());
         let e1 = entry(&mut b, &p1).unwrap();
+        assert!(entry(&mut b, &f).unwrap().meta.sticky);
+        assert!(e1.meta.sticky);
         assert!(e1.meta.pinned && e1.meta.created == created, "the index's fields come along");
         assert!(entry(&mut b, &p2).unwrap().meta.width == PageWidth::Wide);
         assert_eq!(entry(&mut b, &p2).unwrap().meta.parent.as_deref(), Some(g.as_str()));

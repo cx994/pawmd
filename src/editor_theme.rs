@@ -72,5 +72,7 @@ pub fn callout_border_swatch(name: &str) -> Option<gpui::Hsla> { if crate::setti
 pub fn mono_font() -> &'static str { crate::themes::doc_font("pre.font") }
 
 impl Theme {
+    pub fn tag_text() -> gpui::Hsla { style().color("tag.color").unwrap_or_else(crate::theme::Theme::tag_text) }
+    pub fn tag_bg() -> gpui::Hsla { style().color("tag.background").unwrap_or_else(crate::theme::Theme::tag_bg) }
     pub fn icon() -> gpui::Hsla { if crate::theme::dark() { Self::text_code() } else { crate::theme::Theme::icon() } }
 }

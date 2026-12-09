@@ -54,11 +54,14 @@ pub fn spaced(s: &str) -> String {
 }
 
 /// `gaps` in rich text: nothing inside inline code or a link, and nothing
-/// beside an inline object (a formula, a mention …).
+/// beside an inline object (a formula, a mention …), or inside a tag.
 pub fn text_gaps(t: &RichText) -> Vec<usize> {
     let runs: Vec<(Range<usize>, &Marks)> = t.spans().collect();
+    let tags = crate::tags::scan(t);
     let at = |i: usize| runs.partition_point(|(r, _)| r.end <= i).min(runs.len().saturating_sub(1));
     gaps(&t.text, |a, b| {
+        let i = tags.partition_point(|r| r.end <= b);
+        if tags.get(i).is_some_and(|r| r.start <= a) { return true }
         let (Some((_, x)), Some((_, y))) = (runs.get(at(a)), runs.get(at(b))) else { return false };
         x.inline.is_some() || y.inline.is_some() || x.code && y.code || x.link.is_some() && x.link == y.link
     })
@@ -76,6 +79,14 @@ pub fn insert_spaces(t: &mut RichText, gaps: &[usize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_tags_together_when_spacing_rich_text() {
+        let t = RichText::plain("今天#项目A的设计，做3张图");
+        let mut out = t.clone();
+        insert_spaces(&mut out, &text_gaps(&t));
+        assert_eq!(out.text, "今天#项目A的设计，做 3 张图");
+    }
 
     #[test]
     fn spaces_between_han_and_latin() {

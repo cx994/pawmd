@@ -34,6 +34,7 @@ pub mod shown;
 pub mod siyuan;
 pub mod spacing;
 pub mod spell;
+pub mod stickies;
 pub mod store;
 pub mod table;
 pub mod tasks;
@@ -42,3 +43,5 @@ pub mod versions;
 pub mod vfs;
 pub mod whiteboard;
 pub mod top_folders;
+
+pub mod tags;

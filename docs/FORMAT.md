@@ -213,6 +213,25 @@ In a file, `~x~` is text (pasted Markdown still reads it as a strikethrough), a 
 
 Reading, `&#…;` and `&#x…;` anywhere in a line are the characters they name. Older builds read these lines as the text they spell (`&nbsp;`, `&#32;`, `<br>`); the library layout is unchanged, so `store::FORMAT` is too.
 
+### Tags
+
+Write tags as plain text, for example `#work/q4` or `今天#项目，继续整理`.
+End a tag with a space or punctuation. A slash separates levels; filtering for
+`work` also finds `work/q4`. Keys use NFC and lowercase. The editor uses the
+most common spelling in the library when showing counts. Tags have at most
+64 characters. The scanner ignores numeric-only labels, common hex colors,
+code, links and inline objects. It scans heading text, not the page title.
+The closing-hash syntax `#two words#` is not a single tag.
+
+Markdown properties `tags:` and `tag:` also contribute tags. PawMD reads YAML
+block lists, flow lists and comma- or space-separated values, and preserves
+the file header on save. Markdown escapes are decoded by the parser, so
+`\#word` can count as a tag in the editor even when the backslash is kept on disk.
+
+Both Markdown and DocxXML keep body tags as text. The local parse cache
+stores derived tags; nothing is written to library metadata. Tags never
+change whether a document is collected as a sticky note.
+
 ## DocxXML
 
 DocxXML is Feishu/Lark's XML document format. The canonical representation of every block appears in `crates/core/tests/fixtures/all-blocks.xml`. The `fixture_round_trips` test requires byte-for-byte equality after reading and writing it.

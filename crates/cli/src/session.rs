@@ -65,7 +65,8 @@ pub(crate) enum Pending {
     /// A document, Markdown file or board opened in this run (`key`).
     Create { key: String, folder: Option<String>, child_of: Option<String> },
     CreateTable { top: String, title: String, folder: Option<String>, csv: String },
-    Mkdir { top: String, name: String, folder: Option<String> },
+    Mkdir { top: String, name: String, folder: Option<String>, sticky: bool },
+    Sticky { id: String, on: bool },
     Rename { id: String, title: String },
     /// Into `folder` of top-level folder `top` (another one: the files go over), before
     /// sibling `before` (None: last); `placed`: a place was asked for.
@@ -519,6 +520,12 @@ impl Session {
             "set" => self.set(a),
             "create" => self.create(a),
             "mkdir" => self.mkdir(a),
+            "tags" => self.tags(a),
+            "tagged" => self.tagged(a),
+            "stickies" => self.stickies(a),
+            "sticky" => self.toggle_sticky(a),
+            "sticky_new" => self.new_sticky(a),
+            "sticky_append" => self.append_sticky(a),
             "rename" | "mv" | "trash" | "pin" | "unpin" | "duplicate" => self.entry_op(op, a),
             "links" => self.links(a),
             "path" => self.disk_path(a),
@@ -650,19 +657,69 @@ impl Session {
         Ok(json!(list))
     }
 
+    fn scoped_docs(&self, a: &Value) -> R<impl Iterator<Item = &Entry>> {
+        let (top, prefix) = match self.locate(arg(a, "folder"))? {
+            Some((k, f)) => (Some(k), f.map(|f| format!("{}/", self.folder_rel(Some(&f))))),
+            None => (None, None),
+        };
+        Ok(self.docs_list().filter(move |e| top.as_ref().is_none_or(|r| &e.top == r)
+            && prefix.as_ref().is_none_or(|p| e.meta.rel.starts_with(p))))
+    }
+
+    fn tag_filters(a: &Value) -> R<Vec<String>> {
+        let Some(value) = a.get("tags") else { return Ok(vec![]) };
+        let values = value.as_array().ok_or_else(|| fail("bad_args", "tags must be an array"))?;
+        values.iter().map(|v| {
+            let raw = v.as_str().unwrap_or("").trim_start_matches(fdl_core::tags::HASHES);
+            if !fdl_core::tags::valid(raw) { return Err(fail("bad_args", format!("invalid tag {v}"))); }
+            Ok(fdl_core::tags::key(raw))
+        }).collect()
+    }
+
+    fn tags(&self, a: &Value) -> R<Value> {
+        use fdl_core::tags::TagStat;
+        fn row(nodes: &std::collections::BTreeMap<String, TagStat>, key: &str, min: usize, tree: bool) -> Option<Value> {
+            let node = &nodes[key];
+            if node.docs.len() < min { return None }
+            let mut r = json!({"tag": node.shown, "docs": node.docs.len()});
+            if tree { r["children"] = json!(node.children.iter().filter_map(|k| row(nodes, k, min, true)).collect::<Vec<_>>()); }
+            Some(r)
+        }
+        let nodes = fdl_core::tags::catalog(self.scoped_docs(a)?);
+        let tree = flag(a, "tree");
+        Ok(json!(nodes.keys().filter(|k| !tree || !k.contains('/'))
+            .filter_map(|k| row(&nodes, k, num(a, "min").unwrap_or(1), tree)).collect::<Vec<_>>()))
+    }
+
+    fn tagged(&self, a: &Value) -> R<Value> {
+        let tags = Self::tag_filters(a)?;
+        if tags.is_empty() { return Err(fail("bad_args", "tagged needs a tag")); }
+        let mut rows: Vec<_> = self.scoped_docs(a)?.filter(|e| {
+            let has = |k: &String| e.tags.iter().any(|t| fdl_core::tags::matches(&t.key, k));
+            if flag(a, "any") { tags.iter().any(has) } else { tags.iter().all(has) }
+        }).collect();
+        rows.sort_by_cached_key(|e| self.label(e));
+        Ok(json!(rows.into_iter().take(num(a, "limit").unwrap_or(usize::MAX)).map(|e| {
+            let tags = e.tags.iter().map(|t| &t.key).collect::<std::collections::BTreeSet<_>>();
+            json!({"path": self.label(e), "id": e.id, "title": e.title, "tags": tags})
+        }).collect::<Vec<_>>()))
+    }
+
     /// Documents holding every word of `query` (any case) in their title or
     /// text, best first: the whole phrase in the title, then every word in
     /// the title, then the phrase in the text, then by how often the words
     /// occur. Each comes with its best-matching blocks.
     fn find(&mut self, a: &Value) -> R<Value> {
-        let q = need(a, "query")?.trim().to_lowercase();
+        let (q, mut tags) = fdl_core::tags::split_query(need(a, "query")?);
+        let q = q.to_lowercase();
+        tags.extend(Self::tag_filters(a)?);
         let words: Vec<&str> = q.split_whitespace().collect();
-        if words.is_empty() { return Err(fail("bad_args", "empty query")); }
-        let (in_top, base) = match self.locate(arg(a, "folder"))? { Some((k, f)) => (Some(k), self.folder_rel(f.as_deref())), None => (None, String::new()) };
+        if words.is_empty() && tags.is_empty() { return Err(fail("bad_args", "empty query")); }
         let limit = num(a, "limit").unwrap_or(20);
-        let mut hits: Vec<(usize, String, String)> = self.docs_list()
-            .filter(|e| (base.is_empty() || e.meta.rel.starts_with(&format!("{base}/"))) && in_top.as_ref().is_none_or(|r| &e.top == r))
+        let mut hits: Vec<(usize, String, String)> = self.scoped_docs(a)?
+            .filter(|e| tags.iter().all(|k| e.tags.iter().any(|t| fdl_core::tags::matches(&t.key, k))))
             .filter_map(|e| {
+                if words.is_empty() { return Some((0, e.id.clone(), self.label(e))); }
                 let (title, body) = (e.title.to_lowercase(), e.body.to_lowercase());
                 if !words.iter().all(|w| title.contains(w) || body.contains(w)) { return None; }
                 let often: usize = words.iter().map(|w| body.matches(w).count().min(50)).sum();
@@ -677,19 +734,34 @@ impl Session {
             let (path, title) = (self.docs[i].path.clone(), self.docs[i].title.clone());
             let all = blocks::items(&self.docs[i].doc);
             // A block's own text (containers hold none), scored: the phrase 3, every word 2, some word 1.
-            let mut found: Vec<(usize, usize, &blocks::Item)> = all.iter().enumerate().filter_map(|(n, it)| {
+            let mut found: Vec<_> = all.iter().enumerate().filter_map(|(n, it)| {
+                if words.is_empty() {
+                    if !it.block.kind.has_text() || matches!(it.block.kind, BlockKind::Code { .. }) { return None; }
+                    let hit = fdl_core::tags::scan(&it.block.text).into_iter().find(|r| {
+                        let raw = it.block.text.text[r.clone()].trim_start_matches(fdl_core::tags::HASHES).trim_matches(['/', '-']);
+                        let key = fdl_core::tags::key(raw);
+                        tags.iter().any(|k| fdl_core::tags::matches(&key, k))
+                    })?;
+                    return Some((1, n, it, Some(hit)));
+                }
                 if matches!(it.block.kind, BlockKind::Quote | BlockKind::Callout { .. } | BlockKind::Grid | BlockKind::Column { .. }) { return None; }
                 let t = blocks::text_of(it.block).to_lowercase();
                 let s = if t.contains(&q) { 3 } else if words.iter().all(|w| t.contains(w)) { 2 } else if words.iter().any(|w| t.contains(w)) { 1 } else { 0 };
-                (s > 0).then_some((s, n, it))
+                (s > 0).then_some((s, n, it, None))
             }).collect();
             found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let more = found.len().saturating_sub(5);
-            let shown: Vec<Value> = found.iter().take(5).map(|(_, _, it)| {
-                let t = blocks::text_of(it.block);
-                let low = t.to_lowercase();
-                let key = if low.contains(&q) { q.as_str() } else { words.iter().copied().find(|w| low.contains(w)).unwrap_or(&q) };
-                json!({ "ref": blocks::pin(it), "kind": blocks::kind_name(&it.block.kind), "text": snippet(&t, key) })
+            let shown: Vec<Value> = found.iter().take(5).map(|(_, _, it, hit)| {
+                let excerpt = if let Some(r) = hit {
+                    let t = &it.block.text.text;
+                    snippet_at(t, t[..r.start].chars().count(), t[r.clone()].chars().count())
+                } else {
+                    let t = blocks::text_of(it.block);
+                    let low = t.to_lowercase();
+                    let key = if low.contains(&q) { q.as_str() } else { words.iter().copied().find(|w| low.contains(w)).unwrap_or(&q) };
+                    snippet(&t, key)
+                };
+                json!({ "ref": blocks::pin(it), "kind": blocks::kind_name(&it.block.kind), "text": excerpt })
             }).collect();
             let mut r = json!({ "path": path, "title": title, "rev": self.docs[i].rev, "hits": shown });
             if more > 0 { r["more_hits"] = json!(more); }
@@ -944,7 +1016,7 @@ impl Session {
             Some(k) => return Err(fail("bad_args", format!("kind {k:?}: a new file is a doc, md, board or table"))),
         };
         // A folder made earlier in this run exists only by its path until commit.
-        let made = self.pending.iter().find_map(|p| match p { Pending::Mkdir { top, name, folder: f } if folder.as_deref().map(|s| s.trim_matches('/')) == Some(&self.full_path(top, &join(&self.folder_rel(f.as_deref()), name))) => Some((top.clone(), join(&self.folder_rel(f.as_deref()), name))), _ => None });
+        let made = self.pending.iter().find_map(|p| match p { Pending::Mkdir { top, name, folder: f, .. } if folder.as_deref().map(|s| s.trim_matches('/')) == Some(&self.full_path(top, &join(&self.folder_rel(f.as_deref()), name))) => Some((top.clone(), join(&self.folder_rel(f.as_deref()), name))), _ => None });
         // 新建子文档: under a document (or a folder with a 正文); it lands in that folder, made at commit.
         let child_of = match arg(a, "child_of") {
             Some(_) if folder.is_some() => return Err(fail("usage", "--child-of and --in both say where; pass one")),
@@ -982,11 +1054,109 @@ impl Session {
         Ok(self.info(self.docs.len() - 1))
     }
 
+    fn sticky_entries(&self) -> Vec<Entry> {
+        let mut entries = self.entries.clone();
+        for p in &self.pending {
+            if let Pending::Sticky { id, on } = p && let Some(e) = entries.iter_mut().find(|e| e.id == *id) {
+                e.meta.sticky = *on;
+            }
+        }
+        entries
+    }
+
+    fn stickies(&self, a: &Value) -> R<Value> {
+        use fdl_core::stickies::{StickyIndex, StickySource, sticky_docs};
+        let filter = match arg(a, "source") {
+            None => None,
+            Some("folder") => Some(StickySource::Folder),
+            Some("collected") => Some(StickySource::Collected),
+            Some(_) => return Err(fail("bad_args", "source must be folder or collected")),
+        };
+        let entries = self.sticky_entries();
+        let index = StickyIndex::new(&entries);
+        Ok(json!(sticky_docs(&entries, &index).into_iter().filter(|(_, s)| filter.is_none_or(|f| f == *s))
+            .map(|(e, s)| json!({ "id": e.id, "title": e.title, "path": self.label(e),
+                "source": match s { StickySource::Folder => "folder", StickySource::Collected => "collected" } }))
+            .collect::<Vec<_>>()))
+    }
+
+    fn toggle_sticky(&mut self, a: &Value) -> R<Value> {
+        use fdl_core::stickies::{StickyIndex, StickySource};
+        let i = self.doc_arg(a)?;
+        let id = self.docs[i].id.clone().ok_or_else(|| fail("bad_args", "save the new document before collecting it"))?;
+        let on = a.get("on").and_then(Value::as_bool).ok_or_else(|| fail("bad_args", "on must be a boolean"))?;
+        let entries = self.sticky_entries();
+        let e = entries.iter().find(|e| e.id == id && fdl_core::stickies::is_document(e))
+            .ok_or_else(|| fail("bad_kind", "only library documents can be collected"))?;
+        let source = StickyIndex::new(&entries).members.get(&id).copied();
+        if source == Some(StickySource::Folder) && !on {
+            return Err(fail("bad_args", "this note is in a Stickies folder; move it out first"));
+        }
+        if source.is_some() != on { self.pending.push(Pending::Sticky { id: id.clone(), on }); }
+        Ok(json!({ "id": id, "path": self.label(e), "sticky": on }))
+    }
+
+    fn sticky_landing(&self) -> R<(String, Option<String>)> {
+        let (top, _) = self.landing(None)?;
+        let folder = fdl_core::stickies::find_sticky_folder(self.entries.iter().filter(|e| e.top == top), "");
+        Ok((top, folder))
+    }
+
+    fn new_sticky(&mut self, a: &Value) -> R<Value> {
+        let (top, folder) = self.sticky_landing()?;
+        let rel = if let Some(folder) = folder {
+            self.folder_rel(Some(&folder))
+        } else if let Some(name) = self.pending.iter().find_map(|p| match p {
+            Pending::Mkdir { top: key, name, sticky: true, .. } if *key == top => Some(name.clone()),
+            _ => None,
+        }) { name } else {
+            let name = (1..).map(|n| if n == 1 { "Sticky Notes".to_string() } else { format!("Sticky Notes {n}") })
+                .find(|name| !self.entries.iter().any(|e| e.top == top && e.meta.rel.trim_end_matches('/').eq_ignore_ascii_case(name)))
+                .unwrap();
+            self.pending.push(Pending::Mkdir { top: top.clone(), name: name.clone(), folder: None, sticky: true });
+            name
+        };
+        let title = arg(a, "title").unwrap_or("Sticky");
+        self.create(&json!({ "title": title, "folder": self.full_path(&top, &rel), "kind": "md", "md": arg(a, "md") }))
+    }
+
+    fn append_sticky(&mut self, a: &Value) -> R<Value> {
+        let md = need(a, "text")?;
+        if md.trim().is_empty() { return Err(fail("bad_args", "append needs text")); }
+        let doc = if let Some(spec) = arg(a, "doc") {
+            let i = self.doc_arg(&json!({ "doc": spec }))?;
+            let entries = self.sticky_entries();
+            let index = fdl_core::stickies::StickyIndex::new(&entries);
+            let id = self.docs[i].id.as_ref().filter(|id| index.members.contains_key(*id))
+                .ok_or_else(|| fail("bad_args", "--to must name a sticky note"))?;
+            id.clone()
+        } else {
+            let (top, folder) = self.sticky_landing()?;
+            if let Some(e) = self.entries.iter().find(|e| e.top == top && folder.is_some() && e.meta.parent == folder
+                && fdl_core::stickies::is_document(e)
+                && (e.title == "速记" || e.title == "桌面便签" || e.title.eq_ignore_ascii_case("Quick Sticky") || e.title.eq_ignore_ascii_case("Sticky Note")))
+            { e.id.clone() }
+            else {
+                let rel = folder.as_deref().map(|id| self.folder_rel(Some(id))).or_else(|| {
+                    self.pending.iter().find_map(|p| match p {
+                        Pending::Mkdir { top: key, name, sticky: true, .. } if *key == top => Some(name.clone()),
+                        _ => None,
+                    })
+                });
+                let staged = rel.map(|rel| self.full_path(&top, &join(&rel, "Quick Sticky.md")))
+                    .and_then(|path| self.docs.iter().find(|d| d.id.is_none() && d.top == top && d.path == path));
+                if let Some(d) = staged { d.key.clone() }
+                else { return self.new_sticky(&json!({ "title": "Quick Sticky", "md": md })); }
+            }
+        };
+        self.insert(&json!({ "doc": doc, "md": md, "to": "end" }))
+    }
+
     fn mkdir(&mut self, a: &Value) -> R<Value> {
         let name = need(a, "name")?.trim().to_string();
         let (top, f) = self.landing(arg(a, "folder"))?;
         let path = self.full_path(&top, &join(&self.folder_rel(f.as_deref()), &fdl_core::store::file_name_for(&name)));
-        self.pending.push(Pending::Mkdir { top, name, folder: f });
+        self.pending.push(Pending::Mkdir { top, name, folder: f, sticky: false });
         Ok(json!({ "path": path, "mkdir": true }))
     }
 
@@ -1136,8 +1306,9 @@ impl Session {
                     self.refresh();
                     report.push(json!({ "path": self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default(), "action": "created" }));
                 }
-                Pending::Mkdir { top, name, folder } => {
+                Pending::Mkdir { top, name, folder, sticky } => {
                     let id = self.lib(&top)?.create_folder(&name, folder.as_deref())?;
+                    if sticky { self.lib(&top)?.set_sticky(&id, true)?; }
                     self.refresh();
                     report.push(json!({ "path": self.full_path(&top, &self.folder_rel(Some(&id))), "action": "folder created" }));
                 }
@@ -1167,6 +1338,12 @@ impl Session {
                     self.lib_of(&id)?.delete(&id, None)?;
                     self.refresh();
                     report.push(json!({ "path": from, "action": "moved to trash" }));
+                }
+                Pending::Sticky { id, on } => {
+                    let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
+                    self.lib_of(&id)?.set_sticky(&id, on)?;
+                    self.refresh();
+                    report.push(json!({ "path": path, "action": if on { "added to Stickies" } else { "removed from Stickies" } }));
                 }
                 Pending::Pin { id, on } => {
                     let path = self.entry_by_id(&id).map(|e| self.label(e)).unwrap_or_default();
@@ -1292,7 +1469,7 @@ impl Session {
         Some(match p {
             Pending::Create { .. } => return None,
             Pending::CreateTable { top, title, folder, .. } => json!({ "path": self.full_path(top, &join(folder.as_deref().unwrap_or(""), title)), "action": "would create 数据库" }),
-            Pending::Mkdir { top, name, folder } => json!({ "path": self.full_path(top, &join(&self.folder_rel(folder.as_deref()), name)), "action": "would create folder" }),
+            Pending::Mkdir { top, name, folder, .. } => json!({ "path": self.full_path(top, &join(&self.folder_rel(folder.as_deref()), name)), "action": "would create folder" }),
             Pending::Rename { id, title } => json!({ "path": rel(id), "action": "would rename", "to": title }),
             Pending::Move { id, top, folder, before, .. } => {
                 let mut v = json!({ "path": rel(id), "action": "would move", "to": self.full_path(top, &self.folder_rel(folder.as_deref())) });
@@ -1301,6 +1478,7 @@ impl Session {
             }
             Pending::Trash { id } => json!({ "path": rel(id), "action": "would move to trash" }),
             Pending::Untrash { title, .. } => json!({ "path": title, "action": "would restore from trash" }),
+            Pending::Sticky { id, on } => json!({ "path": rel(id), "action": if *on { "would add to Stickies" } else { "would remove from Stickies" } }),
             Pending::Pin { id, on } => json!({ "path": rel(id), "action": if *on { "would pin" } else { "would unpin" } }),
             Pending::Duplicate { id, title } => json!({ "path": rel(id), "action": "would duplicate", "to": title }),
             Pending::Import { top, path, folder } => json!({ "path": path.display().to_string(), "action": "would import", "to": self.full_path(top, folder.as_deref().unwrap_or("")) }),
@@ -1333,10 +1511,14 @@ fn snippet(text: &str, q: &str) -> String {
     let flat = text.replace('\n', " ");
     let low = flat.to_lowercase();
     let Some(at) = low.find(q) else { return blocks::clip(&flat, 120) };
-    let chars: Vec<char> = flat.chars().collect();
-    let at = low[..at].chars().count();
-    let (from, to) = (at.saturating_sub(50), (at + q.chars().count() + 70).min(chars.len()));
-    format!("{}{}{}", if from > 0 { "…" } else { "" }, chars[from..to].iter().collect::<String>(), if to < chars.len() { "…" } else { "" })
+    snippet_at(&flat, low[..at].chars().count(), q.chars().count())
+}
+
+fn snippet_at(text: &str, at: usize, len: usize) -> String {
+    let from = at.saturating_sub(50);
+    let mut chars = text.chars().skip(from);
+    let excerpt = chars.by_ref().take(at + len + 70 - from).map(|c| if c == '\n' { ' ' } else { c }).collect::<String>();
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, excerpt, if chars.next().is_some() { "…" } else { "" })
 }
 
 fn sub_text(b: &Block) -> String {

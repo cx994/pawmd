@@ -134,8 +134,7 @@ impl Workspace {
     }
 
     pub(crate) fn open_folder(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let saved_sticky = crate::sticky_store::with_state(cx, |s| s.folder_id.clone());
-        if crate::sticky_store::find_sticky_folder(&self.entries, &saved_sticky).as_deref() == Some(id) {
+        if self.sticky_index().folder_ids.contains(id) {
             self.show_view(View::Stickies, cx);
             return true;
         }
@@ -154,6 +153,8 @@ impl Workspace {
         self.schedule_view_state(cx);
         if self.manual_page_sort() { let _s = crate::devtools::span("manual-order"); self.prepare_manual_order(false, cx); }
         self.folder_current = Some(id.to_string());
+        self.stickies.more = None;
+        self.close_tag_filters_except(View::Folder);
         self.view = View::Folder;
         self.row_menu = None;
         self.create_menu = None;

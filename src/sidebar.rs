@@ -224,18 +224,13 @@ impl Workspace {
 
         let (overdue, today) = crate::todos_view::attention_count_for(self, cx);
         let attention = overdue + today;
-        let saved_sticky_folder = crate::sticky_store::with_state(cx, |s| s.folder_id.clone());
-        let sticky_folder = crate::sticky_store::find_sticky_folder(&self.entries, &saved_sticky_folder);
-        self.folder_drag.sticky_folder = sticky_folder.clone();
-        let in_sticky_doc = self.view == View::Doc
-            && sticky_folder.as_deref().is_some_and(|fid| {
-                self.current.as_deref().is_some_and(|cid| {
-                    self.entries.iter().find(|e| e.id == cid).and_then(|e| e.meta.parent.as_deref()) == Some(fid)
-                })
-            });
+        let index = self.sticky_index();
+        let in_sticky_doc = self.view == View::Doc && self.current.as_ref().is_some_and(|id| index.members.contains_key(id));
         let todos_active = self.view == View::Todos;
         let stickies_active = self.view == View::Stickies || in_sticky_doc;
-        let stickies_pinned = crate::stickies_view::pinned_count(cx);
+        let total = index.members.len();
+        let desktop = crate::sticky_store::with_state(cx, |s| s.pinned.iter().filter(|p| index.members.contains_key(&p.doc_id)).count());
+        drop(index);
         let nav_row = |id: &'static str, glyph: &'static str, title: &'static str, active: bool, badge: Option<crate::design::Badge>, view: View, cx: &mut Context<Self>| {
             crate::design::focus::focusable(div()
                 .id(id)
@@ -262,7 +257,7 @@ impl Workspace {
         let todos_badge = (attention > 0).then(|| {
             if overdue > 0 { crate::design::Badge::destructive(attention.to_string()) } else { crate::design::Badge::new(attention.to_string()) }
         });
-        let stickies_badge = (stickies_pinned > 0).then(|| crate::design::Badge::new(stickies_pinned.to_string()));
+        let stickies_badge = (total > 0).then(|| crate::design::Badge::new(total.to_string()));
         let nav = div()
             .flex_none()
             .px(px(SB_X))
@@ -271,7 +266,10 @@ impl Workspace {
             .flex_col()
             .gap(px(ROW_GAP))
             .child(nav_row("nav-todos", "list-todo", crate::settings::tr("待办与提醒", "Todos & Reminders"), todos_active, todos_badge, View::Todos, cx))
-            .child(nav_row("nav-stickies", "sticky-note", crate::settings::tr("便签", "Sticky Notes"), stickies_active, stickies_badge, View::Stickies, cx));
+            .child(nav_row("nav-stickies", "sticky-note", crate::settings::tr("便签", "Sticky Notes"), stickies_active, stickies_badge, View::Stickies, cx)
+                .tip(&crate::localized_format!("{total} 张便签 · {desktop} 张在桌面", "{total} stickies · {desktop} on desktop"), None)
+                .child(canvas({ let bounds = self.folder_drag.stickies_bounds.clone(); move |b, _, _| bounds.set(Some(b)) }, |_, _, _, _| {}).absolute().inset_0()))
+            .child(nav_row("nav-tags", "ft-number", crate::settings::tr("标签", "Tags"), self.view == View::Tags, None, View::Tags, cx));
 
         // 置顶 and 我的文档's heading stand still above the list, as 我的文档's own header (the
         // maintainer, 2026-11-25): the rows scroll under it, and so does the scrollbar's track.
@@ -540,6 +538,15 @@ impl Workspace {
     }
 
     /// 批量创建副本: a "… 副本" of each checked row, folders with everything in them; leaves 批量操作.
+    pub(crate) fn collect_batch(&mut self, cx: &mut Context<Self>) {
+        let ids = self.batch.iter().flatten().map(|id| self.note_or(id))
+            .filter(|id| self.entries.iter().any(|e| e.id == *id && fdl_core::stickies::is_document(e)))
+            .collect();
+        self.row_menu = None;
+        cx.defer(move |cx| crate::sticky_store::change_collection(ids, true, cx));
+        cx.notify();
+    }
+
     pub(crate) fn batch_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.checked();
         if !ids.is_empty() { self.copy_docs(&ids, false, crate::settings::tr("批量创建副本", "Duplicate selection"), window, cx); }
@@ -604,6 +611,20 @@ impl Workspace {
             )
     }
 
+    fn sticky_menu_extra(&self, doc: &str) -> f32 {
+        if self.sticky_index().members.get(doc) == Some(&crate::sticky_store::StickySource::Folder) {
+            crate::design::menu::described_extra()
+        } else { 0. }
+    }
+
+    fn doc_menu_height(&self, doc: &str, child: bool, convertible: bool) -> f32 {
+        let entry = self.entries.iter().find(|e| e.id == doc);
+        let collect = entry.is_some_and(fdl_core::stickies::is_document);
+        let extra = usize::from(child) + usize::from(collect) + usize::from(collect && !cfg!(target_family = "wasm"))
+            + usize::from(convertible && entry.is_some_and(|e| e.meta.kind.is_doc()));
+        row_menu_height(ROW_ITEMS + extra, ROW_DIVIDERS) + self.sticky_menu_extra(doc)
+    }
+
     fn more_button(&self, e: &Entry, key: &str, cx: &mut Context<Self>) -> Button {
         let id = e.id.clone();
         let slot = format!("{key}-{}", e.id);
@@ -633,7 +654,7 @@ impl Workspace {
                     if open { w.row_menu = None; cx.notify(); return; }
                     // Hung from the measured button, never the pointer; above it when there's no room below.
                     let Some(b) = lookup.borrow().get(&slot2).copied() else { return };
-                    let menu_h = row_menu_height(ROW_ITEMS + usize::from(w.takes_children(&id)), ROW_DIVIDERS);
+                    let menu_h = w.doc_menu_height(&w.note_or(&id), !cfg!(target_os = "ios") && w.takes_children(&id), w.note_or(&id) == id);
                     let (pos, corner) = crate::design::hang(b, crate::design::Align::Start, Some(menu_h));
                     w.row_menu = Some(RowMenu { id: id.clone(), pos, corner, sub: false, batch: false, from: Some(from.clone()) });
                     window.focus(&w.focus, cx);
@@ -644,7 +665,7 @@ impl Workspace {
             .on_click(crate::design::focus::keyboard_click(cx.listener(move |w, _, _, cx| {
                 if open { w.row_menu = None; cx.notify(); return; }
                 let Some(b) = klookup.borrow().get(&kslot).copied() else { return };
-                let menu_h = row_menu_height(ROW_ITEMS + usize::from(w.takes_children(&kid)), ROW_DIVIDERS);
+                let menu_h = w.doc_menu_height(&w.note_or(&kid), !cfg!(target_os = "ios") && w.takes_children(&kid), w.note_or(&kid) == kid);
                 let (pos, corner) = crate::design::hang(b, crate::design::Align::Start, Some(menu_h));
                 w.row_menu = Some(RowMenu { id: kid.clone(), pos, corner, sub: false, batch: false, from: Some(kfrom.clone()) });
                 cx.notify();
@@ -853,6 +874,8 @@ impl Workspace {
                 })
             }))
             .child(title)
+            .when(self.sticky_index().members.get(e.note.as_deref().unwrap_or(&e.id)) == Some(&crate::sticky_store::StickySource::Collected),
+                |d| d.child(icon("sticky-note", 12., Theme::icon()).opacity(0.65).flex_none()))
             // A folder's "…" and "+" sit in the same columns as the header's 批量操作
             // and 新建: "…" manages the folder, "+" makes things in it (文件夹 is the
             // menu's last entry, so a separate new-folder button would be a third entry).
@@ -876,10 +899,13 @@ impl Workspace {
         let doc = self.note_or(&m.id);
         // iOS offers no 新建子文档: child pages are kept low-key, for Feishu's documents (#357)
         let child = !m.batch && !cfg!(target_os = "ios") && self.takes_children(&m.id);
-        let Some((pinned, kind, markdown)) = self.entries.iter().find(|e| e.id == doc).map(|e| (e.meta.pinned, e.meta.kind, e.meta.markdown)) else { return vec![] };
-        let desktop_sticky = !m.batch && !cfg!(target_family = "wasm") && kind.is_doc();
+        let Some(entry) = self.entries.iter().find(|e| e.id == doc) else { return vec![] };
+        let (pinned, kind, markdown) = (entry.meta.pinned, entry.meta.kind, entry.meta.markdown);
+        let can_collect = fdl_core::stickies::is_document(entry);
+        let desktop_sticky = !m.batch && !cfg!(target_family = "wasm") && can_collect;
         let on_desktop = desktop_sticky && crate::sticky_note::is_pinned_to_desktop(&doc, cx);
         let sticky_id = doc.clone();
+        let collect = !self.sticky_index().members.contains_key(&doc);
         let convertible = !m.batch && kind.is_doc() && doc == m.id;
         let item = |id: &'static str, ic: &'static str, label: &'static str| MenuItem::new(id).icon(ic).label(crate::settings::label(label));
         let divider = MenuSeparator::new;
@@ -897,6 +923,7 @@ impl Workspace {
                 .child(MenuLabel::new(crate::localized_format!("已选 {n} 项", "Selected: {n}")))
                 .child(item("bm-copy", "copy", crate::settings::text("创建副本")).on_click(cx.listener(|w, _, window, cx| w.batch_copy(window, cx))))
                 .child(item("bm-move", "folder-input", crate::settings::text("移动到")).on_click(cx.listener(|w, _, window, cx| w.batch_move(window, cx))))
+                .child(item("bm-sticky", "sticky-note", crate::settings::tr("加入便签", "Add to Stickies")).on_click(cx.listener(|w, _, _, cx| w.collect_batch(cx))))
                 .child(item("bm-delete", "bin", crate::settings::text("删除")).on_click(cx.listener(|w, _, _, cx| w.ask_batch_delete(cx))));
             return vec![
                 deferred(anchored().anchor(m.corner).position(m.pos).snap_to_window_with_margin(px(8.)).child(menu.fit(crate::design::room(m.pos, m.corner))))
@@ -969,15 +996,23 @@ impl Workspace {
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, _, cx| w.toggle_pin(&pin, cx))),
             )
+            .when(can_collect, |d| {
+                let id = doc.clone();
+                d.child(self.sticky_row("rm-sticky", &doc).on_hover(set_sub(false))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        w.row_menu = None;
+                        let id = id.clone();
+                        cx.defer(move |cx| crate::sticky_store::change_collection(vec![id], collect, cx));
+                        cx.notify();
+                    })))
+            })
             .when(desktop_sticky, |d| d.child(
                 item("rm-desktop-sticky", "sticky-note", if on_desktop { crate::settings::tr("取消贴到桌面", "Unpin from Desktop") } else { crate::settings::tr("贴到桌面", "Pin to Desktop") })
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, _, cx| {
                         w.row_menu = None;
-                        let id = sticky_id.clone();
-                        let next = !on_desktop;
-                        cx.defer(move |cx| { crate::sticky_note::toggle_pin_to_desktop(id, cx); });
-                        w.show_toast(if next { crate::settings::tr("已贴到桌面", "Pinned to desktop") } else { crate::settings::tr("已取消贴到桌面", "Unpinned from desktop") }, cx);
+                        w.toggle_desktop_pin(sticky_id.clone(), cx);
+                        cx.notify();
                     })),
             ))
             .child(divider())
@@ -1004,8 +1039,7 @@ impl Workspace {
                     .on_hover(set_sub(false))
                     .on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del, cx))),
             );
-        let extra = usize::from(child) + usize::from(desktop_sticky) + usize::from(convertible);
-        let menu_h = row_menu_height(ROW_ITEMS + extra, ROW_DIVIDERS);
+        let menu_h = self.doc_menu_height(&doc, child, convertible);
         // From the "…" button: where `design::hang` put it (under the button, or above when there's no
         // room below). From a right-click: at the pointer.
         let (origin, corner) = (m.pos, m.corner);
@@ -1027,7 +1061,7 @@ impl Workspace {
             record.set(None);
             // Level the submenu's first item with 下载: only 新建子文档 comes before it
             // (转换为 Markdown is after it).
-            let top = row_sub_top(menu_top + (usize::from(child) + usize::from(desktop_sticky)) as f32 * ROW_ITEM);
+            let top = row_sub_top(menu_top + (usize::from(child) + usize::from(can_collect) + usize::from(desktop_sticky)) as f32 * ROW_ITEM + self.sticky_menu_extra(&doc));
             let menu_w = ROW_MENU_W;
             let left = match corner {
                 Anchor::TopRight | Anchor::BottomRight => origin.x - px(menu_w),

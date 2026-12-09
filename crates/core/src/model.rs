@@ -1331,6 +1331,15 @@ impl Document {
         walk(&self.blocks, &mut f);
     }
 
+    /// Derived body tags, including heading lines and rich-text table cells.
+    pub fn tags(&self) -> Vec<crate::tags::DocTag> {
+        let mut tags = crate::tags::Collector::default();
+        self.for_each_block(|b| {
+            if b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }) { tags.block(&b.text); }
+        });
+        tags.finish()
+    }
+
     /// Every link (`[text](url)`), in order, tables' cells included.
     pub fn links(&self) -> Vec<String> {
         let mut out = vec![];

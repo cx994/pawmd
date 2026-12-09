@@ -496,6 +496,15 @@ pub fn on_library_listed(cx: &mut App) {
     init(cx);
     if let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() {
         if store.loading() { return; }
+        if let Err(e) = sticky_store::migrate_membership(cx) {
+            report_error(&e.to_string(), cx);
+            return;
+        }
+        let entries = store.listed_rows();
+        let index = sticky_store::StickyIndex::new(&entries);
+        let excluded: std::collections::HashSet<_> = sticky_store::with_state(cx, |s| entries.iter()
+            .filter(|e| s.migrated_libraries.contains(&e.top) && !index.members.contains_key(&e.id))
+            .map(|e| e.id.as_str()).collect());
         let ids = sticky_store::with_state(cx, |s| s.pinned.iter().map(|p| p.doc_id.clone()).collect::<Vec<_>>());
         use fdl_core::vfs::PathExt;
         let missing = store.listed(|groups| {
@@ -509,11 +518,12 @@ pub fn on_library_listed(cx: &mut App) {
                 if s.confirmed_deleted(id) { deleted.insert(id.as_str()); }
             }
         });
-        for id in sticky_store::mutate(cx, |s| s.reconcile(true, |id| deleted.contains(id))) {
+        for id in sticky_store::mutate(cx, |s| s.reconcile(true, |id| deleted.contains(id) || excluded.contains(id))) {
             remove_runtime_pin(&id, cx);
         }
     }
     sticky_content::listing_changed(cx);
+    restore_cards(cx);
     for h in cx.global::<Runtime>().cards.values().copied().collect::<Vec<_>>() {
         let _ = h.update(cx, |v, _, cx| v.invalidate(cx));
     }
@@ -530,7 +540,6 @@ pub fn maybe_auto_open(cx: &mut App) {
     {
         dispatch(Event::OpenExplicit { target: Target::Master, held: true }, cx);
     }
-    restore_cards(cx);
 }
 
 pub fn is_pinned_to_desktop(id: &str, cx: &App) -> bool { sticky_store::with_state(cx, |s| s.is_pinned(id)) }
@@ -608,15 +617,29 @@ fn capture_placements(cx: &mut App) {
     }
 }
 
-pub fn pin_to_desktop(id: String, cx: &mut App) {
+fn add_desktop_pin(id: &str, cx: &mut App) -> bool {
     init(cx);
+    if let Err(e) = sticky_store::set_collection(&[id], true, cx) {
+        report_error(&e.to_string(), cx);
+        return false;
+    }
     let p = settings::prefs();
     sticky_store::mutate(cx, |s| {
-        if !s.is_pinned(&id) { s.pin(id.clone(), p.sticky_opacity, p.sticky_on_top).mode = StickyDisplayMode::Docked; }
+        if !s.is_pinned(id) { s.pin(id.to_string(), p.sticky_opacity, p.sticky_on_top).mode = StickyDisplayMode::Docked; }
     });
-    sticky_content::ensure(&id, cx);
+    sticky_content::ensure(id, cx);
     ensure_rail(cx);
-    if open_card(&id, true, cx) {
+    true
+}
+
+pub fn dock_sticky(id: &str, cx: &mut App) {
+    if add_desktop_pin(id, cx) { queue_changed(cx); }
+}
+
+pub fn pin_to_desktop(id: String, cx: &mut App) -> bool {
+    if !add_desktop_pin(&id, cx) { return false; }
+    let opened = open_card(&id, true, cx);
+    if opened {
         let was_hidden = desktop_stickies_hidden(cx);
         sticky_store::mutate(cx, |s| {
             if let Some(p) = s.get_pinned_mut(&id) { p.mode = StickyDisplayMode::PoppedOut; }
@@ -625,6 +648,7 @@ pub fn pin_to_desktop(id: String, cx: &mut App) {
         if was_hidden { restore_cards(cx); }
     }
     queue_changed(cx);
+    opened
 }
 
 fn queue_changed(cx: &mut App) {
@@ -681,9 +705,37 @@ pub fn unpin_from_desktop(id: &str, cx: &mut App) {
     queue_changed(cx);
 }
 
-pub fn toggle_pin_to_desktop(id: String, cx: &mut App) -> bool {
-    if is_pinned_to_desktop(&id, cx) { unpin_from_desktop(&id, cx); false }
-    else { pin_to_desktop(id, cx); true }
+pub fn clear_collection_pins(ids: &std::collections::HashSet<&str>, cx: &mut App) -> bool {
+    if ids.is_empty() { return false; }
+    init(cx);
+    let removed = sticky_store::mutate(cx, |s| s.reconcile(true, |id| ids.contains(id)));
+    for id in &removed { remove_runtime_pin(id, cx); }
+    if !removed.is_empty() { notify_workspace_views(cx); }
+    !removed.is_empty()
+}
+
+pub fn remove_from_stickies(id: &str, cx: &mut App) -> anyhow::Result<()> {
+    sticky_store::set_collection(&[id], false, cx)
+}
+
+pub fn toggle_pin_to_desktop(id: String, cx: &mut App) -> Option<bool> {
+    if is_pinned_to_desktop(&id, cx) { unpin_from_desktop(&id, cx); Some(false) }
+    else { pin_to_desktop(id, cx).then_some(true) }
+}
+
+impl crate::app::Workspace {
+    pub(crate) fn toggle_desktop_pin(&self, id: String, cx: &mut Context<Self>) {
+        let workspace = cx.weak_entity();
+        cx.defer(move |cx| {
+            let result = toggle_pin_to_desktop(id, cx);
+            let (kind, message) = match result {
+                Some(true) => (crate::ui::ToastKind::Success, tr("已贴到桌面", "Pinned to desktop").into()),
+                Some(false) => (crate::ui::ToastKind::Success, tr("已取消贴到桌面", "Unpinned from desktop").into()),
+                None => (crate::ui::ToastKind::Error, error(cx).unwrap_or_else(|| tr("无法打开桌面便签", "Could not open desktop card").into())),
+            };
+            let _ = workspace.update(cx, |w, cx| w.show_toast_kind(kind, &message, cx));
+        });
+    }
 }
 
 pub fn set_desktop_stickies_hidden(hidden: bool, cx: &mut App) {
@@ -699,7 +751,11 @@ pub fn set_desktop_stickies_hidden(hidden: bool, cx: &mut App) {
 pub fn toggle_desktop_stickies_visible(cx: &mut App) { set_desktop_stickies_hidden(!desktop_stickies_hidden(cx), cx); }
 
 fn restore_cards(cx: &mut App) {
-    let pins = sticky_store::with_state(cx, |s| s.pinned.clone());
+    if sticky_store::with_state(cx, |s| s.pinned.is_empty()) { return; }
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else { return };
+    if store.loading() { return; }
+    let index = sticky_store::StickyIndex::new(&store.listed_rows());
+    let pins = sticky_store::with_state(cx, |s| s.pinned.iter().filter(|p| index.members.contains_key(&p.doc_id)).cloned().collect::<Vec<_>>());
     for p in &pins { sticky_content::ensure(&p.doc_id, cx); }
     if !desktop_stickies_hidden(cx) {
         for p in pins.into_iter().filter(|p| p.mode == StickyDisplayMode::PoppedOut) { open_card(&p.doc_id, false, cx); }

@@ -51,6 +51,9 @@ pub struct Meta {
     pub modified: u64,
     #[serde(default)]
     pub pinned: bool,
+    /// A collected document, or a folder whose subtree belongs to Stickies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sticky: bool,
     /// Its place in 置顶, a fractional index across every top-level folder (`pins`);
     /// `None` for a pin from before there was one (or another build's), placed by `pinned_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,7 +179,7 @@ fn catalogue_closed_default() -> bool { true }
 impl Default for Meta {
     fn default() -> Self {
         Self {
-            folder: None, top_order: None, created: 0, modified: 0, pinned: false, pin_order: None, pinned_at: 0, opened: 0,
+            folder: None, top_order: None, created: 0, modified: 0, pinned: false, sticky: false, pin_order: None, pinned_at: 0, opened: 0,
             width: PageWidth::default(), catalogue_closed: true,
             parent: None, order: 0, starred: 0, reading: false,
             info: InfoRow::default(), refs_hidden: false, kept: false, table_widths: vec![], folds: vec![],
@@ -385,6 +388,7 @@ pub struct Entry {
     pub tasks: Vec<crate::model::DocTask>,
     /// Its @文档 mentions, for the 反向引用 of the documents they point at.
     pub links: Vec<crate::model::DocLink>,
+    pub tags: Vec<crate::tags::DocTag>,
     /// A folder's 正文 (#357): the document of the folder's own name inside
     /// it (`方案/方案.xml`), shown as a document with child pages.
     pub note: Option<String>,
@@ -544,7 +548,7 @@ pub struct ListProgress { pub done: std::sync::atomic::AtomicUsize, pub total: s
 struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, reminders: Vec<crate::model::InlineReminder>, tasks: Vec<crate::model::DocTask>, links: Vec<crate::model::DocLink>,
     /// Plain links to files, as written (`layout::file_link`), and the pictures and attachments
     /// a move can break, as paths from the file (`Store::file_refs`): what a move may have to rewrite.
-    files: Vec<String> }
+    files: Vec<String>, tags: Vec<crate::tags::DocTag> }
 
 /// `Store::parsed` kept between launches (#170): reading every document again
 /// on launch took ~0.45 s a file on Windows, where each read is scanned. By
@@ -552,7 +556,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
 /// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 8;
+const PARSED_CACHE: u32 = 10;
 
 #[derive(Serialize, Deserialize)]
 struct ParsedCache { version: String, docs: HashMap<PathBuf, CachedDoc> }
@@ -570,6 +574,8 @@ struct CachedDoc {
     links: Vec<(String, usize, Vec<(String, Option<String>)>)>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    tags: Vec<crate::tags::DocTag>,
 }
 
 /// A document's plain links to files, and its `[[…]]` links (`quiet-wiki:`, which a move may
@@ -696,6 +702,8 @@ struct Attached {
     modified: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sticky: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     starred: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,12 +737,12 @@ type DiskIndex = BTreeMap<String, Attached>;
 
 impl Attached {
     fn of(id: &str, m: &Meta) -> Self {
-        Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, starred: 0, pin_order: m.pin_order.clone(), pinned_at: m.pinned_at, order: m.order, top_order: m.top_order,
+        Attached { id: id.to_string(), created: m.created, modified: m.modified, pinned: m.pinned, sticky: m.sticky, starred: 0, pin_order: m.pin_order.clone(), pinned_at: m.pinned_at, order: m.order, top_order: m.top_order,
             width: m.width, catalogue_closed: m.catalogue_closed, reading: m.reading, info: m.info, refs_hidden: m.refs_hidden, kept: m.kept, table_widths: m.table_widths.clone(), folds: m.folds.clone() }
     }
     /// `starred` is read (`take_star`), and `of` writes it no more: saving drops it from the disk.
     fn meta(&self) -> Meta {
-        Meta { created: self.created, modified: self.modified, pinned: self.pinned || self.starred > 0, pin_order: self.pin_order.clone(),
+        Meta { created: self.created, modified: self.modified, pinned: self.pinned || self.starred > 0, sticky: self.sticky, pin_order: self.pin_order.clone(),
             pinned_at: if self.pinned_at > 0 || self.pinned { self.pinned_at } else { self.starred }, order: self.order, top_order: self.top_order,
             width: self.width, catalogue_closed: self.catalogue_closed, reading: self.reading, info: self.info, refs_hidden: self.refs_hidden, kept: self.kept, table_widths: self.table_widths.clone(), folds: self.folds.clone(), ..Default::default() }
     }
@@ -2336,6 +2344,17 @@ impl Store {
     }
 
     /// `text` (a file's contents) as a document.
+    fn parsed_tags(&self, id: &str, doc: &Document, text: &str) -> Vec<crate::tags::DocTag> {
+        let mut tags = doc.tags();
+        if self.is_markdown(id) {
+            let (front, _) = crate::markdown::front_matter(text.trim_start_matches('\u{feff}'));
+            let mut properties = crate::tags::Collector::default();
+            for shown in crate::tags::front_matter_tags(front) { properties.add(&shown, None); }
+            tags.extend(properties.finish());
+        }
+        tags
+    }
+
     fn parse_doc(&self, id: &str, text: &str) -> Result<Document> {
         if self.kind(id) == DocKind::Board { return crate::whiteboard::parse_file(text, &self.markdown_title(id)); }
         if self.kind(id) == DocKind::Table { return Ok(crate::table::file_doc(&self.markdown_title(id), &self.index[id].rel)); }
@@ -2717,7 +2736,7 @@ impl Store {
                     let Ok(text) = (if table { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
                     let doc = if table { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
                     let body = if table { crate::table::block_text(&self.top_dir, &crate::table::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
-                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), tasks: doc.tasks_and_reminders(), links: doc.doc_links(), files: self.file_refs(&id, &doc) };
+                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), tasks: doc.tasks_and_reminders(), links: doc.doc_links(), files: self.file_refs(&id, &doc), tags: self.parsed_tags(&id, &doc, &text) };
                     if let Some((t, len)) = stamp { self.parsed.insert(id.clone(), (t, len, parsed.clone())); }
                     parsed
                 }
@@ -2727,14 +2746,14 @@ impl Store {
                 self.index.insert(id.clone(), Meta { created: t, modified: t, ..Default::default() });
                 dirty = true;
             }
-            let Parsed { mut title, icon, body, reminders, tasks, links, .. } = parsed;
+            let Parsed { mut title, icon, body, reminders, tasks, links, tags, .. } = parsed;
             if self.index[&id].named_by_file() { title = self.markdown_title(&id); }
-            out.push(Entry { id: id.clone(), meta: self.index[&id].clone(), title, icon, body, reminders, tasks, links, note: None, top: String::new() });
+            out.push(Entry { id: id.clone(), meta: self.index[&id].clone(), title, icon, body, reminders, tasks, links, tags, note: None, top: String::new() });
         }
         let mut folders: Vec<(&String, &Meta)> = self.index.iter().filter(|(_, m)| m.folder.is_some()).collect();
         folders.sort_by(|a, b| a.0.cmp(b.0));
         for (id, meta) in folders {
-            out.push(Entry { id: id.clone(), meta: meta.clone(), title: meta.folder.clone().unwrap_or_default(), icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() });
+            out.push(Entry { id: id.clone(), meta: meta.clone(), title: meta.folder.clone().unwrap_or_default(), icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() });
         }
         let seen: HashSet<&str> = out.iter().map(|e| e.id.as_str()).collect();
         self.parsed.retain(|id, _| seen.contains(id.as_str()));
@@ -3114,8 +3133,8 @@ impl Store {
         keys.extend(found.docs.iter().cloned());
         keys.extend(found.pending.iter().cloned());
         // A folder with nothing listed in it shows only when the user made it here (or
-        // pinned or renamed it, or emptied it here: `Meta::kept`): a found one has the id its path gives.
-        let users = |k: &str, a: &Attached| !self.v5 || a.id != meta::path_id(k) || a.pinned || a.kept;
+        // pinned, marked as a Stickies folder, renamed or emptied here): a found one has the id its path gives.
+        let users = |k: &str, a: &Attached| !self.v5 || a.id != meta::path_id(k) || a.pinned || a.kept || a.sticky;
         for d in &found.empty {
             let k = format!("{d}/");
             if !disk.get(&k).is_some_and(|a| users(&k, a)) { continue }
@@ -3200,7 +3219,7 @@ impl Store {
                 // Not downloaded yet: listed by its name, read once it is here.
                 if let Some(ph) = layout::placeholder(&p) { layout::download(&ph); }
                 let title = stem_of(base_name(&m.rel)).to_string();
-                out.push(Entry { id: id.clone(), meta: m.clone(), title, icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() });
+                out.push(Entry { id: id.clone(), meta: m.clone(), title, icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() });
                 continue;
             }
             let md = crate::vfs::metadata(&p).ok();
@@ -3219,14 +3238,14 @@ impl Store {
                     let Ok(text) = (if table { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
                     let doc = if table { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
                     let body = if table { crate::table::block_text(&self.top_dir, &crate::table::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
-                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), tasks: doc.tasks_and_reminders(), links: doc.doc_links(), files: self.file_refs(&id, &doc) };
+                    let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), reminders: doc.reminders(), tasks: doc.tasks_and_reminders(), links: doc.doc_links(), files: self.file_refs(&id, &doc), tags: self.parsed_tags(&id, &doc, &text) };
                     if let Some((t, len)) = stamp { self.parsed.insert(id.clone(), (t, len, parsed.clone())); reparsed = true; }
                     parsed
                 }
             };
-            let Parsed { mut title, icon, body, reminders, tasks, links, .. } = parsed;
+            let Parsed { mut title, icon, body, reminders, tasks, links, tags, .. } = parsed;
             if m.named_by_file() { title = self.markdown_title(&id); }
-            out.push(Entry { id, meta: m.clone(), title, icon, body, reminders, tasks, links, note: None, top: String::new() });
+            out.push(Entry { id, meta: m.clone(), title, icon, body, reminders, tasks, links, tags, note: None, top: String::new() });
         }
         // Folders in id order: the index is a HashMap, whose order changes every time it is re-read.
         let mut folders: Vec<(&String, &Meta)> = self.index.iter().filter(|(_, m)| m.folder.is_some() && shown(&format!("{}/", m.rel))).collect();
@@ -3235,7 +3254,7 @@ impl Store {
             let p = self.abs(&meta.rel);
             if let Some(f) = crate::vfs::metadata(&p).ok().and_then(|md| crate::file_ids::look(self.inodes.get(id), &meta.rel, &p, &md)) { inodes.insert(id.clone(), f); }
             let title = meta.folder.clone().unwrap_or_default();
-            out.push(Entry { id: id.clone(), meta: meta.clone(), title, icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], note: None, top: String::new() });
+            out.push(Entry { id: id.clone(), meta: meta.clone(), title, icon: None, body: Default::default(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() });
         }
         if inodes != self.inodes { self.inodes = inodes; self.inodes_due.set(true); }
         self.save_inodes();
@@ -3354,7 +3373,7 @@ impl Store {
         for id in ids {
             let Some(d) = docs.remove(&self.path(&id)) else { continue };
             let links = d.links.into_iter().map(|(target, block, line)| crate::model::DocLink { target, block, line }).collect();
-            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders: d.reminders, tasks: d.tasks, links, files: d.files }));
+            self.parsed.insert(id, (d.modified, d.len, Parsed { title: d.title, icon: d.icon, body: d.body.into(), reminders: d.reminders, tasks: d.tasks, links, files: d.files, tags: d.tags }));
         }
     }
 
@@ -3365,6 +3384,7 @@ impl Store {
             tasks: p.tasks.clone(),
             links: p.links.iter().map(|l| (l.target.clone(), l.block, l.line.clone())).collect(),
             files: p.files.clone(),
+            tags: p.tags.clone(),
         })).collect();
         let path = parsed_cache_path(&self.top_dir, &self.key);
         if let Some(dir) = path.parent() { crate::vfs::create_dir_all(dir)?; }
@@ -4532,7 +4552,7 @@ impl Store {
         // The old file, under an id of its own, for the 回收站; its 置顶 stays with the converted page.
         let old = uuid::Uuid::new_v4().to_string();
         crate::vfs::write(self.abs(&m.rel), text.as_bytes())?;
-        self.index.insert(old.clone(), Meta { pinned: false, pin_order: None, pinned_at: 0, order: 0, top_order: None, ..m });
+        self.index.insert(old.clone(), Meta { pinned: false, pin_order: None, pinned_at: 0, sticky: false, order: 0, top_order: None, ..m });
         derive_tree(&mut self.index);
         self.trash_one(&old, None)
     }
@@ -4556,6 +4576,19 @@ impl Store {
     pub fn set_parent(&mut self, id: &str, parent: Option<&str>) -> Result<Meta> {
         self.move_in_tree(id, parent, None)?;
         Ok(self.index[id].clone())
+    }
+
+    pub fn set_sticky(&mut self, id: &str, sticky: bool) -> Result<()> {
+        self.replace_sticky(id, sticky).map(|_| ())
+    }
+
+    /// The previous flag under the same write lock, for file-move undo.
+    pub fn replace_sticky(&mut self, id: &str, sticky: bool) -> Result<bool> {
+        let _lock = self.begin_write()?;
+        let m = self.index.get_mut(id).ok_or_else(|| anyhow::anyhow!("Unknown entry: {id}"))?;
+        let before = std::mem::replace(&mut m.sticky, sticky);
+        if before != sticky { self.save_index()?; }
+        Ok(before)
     }
 
     /// 置顶 on or off; on, placed by when (`Meta::pinned_at`), as a pin from before 置顶 had an order.
@@ -5159,6 +5192,7 @@ mod tests {
         d.blocks = vec![crate::model::Block::text("正文 one")];
         let id = s.create_from_in(&d, Some(&work)).unwrap();
         s.set_pinned(&id, true).unwrap();
+        s.set_sticky(&id, true).unwrap();
         let mention = s.create_from(&linking("乙", &[(&id, "周报")])).unwrap();
         s.list();
         s.convert(&id, true).unwrap();
@@ -5168,10 +5202,11 @@ mod tests {
         assert!(s.list().into_iter().find(|e| e.id == mention).unwrap().links.iter().any(|l| l.target == id));
         assert_eq!(crate::vfs::read_to_string(lib.0.join("工作/周报.md")).unwrap(), "正文 one\n");
         let e = s.list().into_iter().find(|e| e.id == id).unwrap();
-        assert!(e.meta.markdown && e.meta.pinned);
+        assert!(e.meta.markdown && e.meta.pinned && e.meta.sticky);
         assert_eq!((e.title.as_str(), e.meta.parent.as_deref()), ("周报", Some(work.as_str())));
         let trash = s.list_trash();
         assert_eq!((trash.len(), trash[0].title.as_str()), (1, "周报"));
+        assert!(!trash[0].meta.sticky);
         // The DocxXML version still opens as what it was.
         let v = s.versions(&id);
         assert!(v[0].name.ends_with(".xml"));
@@ -5188,6 +5223,7 @@ mod tests {
         let md = s.list_trash().into_iter().find(|t| lib.0.join(format!(".pawmd/trash/{}.md", t.id)).fs_is_file()).map(|t| t.id).unwrap();
         s.restore(&md).unwrap();
         assert!(lib.0.join("工作/周报.md").fs_is_file());
+        assert!(s.list().iter().any(|e| e.id == md && !e.meta.sticky));
         // A folder's 正文 stays DocxXML: as Markdown it would be a page of its own.
         let own = s.create_from_in(&doc("工作"), Some(&work)).unwrap();
         s.list();
@@ -5757,6 +5793,33 @@ mod tests {
         // The library holds the note and its own hidden folder, nothing else.
         let names: Vec<String> = crate::vfs::read_dir(&lib.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!({ let mut n = names; n.sort(); n }, [".pawmd", "一.xml"]);
+    }
+
+    #[test]
+    fn list_caches_body_and_property_tags() {
+        let lib = Lib::new("list-tags");
+        let mut store = lib.open();
+        let input = "---\r\nTAGS:\r\n- Work/\r\n- '项目/q4'\r\n- 'two words'\r\n---\r\n\r\n#work #body🔥\r\n";
+        let (front, _) = crate::markdown::front_matter(input);
+        let doc = crate::markdown::parse_file(input, "Tags", None);
+        let id = store.create_markdown(&doc, front).unwrap();
+        let stored = crate::vfs::read_to_string(store.path(&id)).unwrap();
+        assert!(stored.starts_with(front));
+        let tags = store.list().into_iter().find(|e| e.id == id).unwrap().tags;
+        assert_eq!(tags.iter().map(|t| (t.key.as_str(), t.excerpt.is_some())).collect::<Vec<_>>(),
+            [("body", true), ("work", true), ("work", false), ("项目/q4", false)]);
+        drop(store);
+        let mut store = lib.open();
+        DOC_READS.with(|n| n.set(0));
+        assert_eq!(store.list().into_iter().find(|e| e.id == id).unwrap().tags, tags);
+        DOC_READS.with(|n| assert_eq!(n.get(), 0));
+        drop(store);
+        let path = parsed_cache_path(&lib.0, &library_key(&lib.0));
+        let mut cache: ParsedCache = serde_json::from_slice(&crate::vfs::read(&path).unwrap()).unwrap();
+        cache.version = format!("{}-{}", env!("CARGO_PKG_VERSION"), PARSED_CACHE - 1);
+        cache.docs.values_mut().for_each(|d| d.tags.clear());
+        crate::vfs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert_eq!(lib.open().list().into_iter().find(|e| e.id == id).unwrap().tags, tags);
     }
 
     #[test]
@@ -7268,6 +7331,40 @@ mod tests {
         crate::vfs::write(lib.0.join(".pawmd/format.json"), format!("{{\"format\": {}}}", FORMAT + 1)).unwrap();
         let err = Store::open_at(lib.0.clone()).err().expect("a newer library must not open");
         assert!(err.to_string().contains("更新版本"));
+    }
+
+    #[test]
+    fn keeps_empty_stickies_folder_discovered_on_disk() {
+        let lib = Lib::new("empty-stickies");
+        crate::vfs::create_dir_all(lib.0.join("Stickies")).unwrap();
+        crate::vfs::write(lib.0.join("Stickies/Note.md"), "a note").unwrap();
+        let mut s = lib.open();
+        let entries = s.list();
+        let folder = entries.iter().find(|e| e.meta.folder.is_some()).unwrap();
+        assert_eq!(folder.id, meta::path_id("Stickies/"));
+        s.set_sticky(&folder.id, true).unwrap();
+        crate::vfs::remove_file(lib.0.join("Stickies/Note.md")).unwrap();
+        assert!(lib.open().list().iter().any(|e| e.id == folder.id && e.meta.sticky));
+    }
+
+    #[test]
+    fn sticky_meta_reads_old_entries_and_survives_trash() {
+        let mut m: Meta = serde_json::from_str(r#"{"created":1,"modified":2}"#).unwrap();
+        assert!(!m.sticky);
+        assert!(serde_json::to_value(&m).unwrap().get("sticky").is_none());
+        m.sticky = true;
+        assert!(serde_json::from_value::<Meta>(serde_json::to_value(m).unwrap()).unwrap().sticky);
+
+        let lib = Lib::new("sticky-trash");
+        let mut s = lib.open();
+        let id = s.create_from(&doc("Sticky")).unwrap();
+        s.set_sticky(&id, true).unwrap();
+        s.delete(&id, None).unwrap();
+        let mut s = lib.open();
+        s.restore(&id).unwrap();
+        assert!(s.list().iter().any(|e| e.id == id && e.meta.sticky));
+        s.set_sticky(&id, false).unwrap();
+        assert!(lib.open().list().iter().any(|e| e.id == id && !e.meta.sticky));
     }
 
     #[test]

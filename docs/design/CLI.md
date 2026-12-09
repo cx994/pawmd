@@ -125,7 +125,7 @@
 
 ## GUI 操作 → CLI 命令
 
-按原则 6 维护。2026-12-03（cli-parity）把界面操作系统地过了一遍，补齐了能补的。标记：「有」CLI 有同样的动作；「部分」能做到但不完全一样（写明差在哪）；「只属于界面」是窗口、视图和外观状态，或者离不开 WebView、系统对话框的，CLI 不做（写明原因）。产品里没有标签、属性（文档级键值）和评论，表里也就没有。
+按原则 6 维护。2026-12-03（cli-parity）把界面操作系统地过了一遍，补齐了能补的。标记：「有」CLI 有同样的动作；「部分」能做到但不完全一样（写明差在哪）；「只属于界面」是窗口、视图和外观状态，或者离不开 WebView、系统对话框的，CLI 不做（写明原因）。标签支持只读查询。通用属性编辑（文档级键值）和评论还没有。
 
 | 区域 | GUI 操作 | CLI | 状态 |
 | --- | --- | --- | --- |
@@ -188,6 +188,37 @@
 | 画板 | 移动、颜色、透明度、链接、锁定 | `quiet board set`、`board lock\|unlock` | 有 |
 | 画板 | 复制、图层、组合、对齐、分布、翻转 | `quiet board duplicate\|front\|back\|forward\|backward\|group\|ungroup\|align\|distribute\|flip` | 有 |
 | 画板 | 改元素文字、缩放、旋转、画笔 | 删掉重加（`board rm` + `board add`） | 部分（文字重排和缩放要量字，CLI 只有近似量法，先不做） |
+
+### 标签
+
+| GUI 操作 | CLI |
+|---|---|
+| 浏览标签、查看文档数 | `paw tags [--tree] [--in FOLDER] [--min N]` |
+| 多标签筛选 | `paw tagged TAG… [--any] [--in FOLDER] [--limit N]`，默认匹配全部 |
+| 标签与关键字搜索 | `paw find "预算" --tag work --tag planning`、`paw find "#work 预算"`，或只按标签查找：`paw find --tag work --in Archive` |
+| 补全、跳转与视图筛选 | 只属于界面；正文标签可以直接编辑 |
+
+`find` 的每个 `--tag` 只取一个标签，重复使用时匹配全部标签。其余位置参数都是搜索词，放在选项前后均可。
+
+父标签包含子标签；同一篇文档只计数一次。标签查询忽略大小写。正文和只读 Markdown 属性使用同一个索引。
+JS 可用 `lib.tags({tree: true})`、`lib.tagged("work")` 或 `lib.find("预算", {tags: ["work"]})`。
+MCP 的 `paw` 与 `paw_run` 沿用相同命令和方法。
+
+### 便签
+
+| 操作 | 命令 |
+|---|---|
+| 列出便签 | `paw stickies [--source folder\|collected] [--json]` |
+| 收录或移出文档 | `paw sticky add DOC…` / `paw sticky remove DOC…` |
+| 新建独立便签 | `paw sticky new [TITLE] [--md TEXT\|-]` |
+| 追加速记 | `paw sticky append TEXT [--to DOC]` |
+| 贴到桌面、收回胶囊或取消贴桌面 | 只在应用中操作 |
+
+`paw stickies --json` 返回 `{id, title, path, source}` 数组。便签夹的整个子树属于 `folder`；从其他位置收录的文档属于 `collected`。收录和移出不移动文件。便签夹内的文档要先移到其他文件夹，才能移出便签。
+
+`new` 和未指定 `--to` 的 `append` 使用 CLI 默认库，可用 `--library DIR` 改选。没有便签夹时才创建。`append` 默认追加到该库便签夹里的「速记」或 `Quick Sticky`，不读取桌面应用的 Alt+Q 偏好。
+
+脚本可用 `lib.stickies("collected")` 列出外部收录，也可用 `lib.stickies()` 列出全部。用 `lib.sticky(doc, true)` 收录，传 `false` 移出。MCP 使用已有的 `paw`、`paw_run` 工具。
 
 ### 给程序调用的输出（稳定）
 

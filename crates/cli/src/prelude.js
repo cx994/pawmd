@@ -97,7 +97,9 @@ class Doc {
 
 globalThis.lib = {
   ls(folder, o = {}) { if (typeof folder === "object" && folder) { o = folder; folder = o.folder; } return __call("ls", { folder, recursive: o.recursive, kind: o.kind }); },
-  find(query, o = {}) { return __call("find", { query, folder: o.folder ?? o.in, limit: o.limit }); },
+  tags(o = {}) { return __call("tags", { tree: o.tree, folder: o.folder ?? o.in, min: o.min }); },
+  tagged(tag, o = {}) { return __call("tagged", { tags: [].concat(tag), any: o.any, folder: o.folder ?? o.in, limit: o.limit }); },
+  find(query, o = {}) { return __call("find", { query, tags: o.tags == null ? undefined : [].concat(o.tags), folder: o.folder ?? o.in, limit: o.limit }); },
   doc(path, o = {}) { return new Doc(__call("load", { doc: path, rev: o.rev })); },
   create(title, o = {}) { const r = __call("create", { title, folder: o.folder ?? o.in, md: o.md, markdown: o.markdown, kind: o.kind, csv: o.csv, fields: o.fields }); return r.key ? new Doc(r) : r; },
   mkdir(name, o = {}) { return __call("mkdir", { name, folder: o.folder ?? o.in }); },
@@ -109,6 +111,8 @@ globalThis.lib = {
   rename(path, title) { return __call("rename", { doc: path, title }); },
   move(path, folder, o = {}) { return __call("mv", { doc: path, folder, before: o.before, after: o.after, to: o.to }); },
   remove(path) { return __call("trash", { doc: path }); },
+  stickies(source) { return __call("stickies", { source }); },
+  sticky(doc, on = true) { return __call("sticky", { doc, on }); },
   pin(path, on = true) { return __call(on ? "pin" : "unpin", { doc: path }); },
   duplicate(path, title) { return __call("duplicate", { doc: path, title }); },
   info(path) { return __call("info", { doc: path }); },

@@ -1325,6 +1325,8 @@ impl Workspace {
                             .when_some(check, |d, c| d.child(c.mr(px(12.))))
                             .child(entry_icon(e))
                             .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
+                            .when(ws.sticky_index().members.get(e.note.as_deref().unwrap_or(&e.id)) == Some(&crate::sticky_store::StickySource::Collected),
+                                |d| d.child(icon("sticky-note", 12., Theme::icon()).opacity(0.65).ml(px(6.))))
                             .when(e.meta.pinned, |d| d.child(icon("pin-filled", 14., Theme::pinned()).ml(px(6.)))),
                     );
                 for c in &cols {
@@ -1530,7 +1532,7 @@ mod sort_tests {
             body: "".into(),
             reminders: vec![],
             tasks: vec![],
-            links: vec![],
+            links: vec![], tags: vec![],
             note: None,
             top: String::new(),
         }

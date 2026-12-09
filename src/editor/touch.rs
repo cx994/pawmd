@@ -211,7 +211,7 @@ impl Editor {
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 if let Some((_, off)) = self.touch.grab.take() {
                     if ev.phase == TouchPhase::Ended { self.drag_to(ev.position + off, cx) }
-                    self.end_drag(None, cx);
+                    self.end_drag(None, window, cx);
                     self.touch.menu = true;
                     cx.notify();
                 }

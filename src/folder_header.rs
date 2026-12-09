@@ -79,6 +79,7 @@ impl Workspace {
         let act = |id: &'static str, ic: &'static str, label: &'static str| Button::ghost(id).icon(ic).no_drag().disabled(n == 0).relative().children(crate::devtools::anchor_probe(id))
             .when(!compact, |d| d.label(crate::settings::label(label))).when(compact, |d| d.size(px(crate::app::HEADER_ACTIONS_H)).tip(label, None));
         let right = div().flex_none().flex().items_center().gap(px(2.))
+            .child(act("page-batch-sticky", "sticky-note", crate::settings::tr("加入便签", "Add to Stickies")).when(n > 0, |d| d.on_click(cx.listener(|w, _, _, cx| w.collect_batch(cx)))))
             .child(act("page-batch-copy", "copy", crate::settings::text("创建副本")).when(n > 0, |d| d.on_click(cx.listener(|w, _, window, cx| w.batch_copy(window, cx)))))
             .child(act("page-batch-move", "folder-input", crate::settings::text("移动到")).when(n > 0, |d| d.on_click(cx.listener(|w, _, window, cx| w.batch_move(window, cx)))))
             .child(act("page-batch-delete", "bin", crate::settings::text("删除")).when(n > 0, |d| d.on_click(cx.listener(|w, _, _, cx| w.ask_batch_delete(cx)))))

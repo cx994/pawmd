@@ -8,9 +8,10 @@
 
 use crate::settings::tr;
 use crate::store::Entry;
-use gpui::{App, Bounds, Global, Pixels};
+use gpui::{prelude::FluentBuilder, App, Bounds, Global, Pixels};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{cell::Ref, collections::{HashMap, HashSet}, path::PathBuf};
+pub use fdl_core::stickies::{StickyIndex, StickySource, find_sticky_folder, is_root_parent, membership, sticky_docs};
 
 pub const DEFAULT_CARD_W: f32 = 308.;
 pub const DEFAULT_CARD_H: f32 = 340.;
@@ -26,7 +27,12 @@ pub struct StickyDesktopState {
     /// Folder ID of the dedicated sticky notes folder (`便签/` / `Sticky Notes/`).
     pub folder_id: String,
     /// Document ID of the default quick-capture sticky note (`Alt+Q` Note mode).
-    pub default_doc_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    default_doc_id: String,
+    pub default_docs: HashMap<String, String>,
+    /// Replaces the legacy global `migrated_membership` flag (ignored on read).
+    #[serde(default)]
+    pub migrated_libraries: HashSet<String>,
     /// Whether one-time migration of legacy root `桌面便签.md` has run.
     pub migrated_legacy_doc: bool,
     /// Temporarily hides all pinned desktop floating windows without clearing `pinned`.
@@ -44,6 +50,8 @@ impl Default for StickyDesktopState {
         Self {
             folder_id: String::new(),
             default_doc_id: String::new(),
+            default_docs: HashMap::new(),
+            migrated_libraries: HashSet::new(),
             migrated_legacy_doc: false,
             desktop_hidden: false,
             pinned: Vec::new(),
@@ -224,7 +232,7 @@ pub fn load_state() -> StickyDesktopState {
         .ok()
         .and_then(|b| serde_json::from_slice::<StickyDesktopState>(&b).ok())
         .unwrap_or_default();
-    if state.default_doc_id.is_empty() {
+    if state.default_docs.is_empty() && state.default_doc_id.is_empty() {
         let legacy = crate::settings::prefs().sticky_note_doc;
         if !legacy.is_empty() {
             state.default_doc_id = legacy;
@@ -324,12 +332,6 @@ pub fn flush_state(cx: &App) {
     }
 }
 
-/// True when `parent` places an entry directly at the root of a top-level folder
-/// (either `None` in a lone `Store`, or `Some(top_row)` in `SharedStore`).
-pub fn is_root_parent(parent: Option<&str>) -> bool {
-    parent.is_none() || parent.is_some_and(|p| crate::shared_store::top_of_row(p).is_some())
-}
-
 /// Pure decision helper for one-time migration of legacy root `桌面便签.md`.
 /// Returns `(legacy_doc_id, should_move_into_folder)`.
 pub fn plan_legacy_migration(
@@ -365,159 +367,185 @@ pub fn plan_legacy_migration(
     Some((legacy.id.clone(), same_top && at_root && !has_collision))
 }
 
-/// Find an existing sticky folder in `entries` without creating anything.
-pub fn find_sticky_folder(entries: &[Entry], saved_id: &str) -> Option<String> {
-    if !saved_id.is_empty()
-        && entries.iter().any(|e| e.id == saved_id && e.meta.folder.is_some())
-    {
-        return Some(saved_id.to_string());
+impl crate::app::Workspace {
+    pub(crate) fn sticky_index(&self) -> Ref<'_, StickyIndex> {
+        let generation = self.entries.generation();
+        if self.sticky_index.borrow().0 != generation {
+            self.sticky_index.replace((generation, StickyIndex::new(&self.entries)));
+        }
+        Ref::map(self.sticky_index.borrow(), |c| &c.1)
     }
-    entries
-        .iter()
-        .find(|e| {
-            e.meta.folder.is_some()
-                && is_root_parent(e.meta.parent.as_deref())
-                && (e.title == "便签" || e.title.eq_ignore_ascii_case("sticky notes"))
-        })
-        .map(|e| e.id.clone())
 }
 
-/// Ensure the dedicated real `便签/` folder exists in the active library, and run
-/// the one-time legacy `桌面便签.md` migration into it (without overwriting conflicts).
-pub fn ensure_sticky_folder(cx: &mut App) -> anyhow::Result<String> {
-    init(cx);
+fn legacy_folder(entries: &[Entry], saved_id: &str) -> Option<String> {
+    entries.iter().filter(|e| e.meta.folder.is_some()
+        && (e.id == saved_id || is_root_parent(e.meta.parent.as_deref())
+            && (e.title == "便签" || e.title.eq_ignore_ascii_case("sticky notes"))))
+        .min_by_key(|e| (e.id != saved_id, &e.meta.rel, &e.id)).map(|e| e.id.clone())
+}
+
+fn membership_migration(groups: &[(String, Vec<Entry>)], state: &StickyDesktopState) -> Vec<(String, Vec<String>)> {
+    groups.iter().filter(|(top, _)| !state.migrated_libraries.contains(top)).map(|(top, rows)| {
+        let mut mark = Vec::new();
+        let mut entries = rows.clone();
+        if find_sticky_folder(&entries, &state.folder_id).is_none()
+            && let Some(id) = legacy_folder(&entries, &state.folder_id)
+            && let Some(e) = entries.iter_mut().find(|e| e.id == id)
+        {
+            e.meta.sticky = true;
+            mark.push(id);
+        }
+        let index = StickyIndex::new(&entries);
+        mark.extend(entries.iter().filter(|e| fdl_core::stickies::is_document(e)
+            && state.is_pinned(&e.id) && membership(e, &index).is_none()).map(|e| e.id.clone()));
+        (top.clone(), mark)
+    }).collect()
+}
+
+pub fn migrate_membership(cx: &mut App) -> anyhow::Result<()> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else { return Ok(()) };
+    if store.loading() { return Ok(()); }
+    let tops: HashSet<_> = store.top_keys_dirs().into_iter().map(|(key, _)| key).collect();
+    let plans = with_state(cx, |st| store.listed(|groups| membership_migration(groups, st)));
+    let mut changed = false;
+    let result = (|| {
+        for (top, ids) in plans.into_iter().filter(|(top, _)| tops.contains(top)) {
+            for id in ids {
+                store.set_sticky(&id, true)?;
+                changed = true;
+            }
+            mutate(cx, |s| { s.migrated_libraries.insert(top); });
+        }
+        Ok(())
+    })();
+    if changed { sync_entries_to_workspaces(cx); }
+    result
+}
+
+fn folder_for(cx: &mut App, top: Option<&str>) -> anyhow::Result<String> {
     let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
-    let entries = store.listed_rows();
-    let saved_id = state(cx).folder_id;
-    let folder_id = if let Some(id) = find_sticky_folder(&entries, &saved_id) {
-        if id != saved_id {
-            mutate(cx, |s| s.folder_id = id.clone());
-        }
-        id
-    } else {
-        let name = tr("便签", "Sticky Notes");
-        let id = store.create_folder(name, None)?;
-        mutate(cx, |s| s.folder_id = id.clone());
+    anyhow::ensure!(!store.loading(), "{}", tr("文档库尚未打开", "The library is still loading"));
+    migrate_membership(cx)?;
+    let mut entries = store.listed_rows();
+    if let Some(top) = top { entries.retain(|e| e.top == top); }
+    let id = if let Some(id) = find_sticky_folder(&entries, &state(cx).folder_id) { id }
+    else {
+        let parent = top.map(crate::shared_store::top_row);
+        let id = store.create_folder(tr("便签", "Sticky Notes"), parent.as_deref())?;
+        store.set_sticky(&id, true)?;
         sync_entries_to_workspaces(cx);
         id
     };
-
-    migrate_legacy_sticky_doc(&folder_id, cx);
-    Ok(folder_id)
-}
-
-/// One-time migration: moves root-level legacy `桌面便签.md` into `folder_id` via `Store::set_parent`
-/// (preserving internal links and never overwriting an existing file of the same name).
-/// Leaves `待办收件箱.md` untouched.
-fn migrate_legacy_sticky_doc(folder_id: &str, cx: &mut App) {
-    if state(cx).migrated_legacy_doc {
-        return;
-    }
-    let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else { return };
-    let entries = store.listed_rows();
-    let pref_id = {
-        let s = state(cx);
-        if !s.default_doc_id.is_empty() { s.default_doc_id } else { crate::settings::prefs().sticky_note_doc }
-    };
-    if let Some((legacy_id, should_move)) = plan_legacy_migration(&entries, folder_id, &pref_id) {
-        if should_move {
-            let _ = store.set_parent(&legacy_id, Some(folder_id));
-            sync_entries_to_workspaces(cx);
-        }
-        mutate(cx, |s| {
-            if s.default_doc_id.is_empty() {
-                s.default_doc_id = legacy_id.clone();
-            }
-            s.migrated_legacy_doc = true;
-        });
-        let mut p = crate::settings::prefs();
-        if p.sticky_note_doc != legacy_id {
-            p.sticky_note_doc = legacy_id;
-            let _ = crate::settings::save(&p);
-        }
-    } else {
-        mutate(cx, |s| s.migrated_legacy_doc = true);
-    }
-}
-
-/// Ensure a default `.md` quick-capture sticky document exists inside `便签/`
-/// (used by `Alt+Q` Note mode and quick-append).
-pub fn ensure_default_sticky_doc(cx: &mut App) -> anyhow::Result<String> {
-    let folder_id = ensure_sticky_folder(cx)?;
-    let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let entries = store.listed_rows();
-    let cur = state(cx).default_doc_id;
-    if !cur.is_empty() && entries.iter().any(|e| e.id == cur && e.meta.folder.is_none()) {
-        return Ok(cur);
-    }
-    // Prefer an existing quick sticky inside the sticky folder.
-    if let Some(found) = entries.iter().find(|e| {
-        e.meta.folder.is_none()
-            && e.meta.parent.as_deref() == Some(folder_id.as_str())
-            && (e.title == "速记"
-                || e.title == "桌面便签"
-                || e.title.eq_ignore_ascii_case("quick sticky")
-                || e.title.eq_ignore_ascii_case("sticky note"))
-    }) {
-        let id = found.id.clone();
-        set_default_sticky_doc(&id, cx);
-        return Ok(id);
-    }
-    let title = tr("速记", "Quick Sticky");
-    let doc = fdl_core::model::Document {
-        title: fdl_core::model::RichText::plain(title),
-        ..Default::default()
-    };
-    let id = store.create_markdown_in(&doc, "", Some(&folder_id))?;
-    set_default_sticky_doc(&id, cx);
-    sync_entries_to_workspaces(cx);
+    mutate(cx, |s| s.folder_id = id.clone());
+    migrate_legacy_sticky_doc(&id, cx)?;
     Ok(id)
 }
 
-/// Bind `doc_id` as the default target for `Alt+Q` Note mode.
-pub fn set_default_sticky_doc(doc_id: &str, cx: &mut App) {
-    mutate(cx, |s| s.default_doc_id = doc_id.to_string());
-    let mut p = crate::settings::prefs();
-    if p.sticky_note_doc != doc_id {
-        p.sticky_note_doc = doc_id.to_string();
-        let _ = crate::settings::save(&p);
+pub fn ensure_sticky_folder(cx: &mut App) -> anyhow::Result<String> { folder_for(cx, None) }
+
+fn migrate_legacy_sticky_doc(folder_id: &str, cx: &mut App) -> anyhow::Result<()> {
+    let st = state(cx);
+    if st.migrated_legacy_doc { return Ok(()); }
+    let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else { return Ok(()) };
+    let entries = store.listed_rows();
+    if let Some((id, move_it)) = plan_legacy_migration(&entries, folder_id, &st.default_doc_id) {
+        if move_it {
+            store.set_parent(&id, Some(folder_id))?;
+            sync_entries_to_workspaces(cx);
+        }
+        let entries = store.listed_rows();
+        if StickyIndex::new(&entries).members.contains_key(&id) && let Some(top) = store.top_of(&id) {
+            mutate(cx, |s| { s.default_docs.entry(top).or_insert(id); });
+        }
     }
+    mutate(cx, |s| s.migrated_legacy_doc = true);
+    Ok(())
 }
 
-/// Display name of the current default `Alt+Q` sticky note (for placeholders/labels).
-pub fn default_sticky_label(cx: &App) -> String {
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else {
-        return tr("便签/速记.md", "Sticky Notes/Quick Sticky.md").to_string();
-    };
-    let default_id = with_state(cx, |s| s.default_doc_id.clone());
-    if !default_id.is_empty()
-        && let Some(label) = store.listed(|groups| {
-            groups
-                .iter()
-                .flat_map(|(_, v)| v.iter())
-                .find(|e| e.id == default_id && e.meta.folder.is_none())
-                .map(|e| {
-                    let title = fdl_core::model::display_title(&e.title);
-                    let ext = if e.meta.markdown { ".md" } else { "" };
-                    format!("{title}{ext}")
-                })
-        })
-    {
-        return label;
+fn preferred_id<'a>(s: &'a StickyDesktopState, key: &str) -> &'a str {
+    s.default_docs.get(key).map_or(s.default_doc_id.as_str(), String::as_str)
+}
+
+pub fn default_sticky_entry<'a>(entries: &'a [Entry], index: &StickyIndex, top: &str, state: &StickyDesktopState) -> Option<&'a Entry> {
+    let id = preferred_id(state, top);
+    entries.iter().find(|e| e.top == top && e.id == id && index.members.contains_key(id))
+}
+
+fn with_default_target<R>(cx: &App, f: impl FnOnce(&str, Option<&Entry>) -> R) -> Option<R> {
+    let store = cx.try_global::<crate::shared_store::SharedStore>()?;
+    let key = store.active_top()?;
+    Some(with_state(cx, |s| store.listed(|groups| {
+        let id = preferred_id(s, &key);
+        let entry = groups.iter().find(|(top, _)| top == &key).and_then(|(_, rows)| {
+            rows.iter().find(|e| e.id == id && fdl_core::stickies::is_document(e))
+                .filter(|e| e.meta.sticky || StickyIndex::new(rows).members.contains_key(id))
+        });
+        f(id, entry)
+    })))
+}
+
+pub fn default_target_missing(cx: &App) -> bool {
+    with_default_target(cx, |id, entry| !id.is_empty() && entry.is_none()).unwrap_or(false)
+}
+
+pub fn default_sticky_id(cx: &App) -> Option<String> {
+    with_default_target(cx, |_, entry| entry.map(|e| e.id.clone())).flatten()
+}
+
+pub fn ensure_default_sticky_doc(cx: &mut App) -> anyhow::Result<String> {
+    if let Some(id) = default_sticky_id(cx) {
+        if with_state(cx, |s| s.default_doc_id == id) { set_default_sticky_doc(&id, cx); }
+        return Ok(id);
     }
-    tr("便签/速记.md", "Sticky Notes/Quick Sticky.md").to_string()
+    let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let folder_id = folder_for(cx, store.active_top().as_deref())?;
+    if let Some(id) = default_sticky_id(cx) { return Ok(id); }
+    let entries = store.listed_rows();
+    let id = if let Some(e) = entries.iter().find(|e| fdl_core::stickies::is_document(e)
+        && e.meta.parent.as_deref() == Some(&folder_id)
+        && (e.title == "速记" || e.title == "桌面便签" || e.title.eq_ignore_ascii_case("quick sticky") || e.title.eq_ignore_ascii_case("sticky note")))
+    {
+        e.id.clone()
+    } else {
+        let doc = fdl_core::model::Document {
+            title: fdl_core::model::RichText::plain(tr("速记", "Quick Sticky")),
+            ..Default::default()
+        };
+        let id = store.create_markdown_in(&doc, "", Some(&folder_id))?;
+        sync_entries_to_workspaces(cx);
+        id
+    };
+    set_default_sticky_doc(&id, cx);
+    Ok(id)
+}
+
+/// The target is remembered against the library containing it, not the window in front.
+pub fn set_default_sticky_doc(doc_id: &str, cx: &mut App) {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else { return };
+    let Some(top) = store.top_of(doc_id) else { return };
+    mutate(cx, |s| {
+        s.default_docs.insert(top, doc_id.to_string());
+        if s.default_doc_id == doc_id { s.default_doc_id.clear(); }
+    });
+}
+
+pub fn default_sticky_label(cx: &App) -> String {
+    with_default_target(cx, |_, entry| entry.map(|e| {
+        let ext = if e.meta.markdown { ".md" } else { "" };
+        format!("{}{ext}", fdl_core::model::display_title(&e.title))
+    })).flatten().unwrap_or_else(|| tr("便签/速记.md", "Sticky Notes/Quick Sticky.md").to_string())
 }
 
 /// Create a brand-new Markdown sticky note inside `便签/`.
 pub fn create_sticky_note(title: Option<&str>, initial_line: Option<&str>, cx: &mut App) -> anyhow::Result<String> {
-    let folder_id = ensure_sticky_folder(cx)?;
     let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
         anyhow::bail!("文档库尚未打开");
     };
+    let folder_id = folder_for(cx, store.active_top().as_deref())?;
     let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
     let title_str = match clean_title {
         Some(t) => t.to_string(),
@@ -590,40 +618,98 @@ pub fn append_line_to_doc(doc_id: &str, line: &str, cx: &mut App) -> anyhow::Res
     Ok(())
 }
 
-/// List all documents inside the `便签/` folder (direct children, sorted by modified desc).
-pub fn folder_sticky_docs(entries: &[Entry], folder_id: &str) -> Vec<Entry> {
-    if folder_id.is_empty() { return vec![]; }
-    let mut docs: Vec<Entry> = entries
-        .iter()
-        .filter(|e| e.meta.folder.is_none() && e.meta.parent.as_deref() == Some(folder_id))
-        .cloned()
-        .collect();
-    docs.sort_by(|a, b| b.meta.modified.cmp(&a.meta.modified).then_with(|| a.title.cmp(&b.title)));
-    docs
+/// A source path, relative to a marked folder for its own documents.
+pub fn source_label(entries: &[Entry], entry: &Entry, source: StickySource) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut cur = entry.meta.parent.as_deref();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = cur {
+        if !seen.insert(id) { break; }
+        let Some(parent) = entries.iter().find(|e| e.id == id) else { break };
+        if source == StickySource::Folder && parent.meta.sticky { break; }
+        parts.push(fdl_core::model::display_title(&parent.title));
+        cur = parent.meta.parent.as_deref();
+    }
+    if parts.is_empty() { return (source == StickySource::Collected).then(|| tr("根目录", "Root").to_string()); }
+    parts.reverse();
+    Some(parts.join(" / "))
 }
 
-/// Human-readable parent folder breadcrumb for a document outside `便签/` (empty if at root or inside `便签/`).
-pub fn external_source_label(entries: &[Entry], entry: &Entry, sticky_folder_id: &str) -> Option<String> {
-    if !sticky_folder_id.is_empty() && entry.meta.parent.as_deref() == Some(sticky_folder_id) {
-        return None;
-    }
-    let mut parts = Vec::new();
-    let mut cur = entry.meta.parent.clone();
-    let mut guard = 0;
-    while let Some(pid) = cur && guard < 8 {
-        guard += 1;
-        if crate::shared_store::top_of_row(&pid).is_some() {
-            break;
+pub fn collected_label(id: &str, cx: &App) -> Option<String> {
+    let store = cx.try_global::<crate::shared_store::SharedStore>()?;
+    let entries = store.listed_rows();
+    let entry = entries.iter().find(|e| e.id == id && e.meta.sticky)?;
+    (membership(entry, &StickyIndex::new(&entries)) == Some(StickySource::Collected))
+        .then(|| source_label(&entries, entry, StickySource::Collected)).flatten()
+}
+
+pub fn library_members(cx: &App) -> Vec<(String, String)> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>() else { return vec![] };
+    let entries = store.listed_rows();
+    sticky_docs(&entries, &StickyIndex::new(&entries)).into_iter().map(|(e, _)| (e.id.clone(), e.title.clone())).collect()
+}
+
+pub fn is_library_member(id: &str, cx: &App) -> bool {
+    cx.try_global::<crate::shared_store::SharedStore>().is_some_and(|store| store.listed(|groups| {
+        groups.iter().any(|(_, rows)| rows.iter().find(|e| e.id == id)
+            .is_some_and(|e| fdl_core::stickies::is_document(e)
+                && (e.meta.sticky || StickyIndex::new(rows).members.contains_key(id))))
+    }))
+}
+
+pub fn set_collection(ids: &[&str], on: bool, cx: &mut App) -> anyhow::Result<()> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else { anyhow::bail!("文档库尚未打开") };
+    let requested: HashSet<_> = ids.iter().copied().collect();
+    let planned: HashMap<_, _> = store.listed(|groups| {
+        let mut planned = HashMap::new();
+        for (_, rows) in groups {
+            let mut picked = rows.iter().filter(|e| requested.contains(e.id.as_str()) && fdl_core::stickies::is_document(e)).peekable();
+            if picked.peek().is_none() { continue; }
+            let index = StickyIndex::new(rows);
+            planned.extend(picked.map(|e| (e.id.clone(), membership(e, &index))));
         }
-        let Some(parent) = entries.iter().find(|e| e.id == pid) else { break };
-        parts.push(fdl_core::model::display_title(&parent.title));
-        cur = parent.meta.parent.clone();
+        planned
+    });
+    let mut changed = false;
+    let mut removed = HashSet::new();
+    let result = (|| {
+        for &id in ids {
+            match planned.get(id) {
+                None => anyhow::bail!("{}", tr("文档不在库中", "The document is not in the library")),
+                Some(Some(StickySource::Folder)) => anyhow::ensure!(on, "{}", tr("位于便签夹", "In the Stickies folder")),
+                Some(source) => {
+                    if source.is_some() != on {
+                        store.set_sticky(id, on)?;
+                        changed = true;
+                    }
+                    if !on { removed.insert(id); }
+                }
+            }
+        }
+        Ok(())
+    })();
+    let unpinned = crate::sticky_note::clear_collection_pins(&removed, cx);
+    if changed { sync_entries_to_workspaces(cx); }
+    if changed || unpinned { crate::sticky_note::refresh(cx); }
+    result
+}
+
+pub fn change_collection(ids: Vec<String>, on: bool, cx: &mut App) {
+    if let Err(e) = set_collection(&ids.iter().map(String::as_str).collect::<Vec<_>>(), on, cx) {
+        let msg = crate::settings::diagnostic(&e.to_string());
+        crate::reminder_service::report_feedback(crate::design::Toast::new(crate::design::ToastTone::Error, msg.clone()), msg, false, cx);
     }
-    if parts.is_empty() {
-        Some(tr("根目录", "Root").to_string())
-    } else {
-        parts.reverse();
-        Some(parts.join(" / "))
+}
+
+impl crate::app::Workspace {
+    pub(crate) fn sticky_row(&self, key: &'static str, id: &str) -> crate::design::MenuItem {
+        let source = self.sticky_index().members.get(id).copied();
+        let locked = source == Some(StickySource::Folder);
+        let allowed = self.entries.iter().any(|e| e.id == id && fdl_core::stickies::is_document(e));
+        crate::design::MenuItem::new(key).icon("sticky-note")
+            .label(tr("加入便签", "Add to Stickies"))
+            .when(locked, |m| m.description(tr("位于便签夹", "In the Stickies folder")))
+            .checked(source.is_some()).disabled(locked || !allowed)
     }
 }
 
@@ -636,6 +722,7 @@ pub fn sync_entries_to_workspaces(cx: &mut App) {
             let _ = ws.update(cx, |w, _, cx| {
                 w.entries.set(entries);
                 w.sort();
+                w.reapply_pending_tree_writes();
                 cx.notify();
             });
         }
@@ -669,8 +756,7 @@ pub fn sync_doc_to_workspaces(doc_id: &str, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorAnchor, StickyDisplayMode};
-    use super::{PinnedSticky, StickyDesktopState, next_cascade_bounds, plan_legacy_migration};
+    use super::*;
     use crate::store::{Entry, Meta};
     use gpui::{Bounds, point, px, size};
 
@@ -688,7 +774,7 @@ mod tests {
             body: "".into(),
             reminders: vec![],
             tasks: vec![],
-            links: vec![],
+            links: vec![], tags: vec![],
             note: None,
             top: top.into(),
         }
@@ -700,6 +786,94 @@ mod tests {
 
     fn doc_entry(id: &str, title: &str, parent: Option<&str>, top: &str) -> Entry {
         make_entry(id, title, None, parent, top)
+    }
+
+    #[test]
+    fn descendants_and_collected_have_distinct_sources() {
+        let mut f = folder_entry("f", "Renamed", "t1");
+        f.meta.sticky = true;
+        let mut child = folder_entry("child", "Meetings", "t1");
+        child.meta.parent = Some("f".into());
+        let mut nested = doc_entry("nested", "Nested", Some("child"), "t1");
+        nested.meta.sticky = true;
+        let mut outside = doc_entry("outside", "Collected", None, "t2");
+        outside.meta.sticky = true;
+        let rows = [f, child, nested, outside, doc_entry("plain", "Plain", None, "t2")];
+        let index = StickyIndex::new(&rows);
+        assert_eq!(membership(&rows[2], &index), Some(StickySource::Folder));
+        assert_eq!(source_label(&rows, &rows[2], StickySource::Folder).as_deref(), Some("Meetings"));
+        assert_eq!(membership(&rows[3], &index), Some(StickySource::Collected));
+        assert_eq!(sticky_docs(&rows, &index).len(), 2);
+    }
+
+    fn migration_rows(top: &str) -> (String, Vec<Entry>) {
+        let folder = format!("{top}-folder");
+        (top.into(), vec![folder_entry(&folder, "便签", top),
+            doc_entry(&format!("{top}-inside"), "Inside", Some(&folder), top),
+            doc_entry(&format!("{top}-outside"), "Outside", None, top),
+            doc_entry(&format!("{top}-plain"), "Plain", None, top)])
+    }
+
+    #[test]
+    fn membership_upgrade_migrates_each_open_library() {
+        let mut st: StickyDesktopState = serde_json::from_str(r#"{"migrated_membership":true}"#).unwrap();
+        for id in ["a-inside", "b-inside", "a-outside", "b-outside"] { st.pin(id.into(), 90, true); }
+        let groups = [migration_rows("a"), migration_rows("b")];
+        assert_eq!(membership_migration(&groups, &st), [
+            ("a".to_string(), vec!["a-folder".to_string(), "a-outside".to_string()]),
+            ("b".to_string(), vec!["b-folder".to_string(), "b-outside".to_string()]),
+        ]);
+    }
+
+    #[test]
+    fn switching_libraries_skips_only_the_previously_migrated_library() {
+        let mut st = StickyDesktopState::default();
+        st.pin("b-outside".into(), 90, true);
+        let first = membership_migration(&[migration_rows("a")], &st);
+        assert_eq!(first, [("a".to_string(), vec!["a-folder".to_string()])]);
+        st.migrated_libraries.extend(first.into_iter().map(|(top, _)| top));
+        let st: StickyDesktopState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        let second = membership_migration(&[migration_rows("a"), migration_rows("b")], &st);
+        assert_eq!(second, [("b".to_string(), vec!["b-folder".to_string(), "b-outside".to_string()])]);
+        assert!(st.is_pinned("b-outside"));
+    }
+
+    #[test]
+    fn marked_folder_selection_prefers_saved_then_root_path_and_id() {
+        let mut rows = [folder_entry("nested", "Nested", "a"), folder_entry("z", "Z", "a"),
+            folder_entry("b", "A", "a"), folder_entry("a", "A", "a")];
+        rows[0].meta.parent = Some("z".into());
+        rows[1].meta.rel = "Z/".into();
+        rows[2].meta.rel = "A/".into();
+        rows[3].meta.rel = "A/".into();
+        rows[3].meta.parent = Some(crate::shared_store::top_row("a"));
+        for row in &mut rows { row.meta.sticky = true; }
+        assert_eq!(find_sticky_folder(&rows, "nested").as_deref(), Some("nested"));
+        assert_eq!(find_sticky_folder(&rows, "lost").as_deref(), Some("a"));
+        assert_eq!(find_sticky_folder(rows.iter().rev(), "").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn stale_sticky_folder_id_does_not_resolve() {
+        let rows = [folder_entry("removed", "No longer marked", "a")];
+        assert_eq!(find_sticky_folder(&rows, "removed"), None);
+    }
+
+    #[test]
+    fn quick_capture_defaults_are_scoped_to_their_library() {
+        let mut rows = [doc_entry("id1", "One", None, "lib1"), doc_entry("id2", "Two", None, "lib2"),
+            doc_entry("id3", "Not collected", None, "lib2")];
+        rows[0].meta.sticky = true;
+        rows[1].meta.sticky = true;
+        let index = StickyIndex::new(&rows);
+        let mut state: StickyDesktopState = serde_json::from_str(r#"{"default_doc_id":"id1"}"#).unwrap();
+        let target = |s: &StickyDesktopState, top: &str| default_sticky_entry(&rows, &index, top, s).map(|e| e.id.as_str());
+        assert_eq!(target(&state, "lib1"), Some("id1"));
+        assert_eq!(target(&state, "lib2"), None);
+        state.default_docs.insert("lib2".into(), "id2".into());
+        assert_eq!(target(&state, "lib2"), Some("id2"));
+        state.default_docs.insert("lib2".into(), "id3".into());
+        assert_eq!(target(&state, "lib2"), None);
     }
 
     #[test]

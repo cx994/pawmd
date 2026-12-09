@@ -20,6 +20,7 @@ pub mod keymap;
 mod link;
 pub(crate) use link::{not_opened as link_not_opened, open as open_link};
 pub mod links;
+mod tags;
 pub mod math;
 pub mod menus;
 pub(crate) mod overlays;

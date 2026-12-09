@@ -290,6 +290,7 @@ impl R<'_> {
             block_caret: !self.ghost && self.ed.vim_block_caret(),
             line_select: visual && self.ed.vim.is_visual_line(),
             highlight: None,
+            tags: if self.ghost { Default::default() } else { self.ed.tags_for(id, text) },
             found: if self.ghost { vec![] } else { self.ed.find_hits(id) },
             eq_counter: self.eqnos.get(&id).copied().unwrap_or(0),
             button_edit: if self.ghost { None } else { self.ed.button_preview(id) },
@@ -1209,6 +1210,7 @@ impl Editor {
         self.core.doc.icon.is_some().hash(&mut h);
         self.core.doc.cover.as_ref().map(|_| cover_h.to_bits()).hash(&mut h);
         self.info.hidden.hash(&mut h);
+        self.doc_tags.hash(&mut h);
         (crate::settings::title_mode(), self.title_hidden()).hash(&mut h);
         let mut keys = vec![h.finish()];
         // The space below the last block changes with 打字机模式 and the page's height.
@@ -1344,6 +1346,7 @@ impl Editor {
                 if self.title_hidden() {
                     div().relative().group("doc-header").pt(px(if crate::theme::compact(f32::from(window.viewport_size().width)) { 20. } else if crate::settings::feishu() { 48. } else { 52. }))
                         .children(self.header_entries(cx)).children(self.doc_icon_el(cx).map(|ic| div().pb(px(8.)).child(ic)))
+                        .children(self.doc_tag_row(cx))
                         .into_any_element()
                 } else {
                     div()
@@ -1360,6 +1363,7 @@ impl Editor {
                                 .children(self.doc_icon_el(cx))
                                 .child(div().flex_1().min_w_0().child(r.text_el(TITLE, &self.core.doc.title, spec, Align::Left, Some(crate::settings::text("请输入标题").into())))),
                         )
+                        .children(self.doc_tag_row(cx))
                         .into_any_element()
                 }
             }
@@ -1906,19 +1910,19 @@ impl Editor {
                 }
                 if dragging {
                     let e = entity.clone();
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble {
                             e.update(cx, |ed, cx| match ev.pressed_button {
                                 Some(MouseButton::Left) => ed.drag_to(ev.position, cx),
                                 // The button went up somewhere we didn't see.
-                                _ => ed.end_drag(None, cx),
+                                _ => ed.end_drag(None, window, cx),
                             });
                         }
                     });
                     let e = entity.clone();
-                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            e.update(cx, |ed, cx| ed.end_drag(Some(ev.position), cx));
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                            e.update(cx, |ed, cx| ed.end_drag(Some(ev.position), window, cx));
                         }
                     });
                 }
@@ -2044,6 +2048,9 @@ impl Editor {
             .font_family(theme::ui_family())
             .text_color(Theme::text())
             .on_mouse_move(cx.listener(Self::on_hover_move))
+            .on_modifiers_changed(cx.listener(|ed, ev: &ModifiersChangedEvent, window, cx| {
+                ed.update_tag_hover(ed.read_only || crate::shortcuts::secondary(&ev.modifiers), window.mouse_position(), cx);
+            }))
             .on_scroll(cx.listener(|ed, _: &ScrollEvent, _, _| ed.wheel_stops_glide()))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2055,7 +2062,7 @@ impl Editor {
                     ed.end_block_drag(Some(ev.position), window, cx);
                     ed.button_release(ev.position, cx);
                     ed.gap_release(ev.position, window, cx);
-                    ed.end_drag(Some(ev.position), cx);
+                    ed.end_drag(Some(ev.position), window, cx);
                     ed.touch_up(ev, window, cx)
                 }),
             );
@@ -2067,7 +2074,7 @@ impl Editor {
                     // The note's own labels (list numbers, captions) keep the
                     // platform face; the menus over it follow 界面字体.
                     .font_family(theme::DOC_UI_FONT)
-                    .cursor(CursorStyle::IBeam)
+                    .cursor(if self.tag_hover { CursorStyle::PointingHand } else { CursorStyle::IBeam })
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
                     .on_drag_move(cx.listener(Self::file_drag_move))
