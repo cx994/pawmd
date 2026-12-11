@@ -145,7 +145,7 @@ impl Render for StickyCardView {
                         cx.defer(move |cx| crate::reminder_service::jump_to_item(id, String::new(), cx));
                         cx.notify();
                     })))
-                .child(MenuItem::new("card-menu-fold").label(tr("收回胶囊", "Dock in capsule"))
+                .child(MenuItem::new("card-menu-fold").label(tr("折叠为独立胶囊", "Fold into capsule"))
                     .on_click(cx.listener(|v, _, w, cx| v.fold(w, cx))))
                 .child(MenuItem::new("card-menu-unpin").label(tr("取消贴到桌面", "Unpin from Desktop"))
                     .on_click(cx.listener(|v, _, _, cx| {
@@ -197,7 +197,7 @@ impl Render for StickyCardView {
                 .child(drag_title)
                 .children(source.map(|path| div().max_w(px(100.)).overflow_hidden().child(crate::design::Badge::chip(path, 2))))
                 .child(Button::ghost("card-more").sized(ButtonSize::Xs).icon("ellipsis").on_click(cx.listener(|v, _, _, cx| { v.menu = !v.menu; cx.notify(); })))
-                .child(Button::ghost("card-fold").sized(ButtonSize::Xs).icon("minus").tip(tr("收回胶囊", "Fold into capsule"), None)
+                .child(Button::ghost("card-fold").sized(ButtonSize::Xs).icon("minus").tip(tr("折叠为独立胶囊", "Fold into capsule"), None)
                     .on_click(cx.listener(|v, _, window, cx| v.fold(window, cx))))
                 .child(Button::ghost("card-unpin").sized(ButtonSize::Xs).icon("x").tip(tr("取消贴到桌面", "Unpin from desktop"), None)
                     .on_click(cx.listener(|v, _, _, cx| { let id = v.doc_id.clone(); cx.defer(move |cx| crate::sticky_note::unpin_from_desktop(&id, cx)); }))))

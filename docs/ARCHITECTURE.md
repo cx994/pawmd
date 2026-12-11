@@ -192,9 +192,9 @@ Whiteboard and history modules in core:
 
 ### Desktop stickies
 
-The pin queue is a local, ordered list. A note can be docked in the edge rail or popped out into its own desktop card. Hiding all cards keeps their modes and placements; folding a card only changes its mode. A missing row does not remove a pin: reconciliation waits for an authoritative listing and evidence of deletion from the owning library.
+The pin queue and capsule list (`sticky_store.rs`) are local, per-machine state (`sticky_desktop.json`). Each note can be popped out into a resizable desktop card (`sticky_card.rs`) or folded into its own independent compact capsule (`CapsuleRecord`), alongside the Master overview capsule. Hiding all cards keeps their modes and placements; folding a card turns it into a compact edge capsule on its monitor. A missing row does not remove a pin or capsule: reconciliation waits for an authoritative listing and evidence of deletion from the owning library.
 
-The rail owns the Master Capsule and the visible queue. A pure reducer in `capsule_scheduler.rs` controls a single shared preview window and its hover timers. The rail and preview are separate native windows with six logical pixels of desktop between them. Placement is local to the target work area; `on_top.rs` converts it to native screen coordinates. The shared content cache in `sticky_content.rs` loads outside render and move callbacks. Each card or preview body has its own input and virtual list.
+Each visible capsule owns a small fixed-size pill window (`CapsulePillView`: `8×44` edge micro-tab peeking to `11×44`, or `148×28` floating pill) moved directly at pointer refresh rate without resizing its swapchain. A pure reducer in `capsule_scheduler.rs` drives a single shared warm preview window (`CapsulePreviewView`, fixed `360×408` swapchain toggled via `SW_HIDE`/`SW_SHOWNOACTIVATE` or `orderOut:`/`orderFrontRegardless`) flush against the pill with GPU-driven `150ms` enter / `115ms` interruptible retract transitions. Placement is local to the target work area; `on_top.rs` converts it to native screen coordinates. The shared content cache in `sticky_content.rs` pre-warms outside hover callbacks. Each card or preview body has its own input and virtual list.
 
 ## Interface languages
 

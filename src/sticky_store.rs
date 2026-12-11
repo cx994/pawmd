@@ -43,6 +43,10 @@ pub struct StickyDesktopState {
     pub rail_folded: bool,
     #[serde(default)]
     pub rail_anchor: Option<MonitorAnchor>,
+    #[serde(default)]
+    pub capsules: Vec<CapsuleRecord>,
+    #[serde(default)]
+    pub migrated_capsules: bool,
 }
 
 impl Default for StickyDesktopState {
@@ -57,7 +61,76 @@ impl Default for StickyDesktopState {
             pinned: Vec::new(),
             rail_folded: true,
             rail_anchor: None,
+            capsules: Vec::new(),
+            migrated_capsules: false,
         }
+    }
+}
+
+pub type CapsuleId = String;
+pub const MASTER_CAPSULE_ID: &str = "master";
+
+pub fn note_capsule_id(doc_id: &str) -> CapsuleId { format!("note:{doc_id}") }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CapsuleKind {
+    #[default]
+    Master,
+    Note { doc_id: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleDock {
+    Left,
+    #[default]
+    Right,
+    Float,
+}
+
+impl CapsuleDock {
+    pub fn from_pref(s: &str) -> Self {
+        match s { "left" => Self::Left, "float" => Self::Float, _ => Self::Right }
+    }
+    pub fn as_pref(self) -> &'static str {
+        match self { Self::Left => "left", Self::Right => "right", Self::Float => "float" }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CapsuleRecord {
+    pub id: CapsuleId,
+    pub kind: CapsuleKind,
+    pub dock: CapsuleDock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<MonitorAnchor>,
+    #[serde(default = "default_opacity")]
+    pub opacity: u8,
+    #[serde(default = "default_true")]
+    pub on_top: bool,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+impl Default for CapsuleRecord {
+    fn default() -> Self {
+        Self {
+            id: MASTER_CAPSULE_ID.into(),
+            kind: CapsuleKind::Master,
+            dock: CapsuleDock::Right,
+            anchor: None,
+            opacity: default_opacity(),
+            on_top: true,
+            hidden: false,
+        }
+    }
+}
+
+impl CapsuleRecord {
+    pub fn doc_id(&self) -> Option<&str> {
+        match &self.kind { CapsuleKind::Master => None, CapsuleKind::Note { doc_id } => Some(doc_id.as_str()) }
     }
 }
 
@@ -171,7 +244,113 @@ impl StickyDesktopState {
             removed.push(p.doc_id.clone());
             false
         });
+        self.capsules.retain(|c| match &c.kind {
+            CapsuleKind::Master => true,
+            CapsuleKind::Note { doc_id } => {
+                if !confirmed_deleted(doc_id) { return true; }
+                if !removed.contains(doc_id) { removed.push(doc_id.clone()); }
+                false
+            }
+        });
         removed
+    }
+
+    pub fn capsule(&self, id: &str) -> Option<&CapsuleRecord> {
+        self.capsules.iter().find(|c| c.id == id)
+    }
+
+    pub fn capsule_mut(&mut self, id: &str) -> Option<&mut CapsuleRecord> {
+        self.capsules.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn note_capsule(&self, doc_id: &str) -> Option<&CapsuleRecord> {
+        self.capsules.iter().find(|c| c.doc_id() == Some(doc_id))
+    }
+
+    pub fn has_visible_note_capsule(&self, doc_id: &str) -> bool {
+        self.note_capsule(doc_id).is_some_and(|c| !c.hidden)
+    }
+
+    pub fn ensure_master_capsule(
+        &mut self,
+        dock: CapsuleDock,
+        opacity: u8,
+        on_top: bool,
+        anchor: Option<MonitorAnchor>,
+    ) -> &mut CapsuleRecord {
+        if let Some(pos) = self.capsules.iter().position(|c| c.id == MASTER_CAPSULE_ID) {
+            return &mut self.capsules[pos];
+        }
+        self.capsules.insert(0, CapsuleRecord {
+            id: MASTER_CAPSULE_ID.into(),
+            kind: CapsuleKind::Master,
+            dock,
+            anchor,
+            opacity: opacity.clamp(55, 100),
+            on_top,
+            hidden: false,
+        });
+        &mut self.capsules[0]
+    }
+
+    pub fn upsert_note_capsule(
+        &mut self,
+        doc_id: String,
+        dock: CapsuleDock,
+        anchor: Option<MonitorAnchor>,
+        opacity: u8,
+        on_top: bool,
+    ) -> &mut CapsuleRecord {
+        let id = note_capsule_id(&doc_id);
+        if let Some(pos) = self.capsules.iter().position(|c| c.id == id) {
+            let cap = &mut self.capsules[pos];
+            cap.hidden = false;
+            if anchor.is_some() { cap.anchor = anchor; cap.dock = dock; }
+            return &mut self.capsules[pos];
+        }
+        self.capsules.push(CapsuleRecord {
+            id,
+            kind: CapsuleKind::Note { doc_id },
+            dock,
+            anchor,
+            opacity: opacity.clamp(55, 100),
+            on_top,
+            hidden: false,
+        });
+        self.capsules.last_mut().unwrap()
+    }
+
+    pub fn remove_capsule(&mut self, id: &str) -> bool {
+        let before = self.capsules.len();
+        self.capsules.retain(|c| c.id != id);
+        self.capsules.len() != before
+    }
+
+    pub fn remove_note_capsule(&mut self, doc_id: &str) -> bool {
+        let before = self.capsules.len();
+        self.capsules.retain(|c| c.doc_id() != Some(doc_id));
+        self.capsules.len() != before
+    }
+
+    pub fn migrate_legacy_capsules(&mut self, dock: CapsuleDock, default_y: f32, opacity: u8, on_top: bool) {
+        if self.migrated_capsules { return; }
+        self.migrated_capsules = true;
+        if !self.capsules.is_empty() { return; }
+        let master_anchor = self.rail_anchor.clone();
+        self.ensure_master_capsule(dock, opacity, on_top, master_anchor.clone());
+        let base_y = master_anchor.as_ref().map_or(default_y, |a| a.y);
+        let docked_ids: Vec<(String, u8, bool)> = self.pinned.iter()
+            .filter(|p| p.mode == StickyDisplayMode::Docked)
+            .map(|p| (p.doc_id.clone(), p.opacity, p.on_top))
+            .collect();
+        for (ix, (doc_id, op, top)) in docked_ids.into_iter().enumerate() {
+            let anchor = master_anchor.as_ref().map(|a| MonitorAnchor {
+                display_uuid: a.display_uuid.clone(),
+                x: a.x,
+                y: base_y + (ix as f32 + 1.) * 52.,
+            });
+            self.upsert_note_capsule(doc_id, dock, anchor, op, top);
+        }
     }
 
 }
@@ -232,12 +411,19 @@ pub fn load_state() -> StickyDesktopState {
         .ok()
         .and_then(|b| serde_json::from_slice::<StickyDesktopState>(&b).ok())
         .unwrap_or_default();
+    let prefs = crate::settings::prefs();
     if state.default_docs.is_empty() && state.default_doc_id.is_empty() {
-        let legacy = crate::settings::prefs().sticky_note_doc;
+        let legacy = prefs.sticky_note_doc;
         if !legacy.is_empty() {
             state.default_doc_id = legacy;
         }
     }
+    state.migrate_legacy_capsules(
+        CapsuleDock::from_pref(&prefs.sticky_dock),
+        prefs.sticky_y,
+        prefs.sticky_opacity,
+        prefs.sticky_on_top,
+    );
     state
 }
 
@@ -1000,5 +1186,33 @@ mod tests {
         assert!(dir.join("待办收件箱.md").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_capsule_migration_and_reconcile_roundtrip() {
+        let mut st: StickyDesktopState = serde_json::from_str(
+            r#"{"rail_anchor":{"display_uuid":"d1","x":0,"y":160},"pinned":[{"doc_id":"n1","collapsed":true,"opacity":80},{"doc_id":"n2","collapsed":false}]}"#
+        ).unwrap();
+        assert!(!st.migrated_capsules);
+        st.migrate_legacy_capsules(CapsuleDock::Left, 120., 90, true);
+        assert!(st.migrated_capsules);
+        assert_eq!(st.capsules.len(), 2);
+        assert_eq!(st.capsules[0].id, MASTER_CAPSULE_ID);
+        assert_eq!(st.capsules[0].dock, CapsuleDock::Left);
+        assert_eq!(st.capsules[1].doc_id(), Some("n1"));
+        assert_eq!(st.capsules[1].opacity, 80);
+
+        // Idempotent second call does not duplicate
+        st.migrate_legacy_capsules(CapsuleDock::Right, 100., 100, false);
+        assert_eq!(st.capsules.len(), 2);
+
+        let json = serde_json::to_string(&st).unwrap();
+        let mut back: StickyDesktopState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, st);
+
+        let removed = back.reconcile(true, |id| id == "n1");
+        assert_eq!(removed, vec!["n1".to_string()]);
+        assert_eq!(back.capsules.len(), 1);
+        assert_eq!(back.capsules[0].id, MASTER_CAPSULE_ID);
     }
 }

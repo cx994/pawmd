@@ -249,7 +249,7 @@ impl Workspace {
         let selected = self.stickies.tags.selected.as_deref();
         let docs = sticky_store::sticky_docs(entries, &index).into_iter()
             .filter(|(e, _)| selected.is_none_or(|k| tags.has(k, &e.id)));
-        let (pinned_entries, unpinned): (Vec<_>, Vec<_>) = docs.partition(|(e, _)| st.is_pinned(&e.id));
+        let (pinned_entries, unpinned): (Vec<_>, Vec<_>) = docs.partition(|(e, _)| st.is_pinned(&e.id) || st.has_visible_note_capsule(&e.id));
         let (folder_docs, collected): (Vec<_>, Vec<_>) = unpinned.into_iter().partition(|(_, source)| *source == StickySource::Folder);
         let pinned_n = pinned_entries.len();
         let unpinned_n = folder_docs.len() + collected.len();
@@ -415,7 +415,11 @@ impl Workspace {
             let id_def = doc_id.clone();
             let id_fold = doc_id.clone();
             let mode = st.get_pinned(&doc_id).map(|p| p.mode);
-            let slot_st = mode.map(|m| crate::sticky_note::slot_state(m, hidden));
+            let slot_st = if st.has_visible_note_capsule(&doc_id) {
+                Some(SlotState::Docked)
+            } else {
+                mode.map(|m| crate::sticky_note::slot_state(m, hidden))
+            };
             let id_del = doc_id.clone();
 
             let mut hover_actions: Vec<AnyElement> = Vec::new();
@@ -436,20 +440,45 @@ impl Workspace {
                         .into_any_element(),
                 );
             }
-            if mode == Some(sticky_store::StickyDisplayMode::PoppedOut) && !cfg!(target_family = "wasm") {
-                hover_actions.push(
-                    Button::ghost(SharedString::from(format!("stk-fold-{key}")))
-                        .sized(ButtonSize::Xs)
-                        .icon(SlotState::Docked.glyph())
-                        .opacity(0.)
-                        .group_hover(row_group.clone(), |s| s.opacity(1.))
-                        .tip(tr("收回胶囊", "Dock in capsule"), None)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let id = id_fold.clone();
-                            cx.defer(move |cx| crate::sticky_note::fold_card(&id, cx));
-                        }))
-                        .into_any_element(),
-                );
+            if !cfg!(target_family = "wasm") {
+                if mode == Some(sticky_store::StickyDisplayMode::PoppedOut) {
+                    hover_actions.push(
+                        Button::ghost(SharedString::from(format!("stk-fold-{key}")))
+                            .sized(ButtonSize::Xs)
+                            .icon(SlotState::Docked.glyph())
+                            .opacity(0.)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.))
+                            .tip(tr("折叠为独立胶囊", "Fold into capsule"), None)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let id = id_fold.clone();
+                                cx.defer(move |cx| crate::sticky_note::fold_card(&id, cx));
+                            }))
+                            .into_any_element(),
+                    );
+                } else {
+                    let has_cap = st.has_visible_note_capsule(&doc_id);
+                    hover_actions.push(
+                        Button::ghost(SharedString::from(format!("stk-cap-{key}")))
+                            .sized(ButtonSize::Xs)
+                            .icon(SlotState::Docked.glyph())
+                            .selected(has_cap)
+                            .opacity(0.)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.))
+                            .tip(if has_cap { tr("打开独立胶囊", "Open capsule") } else { tr("添加为独立胶囊", "Add as capsule") }, None)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let id = id_fold.clone();
+                                cx.defer(move |cx| {
+                                    if crate::sticky_note::has_note_capsule(&id, cx) {
+                                        let cid = sticky_store::note_capsule_id(&id);
+                                        crate::sticky_note::open_capsule_preview(&cid, false, true, cx);
+                                    } else {
+                                        crate::sticky_note::add_note_capsule(&id, None, true, cx);
+                                    }
+                                });
+                            }))
+                            .into_any_element(),
+                    );
+                }
             }
             if !is_default && entry.meta.kind.is_doc() {
                 hover_actions.push(

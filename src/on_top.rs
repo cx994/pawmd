@@ -58,15 +58,15 @@ pub fn make_borderless_transparent(window: &Window) {
         };
         use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            GWL_STYLE, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             SetWindowLongPtrW, SetWindowPos, WS_CLIPSIBLINGS, WS_POPUP, WS_VISIBLE,
         };
         use windows::core::{BOOL, PCSTR};
 
         let hwnd = HWND(handle as *mut std::ffi::c_void);
-        // Switch from WS_OVERLAPPED (0x0) to pure frameless WS_POPUP so WM_NCCALCSIZE leaves
-        // client rect 1:1 with window rect (no 14px invisible side frame clipping the right edge).
-        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize);
+        let mut style = WS_POPUP | WS_CLIPSIBLINGS;
+        if IsWindowVisible(hwnd).as_bool() { style |= WS_VISIBLE; }
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
 
         // Disable Windows 11 DWM rounded corners, 1px gray border, outer DWM shadow, and system backdrop.
         let corner = DWMWCP_DONOTROUND;
@@ -121,8 +121,131 @@ pub fn make_sticky_surface(window: &Window) {
         use objc::runtime::{NO, Object};
         use objc::{msg_send, sel, sel_impl};
         let win: *mut Object = msg_send![crate::printing::parent_of(window) as *mut Object, window];
-        if !win.is_null() { let _: () = msg_send![win, setHasShadow: NO]; }
+        if !win.is_null() {
+            let _: () = msg_send![win, setHasShadow: NO];
+            // NSWindowAnimationBehaviorNone (2) keeps AppKit utility animation from fighting GPU transitions.
+            let _: () = msg_send![win, setAnimationBehavior: 2isize];
+        }
     }
+}
+
+pub fn set_window_visible(window: &Window, visible: bool) {
+    let handle = crate::printing::parent_of(window);
+    if handle == 0 { return; }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+        let hwnd = HWND(handle as *mut std::ffi::c_void);
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use objc::runtime::Object;
+        use objc::{msg_send, sel, sel_impl};
+        let win: *mut Object = msg_send![handle as *mut Object, window];
+        if !win.is_null() {
+            if visible { let _: () = msg_send![win, orderFrontRegardless]; }
+            else { let _: () = msg_send![win, orderOut: std::ptr::null_mut::<Object>()]; }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = visible;
+}
+
+/// Move a floating window to `rect` on `d`, skipping resize (`SWP_NOSIZE`) whenever it stays
+/// on the same monitor at the same pixel size so DX11 never triggers `ResizeBuffers`.
+pub fn position_on_display(window: &mut Window, d: &DisplayArea, rect: RectF, show: bool, cx: &App) {
+    #[cfg(target_os = "windows")]
+    if let Some((work, scale)) = win_display_metrics(d.id()) {
+        let raw = crate::printing::parent_of(window);
+        if raw != 0 {
+            use windows::Win32::Foundation::{HWND, RECT};
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos};
+            let (nx, ny, nw, nh) = native_rect(rect, work.left, work.top, scale);
+            let hwnd = HWND(raw as _);
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                let cur_mon = DisplayId::new(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as u64);
+                let mut cur = RECT::default();
+                let same_size = cur_mon == d.id()
+                    && unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok()
+                    && (cur.right - cur.left - nw).abs() <= 1
+                    && (cur.bottom - cur.top - nh).abs() <= 1;
+                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                if same_size { flags |= SWP_NOSIZE; }
+                if show { flags |= SWP_SHOWWINDOW; }
+                let _ = unsafe { SetWindowPos(hwnd, None, nx, ny, nw, nh, flags) };
+            }
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((work, _)) = mac_work_frame(d.id()) {
+        let raw = crate::printing::parent_of(window);
+        if raw != 0 {
+            use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+            use objc::runtime::{NO, Object};
+            use objc::{msg_send, sel, sel_impl};
+            unsafe {
+                let win: *mut Object = msg_send![raw as *mut Object, window];
+                if !win.is_null() {
+                    let nx = work.origin.x + f64::from(rect.x);
+                    let ny = work.origin.y + work.size.height - f64::from(rect.y + rect.h);
+                    let b = CGRect::new(&CGPoint::new(nx, ny), &CGSize::new(f64::from(rect.w), f64::from(rect.h)));
+                    let _: () = msg_send![win, setFrame: b display: NO animate: NO];
+                    if show { let _: () = msg_send![win, orderFrontRegardless]; }
+                }
+            }
+            return;
+        }
+    }
+    let _ = (d, rect, show, cx);
+}
+
+/// Physical screen cursor position (Windows) for jitter-free 120Hz direct window dragging.
+pub fn cursor_native_pos() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+    }
+    #[cfg(not(target_os = "windows"))]
+    { None }
+}
+
+pub fn window_native_origin(window: &Window) -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let raw = crate::printing::parent_of(window);
+        if raw == 0 { return None; }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(HWND(raw as _), &mut r) }.ok().map(|()| (r.left, r.top))
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = window; None }
+}
+
+pub fn set_native_origin(window: &Window, x: i32, y: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+        let raw = crate::printing::parent_of(window);
+        if raw == 0 { return; }
+        let hwnd = HWND(raw as _);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, x, y);
 }
 
 /// Atomically move and resize a floating window to logical `(origin, size)` without activating it.

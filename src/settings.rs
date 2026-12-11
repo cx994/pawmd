@@ -574,6 +574,37 @@ pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct DeferredPrefSave(Option<gpui::Task<()>>);
+impl Global for DeferredPrefSave {}
+
+/// Apply preferences immediately in memory and coalesce disk `sync_all` + rename onto the
+/// background executor so high-frequency UI interactions never stall on NTFS/APFS flushes.
+pub(crate) fn save_deferred(p: Preferences, cx: &mut App) {
+    apply(p);
+    if !cx.has_global::<DeferredPrefSave>() { cx.set_global(DeferredPrefSave::default()); }
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(180)).await;
+        let snapshot = prefs();
+        cx.background_executor().spawn(async move {
+            let _ = save_file_only(&snapshot);
+        }).await;
+    });
+    cx.global_mut::<DeferredPrefSave>().0 = Some(task);
+}
+
+fn save_file_only(p: &Preferences) -> anyhow::Result<()> {
+    use std::io::Write;
+    let root = crate::store::Store::settings_dir();
+    fdl_core::vfs::create_dir_all(&root)?;
+    let tmp = root.join("preferences.json.tmp");
+    let mut f = fdl_core::vfs::File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(p)?)?;
+    f.sync_all()?;
+    fdl_core::vfs::rename(tmp, path())?;
+    Ok(())
+}
+
 /// Redraw every window's document after the theme or language changed.
 pub(crate) fn refresh_all(this: &mut Workspace, cx: &mut Context<Workspace>) {
     fn refresh(ws: &mut Workspace, cx: &mut Context<Workspace>) {

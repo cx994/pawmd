@@ -389,18 +389,52 @@ pub fn master(cx: &App) -> Rc<MasterSnapshot> {
     cx.try_global::<StickyContentCache>().map(|c| c.master.clone()).unwrap_or_default()
 }
 
+pub fn prewarm(ids: Vec<String>, cx: &mut App) {
+    init(cx);
+    let missing: Vec<String> = ids.into_iter().filter(|id| card(id, cx).is_none()).collect();
+    if missing.is_empty() { return; }
+    cx.spawn(async move |cx| {
+        for id in missing {
+            cx.background_executor().timer(Duration::from_millis(8)).await;
+            let loaded = cx.update(|cx| {
+                if card(&id, cx).is_none() {
+                    let content = load_card_content(&id, cx);
+                    cx.global_mut::<StickyContentCache>().insert(&id, content);
+                    true
+                } else {
+                    false
+                }
+            });
+            if loaded {
+                cx.update(|cx| crate::sticky_note::refresh_pill_for_doc(&id, cx));
+            }
+        }
+    }).detach();
+}
+
 pub fn listing_changed(cx: &mut App) {
     init(cx);
     let ids = cx.global::<StickyContentCache>().cards.keys().cloned().collect::<Vec<_>>();
-    for id in ids {
-        let content = load_card_content(&id, cx);
-        cx.global_mut::<StickyContentCache>().insert(&id, content);
-    }
     let items = reminder_service::all_items(cx);
     let cache = cx.global_mut::<StickyContentCache>();
     cache.tasks.clear();
     for item in items { cache.tasks.entry(item.doc_id.clone()).or_default().push(item); }
     cache.summarize();
+    if !ids.is_empty() {
+        cx.spawn(async move |cx| {
+            for id in ids {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                cx.update(|cx| {
+                    if card(&id, cx).is_some() {
+                        let content = load_card_content(&id, cx);
+                        cx.global_mut::<StickyContentCache>().insert(&id, content);
+                        crate::sticky_note::refresh_pill_for_doc(&id, cx);
+                    }
+                });
+            }
+            cx.update(crate::sticky_note::invalidate_preview);
+        }).detach();
+    }
 }
 
 pub fn refresh_doc(id: &str, cx: &mut App) {
