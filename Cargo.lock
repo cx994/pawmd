@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "fdl_core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "base64",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "paw_cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -3885,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "pawmd"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "async-lock",
