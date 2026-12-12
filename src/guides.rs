@@ -31,8 +31,6 @@ fn is_page(name: &str) -> bool { !name.starts_with('.') && fdl_core::store::DocK
 /// Mac-only passages of the guides and what Windows reads instead; key
 /// combinations go through `shortcuts::windows_keys` afterwards.
 const WINDOWS_TEXT: &[(&str, &str)] = &[
-    ("every document is a file on your Mac", "every document is a file on your computer"),
-    ("Back up the whole folder with Time Machine or copy it to another Mac.", "Back up the whole folder with your backup tool or copy it to another computer."),
     ("On macOS, <code>⌘ ⌃ ⇧ 4</code> captures a selection to the clipboard.", "<code>Win+Shift+S</code> captures a selection to the clipboard."),
     ("Drag an image from Finder into the document.", "Drag an image from File Explorer into the document."),
     ("In the Finder, use Open With › Quiet.", "In File Explorer, use Open with › PawMD."),
@@ -55,8 +53,6 @@ const WINDOWS_TEXT: &[(&str, &str)] = &[
 
 /// `WINDOWS_TEXT` for the Chinese guides.
 const WINDOWS_TEXT_ZH: &[(&str, &str)] = &[
-    ("每篇文档都是 Mac 上的一个文件", "每篇文档都是电脑上的一个文件"),
-    ("用时间机器备份整个文件夹，或者把它拷到另一台 Mac 上即可。", "用你的备份工具备份整个文件夹，或者把它拷到另一台电脑上即可。"),
     ("在 macOS 上，按 <code>⌘ ⌃ ⇧ 4</code> 可以把框选的区域截图到剪贴板。", "按 <code>Win+Shift+S</code> 可以把框选的区域截图到剪贴板。"),
     ("从访达把图片拖进文档。", "从文件资源管理器把图片拖进文档。"),
     ("在访达中，也可以用“打开方式 › Quiet”打开。", "在文件资源管理器中，也可以用“打开方式 › PawMD”打开。"),
@@ -244,7 +240,7 @@ mod tests {
         assert_eq!(store.devices().iter().map(|d| d.device.id.clone()).collect::<Vec<_>>(), [me]);
         // The top level in build.py's TOP order: the first guide, then its folders.
         let top: Vec<_> = { let mut v: Vec<_> = list.iter().filter(|e| e.meta.parent.is_none()).collect(); v.sort_by_key(|e| e.meta.top_order); v.into_iter().map(|e| e.title.clone()).collect() };
-        assert_eq!(top[0], if chinese { "欢迎使用 Quiet" } else { "Welcome to Quiet" }, "{top:?}");
+        assert_eq!(top[0], if chinese { "欢迎使用 PawMD" } else { "Welcome to PawMD" }, "{top:?}");
         let docs: Vec<_> = list.iter().filter(|e| e.meta.folder.is_none()).collect();
         assert_eq!(docs.len(), super::files(chinese).iter().filter(|(n, _)| super::is_page(n)).count());
         // The examples beside the guides are files of their own kinds.

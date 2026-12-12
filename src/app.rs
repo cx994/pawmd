@@ -483,6 +483,8 @@ pub struct Workspace {
     pub(crate) window: AnyWindowHandle,
     /// The search dialog (command-center style) is open.
     pub search_open: bool,
+    /// Focus handle active before opening Search, restored on Esc.
+    pub(crate) search_return_focus: Option<FocusHandle>,
     /// The document being read off the main thread because it was still
     /// only in iCloud (#406); opened when it arrives unless another was.
     pub downloading: Option<String>,
@@ -883,6 +885,7 @@ impl Workspace {
             tree_writes: Default::default(),
             window: window.window_handle(),
             search_open: false,
+            search_return_focus: None,
             downloading: None,
             opening: None,
             preloaded: None,
@@ -2235,8 +2238,8 @@ impl Workspace {
         // A path starts at its top-level folder.
         if self.current.is_some() {
             let target = top_target.clone();
-            crumbs.push(crate::design::focus::focusable(div().id("crumb-library").no_drag().flex_none().px(px(4.)).rounded(px(4.))
-                .whitespace_nowrap().text_color(crate::ui::crumb_ink())
+            crumbs.push(crate::design::focus::focusable(div().id("crumb-library").no_drag().flex_shrink_1().min_w(px(36.)).max_w(px(140.)).px(px(4.)).rounded(px(4.))
+                .overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(crate::ui::crumb_ink())
                 .when(!local, |d| d.cursor_default().hover(|s| s.text_color(crate::ui::crumb_page())).on_click(cx.listener(move |w, _, window, cx| match &target {
                     Some(t) => w.open(t, window, cx),
                     None => w.show_view(View::Default, cx),
@@ -2259,8 +2262,9 @@ impl Workspace {
                 crate::design::focus::focusable(div()
                     .id(SharedString::from(format!("crumb-{id}")))
                     .no_drag()
-                    .min_w(px(28.))
-                    .max_w(px(200.))
+                    .flex_shrink_1()
+                    .min_w(px(32.))
+                    .max_w(px(136.))
                     .px(px(4.))
                     .flex()
                     .items_center()
@@ -2281,9 +2285,10 @@ impl Workspace {
             );
             crumbs.push(sep());
         }
+        let doc_crumb = (board_block || table_block).then(|| title.clone());
         if board_block {
             crumbs.push(
-                crate::design::focus::focusable(div().id("crumb-board-doc").no_drag().min_w(px(28.)).max_w(px(200.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_default()
+                crate::design::focus::focusable(div().id("crumb-board-doc").no_drag().flex_shrink_1().min_w(px(32.)).max_w(px(150.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_default()
                     .text_color(crate::ui::crumb_ink()).hover(|s| s.text_color(crate::ui::crumb_page()))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title.clone()).optical())), 4.)
                     .on_click(cx.listener(|w, _, window, cx| if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.close_open_board(window, cx)) }))
@@ -2294,7 +2299,7 @@ impl Workspace {
         }
         if table_block {
             crumbs.push(
-                crate::design::focus::focusable(div().id("crumb-table-doc").no_drag().min_w(px(28.)).max_w(px(200.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_default()
+                crate::design::focus::focusable(div().id("crumb-table-doc").no_drag().flex_shrink_1().min_w(px(32.)).max_w(px(150.)).px(px(4.)).flex().items_center().rounded(px(4.)).cursor_default()
                     .text_color(crate::ui::crumb_ink()).hover(|s| s.text_color(crate::ui::crumb_page()))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title.clone()).optical())), 4.)
                     .on_click(cx.listener(|w, _, window, cx| if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.close_open_table(window, cx)) }))
@@ -2308,11 +2313,13 @@ impl Workspace {
         // closed; right: the three actions.
         // The sidebar's 更新 pill (a downloaded update), by its button while it is hidden.
         let pill = if self.sidebar_open { None } else { crate::settings::update_pill(cx) };
-        let left = if self.sidebar_open { 18. } else { theme::traffic_lights_w() + 4. + 28. + 4. + 28. + 25. + if pill.is_some() { 72. } else { 0. } };
-        let room = pane_w - left - crate::ui::header_right_inset() - 3. * HEADER_ACTIONS_H - 8. - 16.;
-        if room < 360. && !crumbs.is_empty() {
-            let path: Vec<crate::folders::Crumb> = [(start.clone(), top_target.clone())].into_iter()
+        let left = if self.sidebar_open { HEADER_INSET_L } else { theme::traffic_lights_w() + 4. + HEADER_ACTIONS_H + 25. + if pill.is_some() { 72. } else { 0. } };
+        let room = pane_w - left - crate::ui::header_right_inset() - 3. * HEADER_ACTIONS_H - 2. * HEADER_ACTIONS_GAP - 16.;
+        let fold_limit = if chain.len() >= 2 || board_block || table_block { 440. } else { 360. };
+        if room < fold_limit && !crumbs.is_empty() {
+            let mut path: Vec<crate::folders::Crumb> = [(start.clone(), top_target.clone())].into_iter()
                 .chain(chain.iter().map(|c| (c.1.clone(), Some(c.0.clone())))).collect();
+            if let (Some(doc_title), Some(cur)) = (doc_crumb, self.current.clone()) { path.push((doc_title, Some(cur))); }
             crumbs = vec![self.crumb_more("crumb-more", path, cx).into_any_element(), sep()];
         }
         // A phone: no path, only the title, after the sidebar's button.
@@ -2360,13 +2367,16 @@ impl Workspace {
             })
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .mr(px(12.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(
                         div()
                             // the clip leaves room for a crumb's focus ring, in where it stood
+                            .flex_1()
                             .h(px(if compact { HEADER_ACTIONS_H } else { 20. } + 2. * crate::design::focus::RING_W))
                             .m(px(-crate::design::focus::RING_W))
                             .p(px(crate::design::focus::RING_W))
@@ -2380,7 +2390,8 @@ impl Workspace {
                             .child(
                                 div()
                                     .id("top-title")
-                                    .min_w_0()
+                                    .flex_1()
+                                    .min_w(px(88.))
                                     .text_size(px(crate::ui::CRUMB_SIZE))
                                     .line_height(px(20.))
                                     // the current page: `foreground`, the crumbs before it muted (`crate::ui::crumb_page`)
@@ -2399,7 +2410,6 @@ impl Workspace {
                             .text_color(theme::c(craft::R400)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(error),
                     )),
             )
-            .child(div().flex_1().min_w(px(16.)))
             .child(
                 // + · 搜索 · …: "…" and 搜索 sit where a folder page's do, "+" first as there
                 div().gap(px(HEADER_ACTIONS_GAP))
@@ -2856,6 +2866,16 @@ impl Render for Workspace {
                     cx.stop_propagation();
                     cx.notify();
                     return;
+                }
+                // Tab can put focus on Clear or a filter. Enter belongs to that button;
+                // the query field alone opens the selected result on Submit.
+                if w.search_open && !w.search.read(cx).is_focused(window) && ev.keystroke.modifiers == Modifiers::default() {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => { w.close_search(window, cx); cx.stop_propagation(); return; }
+                        "up" => { w.move_search_sel(-1, cx); cx.stop_propagation(); return; }
+                        "down" => { w.move_search_sel(1, cx); cx.stop_propagation(); return; }
+                        _ => {}
+                    }
                 }
                 // 专注模式: Esc leaves (the editor, when it has the caret, after its own uses of Esc)
                 if ev.keystroke.key == "escape" && w.focus_mode.on() && !w.search_open && !w.editor.as_ref().is_some_and(|e| e.read(cx).focus.is_focused(window)) {

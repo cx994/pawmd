@@ -352,6 +352,7 @@ impl Workspace {
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, _, cx| w.focus_switch(cx))).into_any_element(),
                 Item::Find => menu_item("dm-find", "text-search", crate::settings::text("查找和替换"), false, false)
+                    .shortcut(crate::shortcuts::hint("workspace::FindInDoc", "⌘F"))
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, window, cx| w.find_in_doc(false, window, cx))).into_any_element(),
                 Item::Move => menu_item("dm-move", "folder-input", crate::settings::text("移动到"), false, false)
@@ -445,9 +446,11 @@ impl Workspace {
                         if let Some(id) = w.current.clone() { w.open_history(&id, window, cx) }
                     })).into_any_element(),
                 Item::Delete => menu_item("dm-delete", "bin", crate::settings::text("删除"), false, false)
+                    .destructive(true)
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(move |w, _, _, cx| w.ask_delete(&del_id, cx))).into_any_element(),
                 Item::Shortcuts => menu_item("dm-shortcuts", "keyboard", crate::settings::text("快捷键"), false, false)
+                    .shortcut(crate::shortcuts::hint("workspace::ToggleShortcuts", "⌘/"))
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, _, cx| {
                         w.close_doc_menu(cx);
@@ -461,7 +464,7 @@ impl Workspace {
         let (at, _) = crate::design::hang(b, crate::design::Align::End, None);
         let (right, menu_top) = (at.x, at.y);
         let mut out = vec![
-            deferred(anchored().anchor(Anchor::TopRight).position(point(right, menu_top)).child(menu.fit(crate::design::room(point(right, menu_top), Anchor::TopRight))))
+            deferred(anchored().anchor(Anchor::TopRight).position(point(right, menu_top)).snap_to_window_with_margin(px(crate::design::menu::EDGE)).child(menu.fit(crate::design::room(point(right, menu_top), Anchor::TopRight))))
                 .with_priority(2)
                 .into_any_element(),
         ];

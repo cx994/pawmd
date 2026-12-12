@@ -711,15 +711,15 @@ impl Workspace {
     /// is changed) and a compact search field, like a toolbar search.
     pub(crate) fn shortcut_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let customized = cx.try_global::<Shortcuts>().is_some_and(|s| s.custom.keys().any(|k| !is_global(k)));
-        div().flex_none().flex().items_center().gap(px(8.))
+        div().flex_none().flex().flex_wrap().items_center().gap(px(8.))
             .when(customized, |d| d.child(crate::settings::link_button("shortcuts-reset-all", tr("全部恢复默认", "Reset all")).on_click(cx.listener(|w, _, _, cx| w.reset_all_shortcuts(cx)))))
-            .child(crate::design::Field::new("shortcuts-search").sized(crate::design::FieldSize::Sm).w(px(200.))
+            .child(crate::design::Field::new("shortcuts-search").sized(crate::design::FieldSize::Sm).w(px(196.))
                 .child(crate::design::icon("search", 14., crate::design::color::muted_foreground()))
                 .child(div().flex_1().min_w_0().child(self.settings_filter.clone())))
             .into_any_element()
     }
 
-    pub(crate) fn shortcut_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn shortcut_settings(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let q = self.settings_filter.read(cx).query().trim().to_lowercase();
         let customized = cx.try_global::<Shortcuts>().map(|s| s.custom.keys().filter(|k| !is_global(k)).cloned().collect::<Vec<_>>()).unwrap_or_default();
         let mut groups: Vec<Vec<AnyElement>> = (0..GROUPS.len()).map(|_| vec![]).collect();
@@ -731,14 +731,15 @@ impl Workspace {
             let is_custom = customized.contains(&id);
             let (rec, reset, clear) = (id.clone(), id.clone(), id.clone());
             let shown_key = if recording { self.shortcut_strokes.join(" ") } else { key.clone() };
-            groups[g].push(div().group("shortcut-row").w_full().px(px(16.)).py(px(7.)).flex().flex_col().gap(px(2.))
-                .child(div().w_full().min_h(px(28.)).flex().items_center().gap(px(12.))
-                    .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.)).child(title))
-                    .when(is_custom && !recording, |d| d.child(crate::settings::link_button(SharedString::from(format!("reset-{reset}")), tr("恢复默认", "Reset"))
-                        .on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(&reset, cx)))))
-                    .when(!recording && !key.is_empty(), |d| d.child(clear_button(SharedString::from(format!("clear-{clear}"))).on_click(cx.listener(move |w, _, _, cx| w.clear_shortcut(&clear, cx)))))
-                    .child(crate::settings::keycap(SharedString::from(id.clone()), &shown_key, recording)
-                        .on_click(cx.listener(move |w, _, window, cx| w.start_recording(&rec, window, cx)))))
+            groups[g].push(div().group("shortcut-row").w_full().px(px(16.)).py(px(10.)).flex().flex_col().gap(px(4.))
+                .child(div().w_full().min_h(px(32.)).flex().flex_wrap().items_center().justify_between().gap_x(px(12.)).gap_y(px(8.))
+                    .child(div().flex_1().min_w(px(if narrow { 160. } else { 180. })).text_size(px(crate::design::geo().text)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(crate::design::color::foreground()).child(title))
+                    .child(div().flex_none().flex().items_center().gap(px(6.))
+                        .when(is_custom && !recording, |d| d.child(crate::settings::link_button(SharedString::from(format!("reset-{reset}")), tr("恢复默认", "Reset"))
+                            .on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(&reset, cx)))))
+                        .when(!recording && !key.is_empty(), |d| d.child(clear_button(SharedString::from(format!("clear-{clear}"))).on_click(cx.listener(move |w, _, _, cx| w.clear_shortcut(&clear, cx)))))
+                        .child(crate::settings::keycap(SharedString::from(id.clone()), &shown_key, recording)
+                            .on_click(cx.listener(move |w, _, window, cx| w.start_recording(&rec, window, cx))))))
                 .when(recording, |d| d.child(self.shortcut_recorder(cx)))
                 .children(error.map(|e| div().text_size(px(12.)).line_height(px(17.)).text_color(Theme::danger()).child(e)))
                 .into_any_element());
@@ -764,12 +765,13 @@ impl Workspace {
             // its own failure under it: a refused change, or a key the system wouldn't take
             let error = self.shortcut_error.as_ref().filter(|(e, _)| e == id).map(|(_, e)| e.clone())
                 .or_else(|| (!key.is_empty()).then(|| crate::quick_note::hotkey_error(n)).flatten());
-            div().group("shortcut-row").w_full().px(px(16.)).py(px(7.)).flex().flex_col().gap(px(2.))
-                .child(div().w_full().min_h(px(28.)).flex().items_center().gap(px(12.))
-                    .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.)).child(title))
-                    .when(key != default && !recording, |d| d.child(crate::settings::link_button(SharedString::from(format!("{id}-reset")), tr("恢复默认", "Reset")).on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(id, cx)))))
-                    .when(!recording && !key.is_empty(), |d| d.child(clear_button(SharedString::from(format!("{id}-clear"))).on_click(cx.listener(move |w, _, _, cx| w.clear_shortcut(id, cx)))))
-                    .child(crate::settings::keycap(SharedString::from(format!("{id}-key")), &if recording { self.shortcut_strokes.join(" ") } else { key }, recording).on_click(cx.listener(move |w, _, window, cx| w.start_recording(id, window, cx)))))
+            div().group("shortcut-row").w_full().px(px(16.)).py(px(10.)).flex().flex_col().gap(px(4.))
+                .child(div().w_full().min_h(px(32.)).flex().flex_wrap().items_center().justify_between().gap_x(px(12.)).gap_y(px(8.))
+                    .child(div().flex_1().min_w(px(if narrow { 160. } else { 180. })).text_size(px(crate::design::geo().text)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(crate::design::color::foreground()).child(title))
+                    .child(div().flex_none().flex().items_center().gap(px(6.))
+                        .when(key != default && !recording, |d| d.child(crate::settings::link_button(SharedString::from(format!("{id}-reset")), tr("恢复默认", "Reset")).on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(id, cx)))))
+                        .when(!recording && !key.is_empty(), |d| d.child(clear_button(SharedString::from(format!("{id}-clear"))).on_click(cx.listener(move |w, _, _, cx| w.clear_shortcut(id, cx)))))
+                        .child(crate::settings::keycap(SharedString::from(format!("{id}-key")), &if recording { self.shortcut_strokes.join(" ") } else { key }, recording).on_click(cx.listener(move |w, _, window, cx| w.start_recording(id, window, cx))))))
                 .when(recording, |d| d.child(self.shortcut_recorder(cx)))
                 .children(error.map(|e| div().text_size(px(12.)).line_height(px(17.)).text_color(Theme::danger()).child(e)))
                 .into_any_element()

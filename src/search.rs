@@ -20,11 +20,19 @@ const RECENT: usize = 20;
 const SUMMARY_CHARS: usize = 160;
 /// The summary joins its blocks with three no-break spaces.
 const SUMMARY_SEP: &str = "\u{a0}\u{a0}\u{a0}";
-/// Text column of a row: 540 − list padding 6 / 6 (the right one holds the
-/// scrollbar) − row padding 12 / 8 − icon 24 + 10.
-const INFO_W: f32 = 474.;
 /// A hit row without a summary: padding 8 / 8, title 20, extra line 2 + 20.
 const ROW_H: f32 = 58.;
+/// Horizontal padding/chrome around `result_info` inside the search dialog:
+/// list px(6) * 2 + row pl(12) + icon slot (24 + mr 10) + row pr(10) = 68.
+const LIST_PAD_X: f32 = 6.;
+const ROW_PAD_L: f32 = 12.;
+const ROW_PAD_R: f32 = 10.;
+const ICON_SLOT_W: f32 = 24. + 10.;
+const ROW_CHROME_W: f32 = 2. * LIST_PAD_X + ROW_PAD_L + ICON_SLOT_W + ROW_PAD_R;
+
+/// True net width available to `result_info` (matched by `search_heights` and
+/// identical whether a row is selected or not).
+fn info_width(dialog_w: f32, scroll_room: f32) -> f32 { (dialog_w - ROW_CHROME_W - scroll_room).max(180.) }
 /// How many further hits a result lists under its row (#467).
 const MORE: usize = 3;
 /// A further hit's row: padding 4 / 4, one line of 20.
@@ -237,7 +245,7 @@ pub(crate) fn summary_text(text: String, mut hits: Vec<Range<usize>>, width: f32
         hits.retain(|r| r.end <= cut);
         format!("{}…", &text[..cut])
     };
-    let runs = ui_runs(&text, &style, &hits, crate::design::color::foreground());
+    let runs = ui_runs(&text, &style, &hits, Theme::link());
     StyledText::new(text).with_runs(runs)
 }
 
@@ -253,7 +261,7 @@ fn summary_style(window: &Window) -> TextStyle {
 fn summary_lines(s: &str, style: &TextStyle, hits: &[Range<usize>], width: f32, window: &Window) -> usize {
     window
         .text_system()
-        .shape_text(s.to_string().into(), px(12.), &ui_runs(s, style, hits, crate::design::color::foreground()), Some(px(width)), None)
+        .shape_text(s.to_string().into(), px(12.), &ui_runs(s, style, hits, Theme::link()), Some(px(width)), None)
         .map(|ls| ls.iter().map(|l| l.wrap_boundaries().len() + 1).sum::<usize>())
         .unwrap_or(1)
 }
@@ -319,8 +327,8 @@ struct Hits {
     items: Vec<(usize, Option<usize>)>,
     /// The entries left out as twins of others (`SharedStore::twins`).
     twins: Vec<bool>,
-    /// Each item's height in the 界面字体 it was measured in on first render.
-    heights: Option<(&'static str, Vec<f32>)>,
+    /// Each item's height in the 界面字体 and dialog width it was measured in on first render.
+    heights: Option<(&'static str, u32, Vec<f32>)>,
 }
 
 impl SearchCache {
@@ -449,28 +457,31 @@ fn option_toggle(id: &'static str, glyph: &'static str, underline: bool, on: boo
 }
 
 /// One `·`-separated part of a row's extra line.
-fn extra_segment(glyph: Option<&'static str>, text: String) -> Div {
+fn extra_segment(glyph: Option<&'static str>, text: String, hits: Vec<Range<usize>>) -> Div {
     div()
         .flex_none()
         .flex()
         .items_center()
         .children(glyph.map(|g| icon(g, 12., Theme::icon_muted()).mr(px(4.))))
-        .child(ui_text(text))
+        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(text).hits(hits, Theme::link())))
 }
 
-/// A result's extra line: 所有者 and the opened / modified times.
-pub(crate) fn extra_line(e: &Entry) -> Div {
-    let mut extra = vec![extra_segment(None, crate::settings::tr("所有者：我", "Owner: me").into())];
-    if e.meta.opened > 0 {
-        extra.push(extra_segment(Some("eye"), crate::localized_format!("你在 {}打开过", "Opened {}", format_visit(e.meta.opened))));
+/// A result's extra line: its folder path (or owner fallback) and recent time.
+fn extra_line(e: &Entry, path: Option<&str>, q: &str, o: SearchOptions) -> Div {
+    let mut extra: Vec<(bool, Div)> = vec![];
+    if let Some(p) = path.filter(|s| !s.is_empty()) {
+        let hits = if q.is_empty() { vec![] } else { find_all(p, q, o) };
+        extra.push((true, extra_segment(Some("folder"), p.to_string(), hits)));
+    } else {
+        extra.push((false, extra_segment(None, crate::settings::tr("所有者：我", "Owner: me").into(), vec![])));
     }
-    // a row with no modified time (a folder never written) says nothing rather than 1970
     if e.meta.modified > 0 {
-        extra.push(extra_segment(Some("pen-line"), crate::localized_format!("我在 {}修改过", "Modified {}", format_visit(e.meta.modified))));
+        extra.push((false, extra_segment(Some("pen-line"), crate::localized_format!("我在 {}修改过", "Modified {}", format_visit(e.meta.modified)), vec![])));
+    } else if e.meta.opened > 0 {
+        extra.push((false, extra_segment(Some("eye"), crate::localized_format!("你在 {}打开过", "Opened {}", format_visit(e.meta.opened)), vec![])));
     }
-    let last = extra.len() - 1;
-    let extra = extra.into_iter().enumerate().flat_map(|(i, seg)| {
-        let seg = if i == last { seg.flex_shrink_1().min_w_0().overflow_hidden() } else { seg };
+    let extra = extra.into_iter().enumerate().flat_map(|(i, (shrink, seg))| {
+        let seg = if shrink { seg.flex_shrink_1().min_w_0().overflow_hidden() } else { seg };
         [(i > 0).then(|| div().flex_none().child(" · ")), Some(seg)].into_iter().flatten()
     });
     div()
@@ -488,7 +499,7 @@ pub(crate) fn extra_line(e: &Entry) -> Div {
 }
 
 /// A result's title (13pt semibold, hits in the link colour), summary and extra line.
-pub(crate) fn result_info(e: &Entry, q: &str, o: SearchOptions, summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> Div {
+pub(crate) fn result_info(e: &Entry, path: Option<&str>, q: &str, o: SearchOptions, summary: Option<(String, Vec<Range<usize>>)>, width: f32, window: &Window) -> Div {
     let title = display_title(&e.title);
     let title_hits = find_all(&title, q, o);
     div()
@@ -506,15 +517,18 @@ pub(crate) fn result_info(e: &Entry, q: &str, o: SearchOptions, summary: Option<
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(ui_text(title).hits(title_hits, crate::design::color::foreground())),
+                .child(ui_text(title).hits(title_hits, Theme::link())),
         )
         .children(summary.map(|(text, hits)| div().text_size(px(12.)).line_height(px(20.)).child(summary_text(text, hits, width, window))))
-        .child(extra_line(e))
+        .child(extra_line(e, path, q, o))
 }
 
 impl Workspace {
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.still_loading(cx) { return }
+        if !self.search_open {
+            self.search_return_focus = window.focused(cx);
+        }
         self.search_open = true;
         self.search_sel = Some(0);
         self.row_menu = None;
@@ -540,10 +554,34 @@ impl Workspace {
             return;
         }
         self.search_open = false;
-        if let Some(ed) = &self.editor {
-            { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
+        if let Some(prev) = self.search_return_focus.take().filter(|f| f.is_rendered(window)) {
+            window.focus(&prev, cx);
+        } else if self.view == crate::app::View::Doc && let Some(ed) = &self.editor {
+            let f = ed.read(cx).focus.clone();
+            window.focus(&f, cx);
+        } else {
+            window.focus(&self.focus, cx);
         }
         cx.notify();
+    }
+
+    /// Folder breadcrumb path for a search hit (e.g. `产品研发 / 桌面体验优化`).
+    fn search_path(&self, e: &Entry) -> String {
+        if e.meta.local()
+            && let Some(p) = self.store.local_path(&e.id)
+            && let Some(dir) = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned())
+        {
+            return dir;
+        }
+        let mut parts: Vec<String> = self.ancestors(&e.id).into_iter()
+            .filter(|a| crate::shared_store::top_of_row(&a.id).is_none())
+            .map(|a| display_title(&a.title))
+            .collect();
+        let top = self.folder_name(&e.top);
+        if (parts.is_empty() || self.store.top_folders().len() > 1) && !top.is_empty() {
+            parts.insert(0, top);
+        }
+        parts.join(" / ")
     }
 
     fn search_tag_picks(&self, cx: &App) -> Option<(String, Vec<(String, usize)>)> {
@@ -669,11 +707,12 @@ impl Workspace {
 
     /// Each hit row's height for `q` (not empty): the summary's line count
     /// decides it, so only rows near the view need building.
-    fn search_heights(&self, q: &str, window: &Window) -> Vec<f32> {
+    fn search_heights(&self, q: &str, info_w: f32, window: &Window) -> Vec<f32> {
         let twins = self.store.twins(&self.entries, &self.store.active_top().unwrap_or_default());
+        let width_key = info_w.round() as u32;
         let mut cache = self.search_cache.borrow_mut();
         let cache = &mut *cache;
-        if let Some((font, h)) = &cache.rows(&self.entries, q, twins, self.entries.generation()).heights && *font == theme::ui_family() {
+        if let Some((font, w, h)) = &cache.rows(&self.entries, q, twins, self.entries.generation()).heights && *font == theme::ui_family() && *w == width_key {
             return h.clone();
         }
         let (keywords, _) = fdl_core::tags::split_query(q);
@@ -690,21 +729,21 @@ impl Workspace {
             heights.push(match snippet_text(&d.body, d.body_l(), q, o) {
                 None => ROW_H,
                 // Clearly wider than a line: two lines, cut by `summary_text` if longer.
-                Some(text) if min_width(ascii, &text, &style, window) > INFO_W + 12. => ROW_H + 40.,
+                Some(text) if min_width(ascii, &text, &style, window) > info_w + 12. => ROW_H + 40.,
                 // Else shaped as `summary_text` and the row will.
-                Some(text) if summary_lines(&text, &style, &[], INFO_W, window) > 2 => ROW_H + 40.,
+                Some(text) if summary_lines(&text, &style, &[], info_w, window) > 2 => ROW_H + 40.,
                 Some(text) => {
                     let hits = find_all(&text, q, o);
-                    ROW_H + 20. * summary_lines(&text, &style, &hits, INFO_W, window) as f32
+                    ROW_H + 20. * summary_lines(&text, &style, &hits, info_w, window) as f32
                 }
             });
         }
-        hits.heights = Some((theme::ui_family(), heights.clone()));
+        hits.heights = Some((theme::ui_family(), width_key, heights.clone()));
         heights
     }
 
     /// Result `ix`, the entry at `i`.
-    fn search_row(&self, i: usize, ix: usize, q: &str, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn search_row(&self, i: usize, ix: usize, q: &str, info_w: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let e = &self.entries[i];
         let o = self.search_options();
         let (keywords, _) = fdl_core::tags::split_query(q);
@@ -713,20 +752,24 @@ impl Workspace {
             Some(d) if d.holds(e) && !o.title_only => snippet_folded(&d.body, d.body_l(), q, o),
             _ => snippet(&e.body, q, o),
         };
+        let path = self.search_path(e);
         // Result indices match keyboard selection.
         let row = ix;
+        let selected = self.search_sel == Some(row);
         div()
             .id(("search-hit", ix))
+            .relative()
             .flex_none()
             .pt(px(8.))
-            .pr(px(8.))
+            .pr(px(ROW_PAD_R))
             .pb(px(8.))
-            .pl(px(12.))
+            .pl(px(ROW_PAD_L))
             .flex()
             .items_center()
             .rounded(px(ROW_RADIUS))
             .cursor_default()
-            .when(self.search_sel == Some(row), |d| d.bg(Theme::fill_hover()))
+            .when(selected, |d| d.bg(crate::design::color::accent()))
+            .when(selected, |d| d.child(div().absolute().left(px(3.)).top(px(8.)).bottom(px(8.)).w(px(2.5)).rounded_full().bg(crate::design::color::primary())))
             .on_hover(cx.listener(move |w, hovered: &bool, _, cx| {
                 if *hovered && w.search_sel != Some(row) {
                     w.search_sel = Some(row);
@@ -735,7 +778,7 @@ impl Workspace {
             }))
             .on_click(cx.listener(move |w, _, window, cx| w.pick_search(row, window, cx)))
             .child(entry_icon(e))
-            .child(result_info(e, q, o, summary, INFO_W, window))
+            .child(result_info(e, Some(path.as_str()), q, o, summary, info_w, window))
     }
 
     /// Item `ix`, a further hit of the entry at `i`, at `at` in its body (#467):
@@ -744,18 +787,21 @@ impl Workspace {
         let (keywords, _) = fdl_core::tags::split_query(q);
         let q = keywords.as_str();
         let (text, hits) = hit_line(&self.entries[i].body, at, q, self.search_options());
+        let selected = self.search_sel == Some(ix);
         div()
             .id(("search-more", ix))
+            .relative()
             .flex_none()
             .h(px(MORE_H))
-            .pr(px(8.))
+            .pr(px(ROW_PAD_R))
             // Under the summary: row padding 12 + icon 24 + 10.
-            .pl(px(46.))
+            .pl(px(ROW_PAD_L + ICON_SLOT_W))
             .flex()
             .items_center()
             .rounded(px(ROW_RADIUS))
             .cursor_default()
-            .when(self.search_sel == Some(ix), |d| d.bg(Theme::fill_hover()))
+            .when(selected, |d| d.bg(crate::design::color::accent()))
+            .when(selected, |d| d.child(div().absolute().left(px(3.)).top(px(5.)).bottom(px(5.)).w(px(2.5)).rounded_full().bg(crate::design::color::primary())))
             .on_hover(cx.listener(move |w, hovered: &bool, _, cx| {
                 if *hovered && w.search_sel != Some(ix) {
                     w.search_sel = Some(ix);
@@ -773,7 +819,7 @@ impl Workspace {
                     .text_size(px(12.))
                     .line_height(px(20.))
                     .text_color(Theme::text_caption())
-                    .child(ui_text(text).hits(hits, crate::design::color::foreground())),
+                    .child(ui_text(text).hits(hits, Theme::link())),
             )
     }
 
@@ -787,8 +833,13 @@ impl Workspace {
         let has_text = !self.search.read(cx).text.is_empty();
         let tag_menu = self.search_tag_menu(cx);
         let results = if tag_menu.is_some() { vec![] } else { self.search_items(&q) };
-        let vh = f32::from(window.viewport_size().height);
-        let dialog_h = 630f32.min(vh - 120.).max(200.);
+        let doc_count = results.iter().filter(|(_, at)| at.is_none()).count();
+        let vp = window.viewport_size();
+        let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+        let dialog_w = 540f32.min(vw - 32.).max(320.);
+        let scroll_room = self.folder_page.search_scrollbar.room(LIST_PAD_X);
+        let info_w = info_width(dialog_w, scroll_room);
+        let dialog_h = 630f32.min(vh - 120.).max(240.);
 
         let input = div()
             .flex_none()
@@ -813,7 +864,7 @@ impl Workspace {
                     |w, _, window, cx| {
                         w.search.update(cx, |s, cx| s.set_text("", cx));
                         window.focus(&w.search.focus_handle(cx), cx);
-                        w.search_sel = Some(0);
+                        w.search_sel = w.default_search_sel(cx);
                         w.search_scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     },
@@ -833,13 +884,13 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .pt(px(4.))
-            .px(px(6.))
+            .px(px(LIST_PAD_X))
             .flex()
             .flex_col()
             .overflow_y_scroll()
             .track_scroll(&self.search_scroll);
         // the rows keep 6 from the side: while the list scrolls, the scrollbar's lane beside them
-        list = self.folder_page.search_scrollbar.make_room(list, 6.);
+        list = self.folder_page.search_scrollbar.make_room(list, LIST_PAD_X);
         if q.is_empty() && !results.is_empty() {
             list = list.child(
                 div()
@@ -855,28 +906,52 @@ impl Workspace {
                     .child(crate::settings::tr("最近浏览", "Recently viewed")),
             );
         }
-        if tag_menu.is_none() && results.is_empty() && !q.is_empty() {
+        if tag_menu.is_none() && results.is_empty() {
+            let has_filters = o.case || o.word || o.title_only;
+            let empty_title: SharedString = if q.is_empty() {
+                crate::settings::text("暂无文档").into()
+            } else {
+                crate::settings::tr("无匹配结果", "No matching results").into()
+            };
             list = list.child(
                 div()
-                    .flex_none()
-                    .m(px(8.))
-                    .px(px(10.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .text_color(Theme::text_caption())
-                    .child(crate::settings::text("没有找到匹配的结果，尝试其他关键词进行搜索")),
+                    .flex_1()
+                    .min_h(px(180.))
+                    .px(px(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(icon("search", 22., crate::design::color::muted_foreground()))
+                    .child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(crate::design::color::foreground()).child(empty_title))
+                    .when(!q.is_empty(), |d| d.child(
+                        div().max_w(px(360.)).text_center().text_size(px(12.)).line_height(px(18.)).text_color(crate::design::color::muted_foreground())
+                            .child(crate::settings::text("没有找到匹配的结果，尝试其他关键词进行搜索")),
+                    ))
+                    .when(!q.is_empty() && has_filters, |d| d.child(
+                        Button::outline("search-reset-opts").sized(ButtonSize::Xs).mt(px(4.))
+                            .label(crate::settings::tr("重置筛选条件", "Reset filters"))
+                            .on_click(cx.listener(|w, _, window, cx| {
+                                w.search_cache.borrow_mut().options = SearchOptions::default();
+                                w.search_sel = w.default_search_sel(cx);
+                                w.search_scroll.set_offset(point(px(0.), px(0.)));
+                                window.focus(&w.search.focus_handle(cx), cx);
+                                cx.notify();
+                            })),
+                    )),
             );
         }
         if q.is_empty() {
             for (ix, &(i, _)) in results.iter().enumerate() {
-                list = list.child(self.search_row(i, ix, &q, window, cx).into_any_element());
+                list = list.child(self.search_row(i, ix, &q, info_w, window, cx).into_any_element());
             }
         } else if !results.is_empty() {
             // Hits can number thousands: rows away from the view and the
             // selection (which a keyboard move scrolls to this frame) are
             // spacers of the row's height, so the scrollbar and scroll
             // positions stay the same.
-            let heights = self.search_heights(&q, window);
+            let heights = self.search_heights(&q, info_w, window);
             let view = dialog_h - 46. - 1. - 36.;
             let top = -f32::from(self.search_scroll.offset().y);
             let (mut y, mut sel) = (4., None);
@@ -890,7 +965,7 @@ impl Workspace {
                 list = if near((top - 100., top + view + 100.)) || sel.is_some_and(near) {
                     match at {
                         Some(at) => list.child(self.search_more_row(i, at, ix, &q, cx).into_any_element()),
-                        None => list.child(self.search_row(i, ix, &q, window, cx).into_any_element()),
+                        None => list.child(self.search_row(i, ix, &q, info_w, window, cx).into_any_element()),
                     }
                 } else {
                     list.child(div().flex_none().h(px(h)).into_any_element())
@@ -899,13 +974,23 @@ impl Workspace {
             }
         }
 
+        let has_nav = tag_menu.is_some() || !results.is_empty();
+        let esc_hint = format!("Esc {}", crate::settings::tr("关闭", "Close"));
+        let nav_hint = if has_nav {
+            format!("{} · {esc_hint}", crate::settings::tr("支持 ↑↓ 键选择、Enter 键打开", "Use ↑↓ to select, Enter to open"))
+        } else {
+            esc_hint
+        };
+        let count_hint = (!q.is_empty() && tag_menu.is_none())
+            .then(|| crate::localized_count!(doc_count, "{} 项", "{} item", "{} items", doc_count));
         let footer = div()
             .flex_none()
             .h(px(36.))
-            .pl(px(14.))
-            .pr(px(8.))
+            .px(px(14.))
             .flex()
             .items_center()
+            .justify_between()
+            .gap(px(12.))
             // GPUI clips children to the dialog's rect, not its rounded corners.
             .rounded_b(px(crate::design::geo().dialog_r))
             .border_t_1()
@@ -914,17 +999,19 @@ impl Workspace {
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(Theme::text_caption())
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .child(ui_text(crate::settings::tr("支持 ↑↓ 键选择、Enter 键打开", "Use ↑↓ to select, Enter to open")));
+            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(nav_hint)))
+            .when_some(count_hint, |d, c| d.child(div().flex_none().whitespace_nowrap().child(c)));
 
         // The dialog's shell only: the input row, list and footer run edge to edge.
         let modal = Dialog::new("search-dialog")
-            .w(px(540.))
+            .w(px(dialog_w))
             .h(px(dialog_h))
             .p_0()
             .gap_0()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| {
+                cx.stop_propagation();
+                window.focus(&w.search.focus_handle(cx), cx);
+            }))
             .child(input)
             .child(Separator::new())
             .children(tag_menu)
@@ -994,7 +1081,7 @@ impl Workspace {
                 .child(entry_icon(e))
                 .child(div().flex_1().min_w_0().h_full().pr(px(16.)).flex().flex_col().justify_center().border_b_1().border_color(Theme::line_divider())
                     .child(div().text_size(px(16.)).line_height(px(22.)).text_color(Theme::text()).overflow_hidden().whitespace_nowrap().text_ellipsis()
-                        .child(ui_text(title).hits(title_hit.into_iter().collect(), crate::design::color::foreground())))
+                        .child(ui_text(title).hits(title_hit.into_iter().collect(), Theme::link())))
                     .child(div().text_size(px(13.)).line_height(px(18.)).text_color(Theme::text_caption()).overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .child(ui_text(line)))));
         }
@@ -1011,8 +1098,17 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchCache, SearchOptions, body_hit, find_all, hit_anchor, hit_line, more_hits, snippet};
+    use super::{ICON_SLOT_W, LIST_PAD_X, ROW_CHROME_W, ROW_PAD_L, ROW_PAD_R, SearchCache, SearchOptions, body_hit, find_all, hit_anchor, hit_line, info_width, more_hits, snippet};
     use crate::store::Entry;
+
+    #[test]
+    fn info_width_matches_row_chrome_and_scrollbar() {
+        assert_eq!(ROW_CHROME_W, 2. * LIST_PAD_X + ROW_PAD_L + ICON_SLOT_W + ROW_PAD_R);
+        assert_eq!(ROW_CHROME_W, 68.);
+        assert_eq!(info_width(540., 0.), 472.);
+        assert_eq!(info_width(540., 8.), 464.);
+        assert_eq!(info_width(320., 8.), 244.);
+    }
 
     fn entry(id: &str, title: &str, body: &str) -> Entry {
         Entry { id: id.into(), meta: Default::default(), title: title.into(), icon: None, body: body.into(), reminders: vec![], tasks: vec![], links: vec![], tags: vec![], note: None, top: String::new() }
@@ -1069,7 +1165,7 @@ mod tests {
         let mut entries = vec![entry("a", "One", "alpha"), entry("b", "Two", "beta")];
         let mut cache = SearchCache::default();
         assert_eq!(cache.rows(&entries, "beta", vec![false; entries.len()], 0).rows, [1]);
-        cache.rows(&entries, "beta", vec![false; entries.len()], 0).heights = Some(("", vec![58.]));
+        cache.rows(&entries, "beta", vec![false; entries.len()], 0).heights = Some(("", 474, vec![58.]));
         let generation = cache.generation;
         // The same text in new allocations (a fresh `Store::list`) keeps the hits.
         let fresh: Vec<Entry> = entries.iter().map(|e| entry(&e.id, &e.title, e.body.as_ref())).collect();

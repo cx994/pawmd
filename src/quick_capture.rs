@@ -57,7 +57,7 @@ pub struct QuickCaptureView {
     _subs: Vec<Subscription>,
 }
 
-fn time_chip_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> String {
+pub(crate) fn time_chip_label(expire_ms: i64, whole_day: bool, now_ms: i64) -> String {
     let today = tasks::local_day(now_ms);
     let day = tasks::local_day(expire_ms);
     if whole_day {

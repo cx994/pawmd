@@ -10,6 +10,24 @@ use crate::store::Entry;
 use crate::ui::{TipExt, TitleBarExt};
 use gpui::{prelude::FluentBuilder, *};
 
+const MAX_W: f32 = 860.;
+const PAD_X: f32 = 24.;
+const GRID_GAP: f32 = 12.;
+const MIN_TWO_COL_CARD_W: f32 = 340.;
+
+fn sticky_content_width(viewport_w: f32, sidebar_room: f32) -> f32 {
+    ((viewport_w - sidebar_room).clamp(0., MAX_W) - PAD_X * 2.).max(0.)
+}
+
+fn sticky_grid_cols(viewport_w: f32, sidebar_room: f32) -> u16 {
+    let card_w = (sticky_content_width(viewport_w, sidebar_room) - GRID_GAP) / 2.;
+    if card_w < MIN_TWO_COL_CARD_W { 1 } else { 2 }
+}
+
+fn clear_if_unchanged(current: &str, submitted: &str) -> bool {
+    current == submitted
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StickyFilter {
     #[default]
@@ -22,38 +40,28 @@ pub struct StickiesState {
     pub filter: StickyFilter,
     pub(crate) tags: crate::tags_view::TagFilter,
     pub input: Entity<TextField>,
+    submitting: bool,
     pub scroll: ScrollHandle,
     pub(crate) more: Option<String>,
     _sub: Subscription,
 }
 
+fn title_hint() -> &'static str { tr("输入标题，回车新建便签…", "Type a title, press Enter to create…") }
+
 impl StickiesState {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| {
-            let mut f = TextField::new(tr("输入标题，回车新建便签…", "Type a title, press Enter to create…"), cx);
+            let mut f = TextField::new(title_hint(), cx);
             f.size = geo().text;
             f.line_height = 20.;
             f
         });
-        let sub = cx.subscribe_in(&input, window, |_w: &mut Workspace, field, ev: &TextFieldEvent, _window, cx| {
+        let sub = cx.subscribe_in(&input, window, |w: &mut Workspace, _field, ev: &TextFieldEvent, window, cx| {
             if matches!(ev, TextFieldEvent::Submit) {
-                let title = field.read(cx).text.trim().to_string();
-                field.update(cx, |f, cx| f.set_text("", cx));
-                cx.defer(move |cx| {
-                    let arg = (!title.is_empty()).then_some(title.as_str());
-                    if let Err(e) = sticky_store::create_sticky_note(arg, None, cx) {
-                        let desc = crate::settings::diagnostic(&e.to_string());
-                        crate::reminder_service::report_feedback(
-                            Toast::new(ToastTone::Error, tr("新建便签失败", "Couldn't create sticky")).description(desc.clone()),
-                            desc,
-                            false,
-                            cx,
-                        );
-                    }
-                });
+                w.submit_sticky_create(false, window, cx);
             }
         });
-        Self { filter: StickyFilter::All, tags: crate::tags_view::TagFilter::new(crate::tags_view::TagFilterPage::Stickies, cx), input, scroll: ScrollHandle::new(), more: None, _sub: sub }
+        Self { filter: StickyFilter::All, tags: crate::tags_view::TagFilter::new(crate::tags_view::TagFilterPage::Stickies, cx), input, submitting: false, scroll: ScrollHandle::new(), more: None, _sub: sub }
     }
 }
 
@@ -104,23 +112,18 @@ pub fn render_sticky_card(
     let dark = crate::theme::dark();
     let (bar_col, card_bg) = crate::sticky_note::sticky_accent(doc_id, dark);
     let row_group = SharedString::from(format!("stk-card-grp-{key}"));
+    let has_meta = is_default || source.is_some();
 
-    div()
-        .id(SharedString::from(format!("stk-card-{key}")))
+    Card::new(SharedString::from(format!("stk-card-{key}")))
         .group(row_group)
-        .rounded(px(12.))
-        .bg(alpha(bar_col, if dark { 0.72 } else { 0.88 }))
-        .p(px(1.))
-        .pt(px(3.5))
-        .flex()
-        .flex_col()
+        .bg(color::card().blend(alpha(card_bg, if dark { 0.78 } else { 0.58 })))
+        .overflow_hidden()
         .min_h(px(138.))
+        .child(div().mx(px(g.card_r)).h(px(2.)).flex_none().rounded_full().bg(alpha(bar_col, if dark { 0.65 } else { 0.72 })))
         .child(
             div()
                 .flex_1()
                 .w_full()
-                .rounded(px(10.5))
-                .bg(card_bg)
                 .p(px(14.))
                 .flex()
                 .flex_col()
@@ -144,32 +147,45 @@ pub fn render_sticky_card(
                                 .on_click(on_open)
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(g.text))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color::foreground())
-                                                .child(title),
-                                        )
-                                        .when(is_default, |d| d.child(Badge::chip(tr("Alt+Q 默认", "Alt+Q Default"), 8)))
-                                        .when_some(source, |d, src| d.child(div().flex().items_center().gap(px(3.)).max_w(px(120.)).overflow_hidden()
-                                            .when(collected, |d| d.child(icon("link", 11., color::muted_foreground())))
-                                            .child(Badge::chip(src, 2)))),
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(15.))
+                                        .line_height(px(21.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color::foreground())
+                                        .child(title),
                                 )
+                                .when(has_meta, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .when(is_default, |d| d.child(Badge::chip(tr("Alt+Q 默认", "Alt+Q Default"), 8)))
+                                            .when_some(source, |d, src| {
+                                                d.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.))
+                                                        .max_w(px(160.))
+                                                        .overflow_hidden()
+                                                        .when(collected, |d| d.child(icon("link", 11., color::muted_foreground()).flex_none()))
+                                                        .child(Badge::chip(src, 2)),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .child(if lines.is_empty() {
                                     div()
                                         .text_size(px(g.text_xs))
+                                        .line_height(px(18.))
                                         .text_color(color::muted_foreground())
                                         .child(tr("（空白便签，点击打开编辑）", "(Empty sticky — click to edit)"))
                                         .into_any_element()
                                 } else {
-                                    let mut body = div().flex().flex_col().gap(px(3.));
+                                    let mut body = div().flex().flex_col().gap(px(2.));
                                     for line in lines {
                                         body = body.child(
                                             div()
@@ -187,6 +203,7 @@ pub fn render_sticky_card(
                             d.child(
                                 Button::ghost(SharedString::from(format!("stk-pin-{key}")))
                                     .sized(ButtonSize::Xs)
+                                    .flex_none()
                                     .icon(if is_pinned { "pin-filled" } else { "pin" })
                                     .selected(is_pinned)
                                     .tip(if is_pinned {
@@ -204,10 +221,13 @@ pub fn render_sticky_card(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.))
                                 .when_some(progress, |d, (done, total)| {
@@ -216,25 +236,62 @@ pub fn render_sticky_card(
                                 .when_some(slot_state, |d, st| {
                                     d.child(
                                         div()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
                                             .text_size(px(g.text_xs))
                                             .text_color(color::muted_foreground())
-                                            .child(icon(st.glyph(), 12., color::muted_foreground()))
-                                            .child(st.label()),
+                                            .child(icon(st.glyph(), 12., color::muted_foreground()).flex_none())
+                                            .child(div().truncate().child(st.label())),
                                     )
                                 }),
                         )
-                        .child(div().flex().items_center().gap(px(2.)).children(hover_actions)),
+                        .child(div().flex_none().flex().items_center().gap(px(2.)).children(hover_actions)),
                 ),
         )
         .into_any_element()
 }
 
 impl Workspace {
+    fn submit_sticky_create(&mut self, pin: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stickies.submitting { return; }
+        let raw = self.stickies.input.read(cx).text.clone();
+        let title = raw.trim().to_string();
+        let ws_handle = window.window_handle().downcast::<Workspace>();
+        self.stickies.submitting = true;
+        cx.defer(move |cx| {
+            let arg = (!title.is_empty()).then_some(title.as_str());
+            let res = sticky_store::create_sticky_note(arg, None, cx).inspect(|id| {
+                if pin { crate::sticky_note::pin_to_desktop(id.clone(), cx); }
+            });
+            if let Some(ws) = ws_handle {
+                let _ = ws.update(cx, |w, _, cx| {
+                    w.stickies.submitting = false;
+                    if res.is_ok() && !raw.is_empty() && clear_if_unchanged(&w.stickies.input.read(cx).text, &raw) {
+                        w.stickies.input.update(cx, |f, cx| f.set_text("", cx));
+                    }
+                    cx.notify();
+                });
+            }
+            if let Err(e) = res {
+                let desc = crate::settings::diagnostic(&e.to_string());
+                let toast = Toast::new(ToastTone::Error, tr("新建便签失败", "Couldn't create sticky")).description(desc.clone());
+                if let Some(ws) = ws_handle {
+                    crate::design::toast::show(ws.into(), toast, cx);
+                } else {
+                    crate::reminder_service::report_feedback(toast, desc, false, cx);
+                }
+            }
+        });
+    }
+
     pub(crate) fn render_stickies_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let g = geo();
+        let viewport_w = f32::from(window.viewport_size().width);
+        let sidebar_room = self.sidebar_room(window);
+        let content_w = sticky_content_width(viewport_w, sidebar_room);
+        let grid_cols = sticky_grid_cols(viewport_w, sidebar_room);
         let st = sticky_store::state(cx);
         let entries: &[Entry] = &self.entries;
         let folder_id = sticky_store::find_sticky_folder(entries, &st.folder_id);
@@ -247,7 +304,9 @@ impl Workspace {
         let index = self.sticky_index();
         let tags = self.tag_index();
         let selected = self.stickies.tags.selected.as_deref();
-        let docs = sticky_store::sticky_docs(entries, &index).into_iter()
+        let all_docs = sticky_store::sticky_docs(entries, &index);
+        let has_global_pinned = all_docs.iter().any(|(e, _)| st.is_pinned(&e.id) || st.has_visible_note_capsule(&e.id));
+        let docs = all_docs.into_iter()
             .filter(|(e, _)| selected.is_none_or(|k| tags.has(k, &e.id)));
         let (pinned_entries, unpinned): (Vec<_>, Vec<_>) = docs.partition(|(e, _)| st.is_pinned(&e.id) || st.has_visible_note_capsule(&e.id));
         let (folder_docs, collected): (Vec<_>, Vec<_>) = unpinned.into_iter().partition(|(_, source)| *source == StickySource::Folder);
@@ -260,28 +319,51 @@ impl Workspace {
 
         let reveal_dir = folder_id.as_deref().and_then(|id| self.store.folder_dir(Some(id)));
         let can_reveal = reveal_dir.is_some() && !cfg!(target_family = "wasm");
+        let title = tr("便签", "Sticky Notes");
+        let folder = format!("{folder_title}/");
+        let visibility = if hidden { tr("显示桌面便签", "Show Desktop Stickies") } else { tr("隐藏桌面便签", "Hide Desktop Stickies") };
+        let capsule = tr("胶囊", "Capsule");
+        // A long folder name or translation must never push an action under the window controls.
+        let width = |s: &str, size: f32| {
+            let mut style = window.text_style();
+            style.font_family = crate::theme::ui_family().into();
+            style.font_size = px(size).into();
+            f32::from(window.text_system().shape_line(s.to_owned().into(), px(size), &[style.to_run(s.len())], None).width)
+        };
+        let left = if self.sidebar_open { 28. } else { crate::theme::traffic_lights_w() + 64. };
+        let room = viewport_w - sidebar_room - left - crate::ui::header_right_inset() - 12.;
+        let actions = if cfg!(target_family = "wasm") { 0. } else {
+            width(capsule, g.text) + 34. + if has_global_pinned { width(visibility, g.text) + 42. } else { 0. }
+        };
+        // Title glyph and gaps, folder button, and a small gap before the actions.
+        let compact = width(title, 17.) + width(&folder, g.text_xs) + 80. + actions > room;
         let title_el = div()
             .flex()
+            .min_w_0()
             .items_center()
             .gap(px(9.))
             .child(icon("sticky-note", 18., color::foreground()))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(17.))
                     .line_height(px(24.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color::foreground())
-                    .child(tr("便签", "Sticky Notes")),
+                    .child(title),
             )
             .child(
                 Button::ghost("stickies-folder-pill")
                     .sized(ButtonSize::Xs)
                     .no_drag()
                     .icon("folder")
-                    .label(format!("{folder_title}/"))
+                    .when(!compact, |b| b.label(folder.clone()))
                     .disabled(!can_reveal)
                     .when(can_reveal, |b| {
-                        b.tip(crate::local_folders::show_in_files(), None)
+                        let tip = crate::local_folders::show_in_files();
+                        let tip = if compact { format!("{folder} · {tip}") } else { tip.to_string() };
+                        b.tip(&tip, None)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let Some(dir) = &reveal_dir { cx.reveal_path(dir); }
                             }))
@@ -293,15 +375,16 @@ impl Workspace {
             .child(
                 div()
                     .no_drag()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .when(pinned_n > 0 && !cfg!(target_family = "wasm"), |d| {
+                    .when(has_global_pinned && !cfg!(target_family = "wasm"), |d| {
                         d.child(
                             Button::outline("stickies-toggle-vis")
                                 .sized(ButtonSize::Tool)
                                 .icon(if hidden { "eye-open" } else { SlotState::Hidden.glyph() })
-                                .label(if hidden { tr("显示桌面便签", "Show Desktop Stickies") } else { tr("隐藏桌面便签", "Hide Desktop Stickies") })
+                                .map(|b| if compact { b.tip(visibility, None) } else { b.label(visibility) })
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.defer(move |cx| crate::sticky_note::set_desktop_stickies_hidden(!hidden, cx));
                                 })),
@@ -312,14 +395,17 @@ impl Workspace {
                             Button::ghost("stickies-capsule-btn")
                                 .sized(ButtonSize::Tool)
                                 .icon("sticky-note")
-                                .label(tr("胶囊", "Capsule"))
+                                .when(!compact, |b| b.label(capsule))
                                 .tip(tr("显示或隐藏贴边胶囊", "Show or hide edge capsule"), None)
                                 .on_click(cx.listener(|_, _, _, cx| cx.defer(crate::sticky_note::toggle))),
                         )
                     }),
             );
 
+        let seg_min = (if crate::settings::english() { 360f32 } else { 320f32 }).min(content_w);
         let seg = Segmented::new().named("stickies-filter")
+            .flex_1()
+            .min_w(px(seg_min))
             .child(
                 Segment::new("sf-all", format!("{} ({total_n})", tr("全部", "All")))
                     .selected(filter == StickyFilter::All)
@@ -335,10 +421,23 @@ impl Workspace {
                     .selected(filter == StickyFilter::Unpinned)
                     .on_click(cx.listener(|w, _, _, cx| { w.stickies.filter = StickyFilter::Unpinned; cx.notify(); })),
             );
+        let filter_bar = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(seg)
+            .child(self.tag_filter(crate::tags_view::TagFilterPage::Stickies, cx));
 
         let input_focused = self.stickies.input.read(cx).is_focused(window);
+        // Keep both creation choices together when the localized hint needs its own line.
+        let input_min = (width(title_hint(), g.text) + 24.).min(content_w);
         let quick_bar = div()
+            .w_full()
             .flex()
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap(px(8.))
             .child(
@@ -346,57 +445,24 @@ impl Workspace {
                     .sized(FieldSize::Sm)
                     .focused(input_focused)
                     .flex_1()
+                    .min_w(px(input_min))
                     .child(div().flex_1().min_w_0().child(self.stickies.input.clone())),
             )
-            .child(
-                Button::outline("stickies-new-only")
-                    .sized(ButtonSize::Sm)
-                    .icon("plus")
-                    .label(tr("新建便签", "New Sticky"))
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        let title = w.stickies.input.read(cx).text.trim().to_string();
-                        w.stickies.input.update(cx, |f, cx| f.set_text("", cx));
-                        cx.defer(move |cx| {
-                            let arg = (!title.is_empty()).then_some(title.as_str());
-                            if let Err(e) = sticky_store::create_sticky_note(arg, None, cx) {
-                                let desc = crate::settings::diagnostic(&e.to_string());
-                                crate::reminder_service::report_feedback(
-                                    Toast::new(ToastTone::Error, tr("新建便签失败", "Couldn't create sticky")).description(desc.clone()),
-                                    desc,
-                                    false,
-                                    cx,
-                                );
-                            }
-                        });
-                    })),
-            )
-            .when(!cfg!(target_family = "wasm"), |d| {
-                d.child(
-                    Button::primary("stickies-new-pin")
+            .child(div().flex().flex_none().items_center().gap(px(8.))
+                .child(
+                    Button::primary("stickies-new-only")
+                        .sized(ButtonSize::Sm)
+                        .icon("plus")
+                        .label(tr("新建便签", "New Sticky"))
+                        .on_click(cx.listener(|w, _, window, cx| w.submit_sticky_create(false, window, cx))),
+                )
+                .when(!cfg!(target_family = "wasm"), |d| d.child(
+                    Button::outline("stickies-new-pin")
                         .sized(ButtonSize::Sm)
                         .icon("pin")
                         .label(tr("新建并贴桌面", "New & Pin"))
-                        .on_click(cx.listener(|w, _, _, cx| {
-                            let title = w.stickies.input.read(cx).text.trim().to_string();
-                            w.stickies.input.update(cx, |f, cx| f.set_text("", cx));
-                            cx.defer(move |cx| {
-                                let arg = (!title.is_empty()).then_some(title.as_str());
-                                match sticky_store::create_sticky_note(arg, None, cx) {
-                                    Ok(id) => { crate::sticky_note::pin_to_desktop(id, cx); }
-                                    Err(e) => {
-                                        let desc = crate::settings::diagnostic(&e.to_string());
-                                        crate::reminder_service::report_feedback(
-                                            Toast::new(ToastTone::Error, tr("新建便签失败", "Couldn't create sticky")).description(desc.clone()),
-                                            desc,
-                                            false,
-                                            cx,
-                                        );
-                                    }
-                                }
-                            });
-                        })),
-                )
-            });
+                        .on_click(cx.listener(|w, _, window, cx| w.submit_sticky_create(true, window, cx))),
+                )));
 
         let render_card = |ix: usize, entry: &Entry, source_kind: StickySource, is_pinned: bool, section_tag: &'static str, cx: &mut Context<Self>| -> AnyElement {
             let doc_id = entry.id.clone();
@@ -534,13 +600,17 @@ impl Workspace {
                         w.stickies.more = (!more).then(|| id.clone());
                         cx.notify();
                     })))
-                    .when(more, |d| d.child(deferred(Popover::new("sticky-more").menu().absolute().right_0().bottom_full().w(px(176.))
-                        .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.stickies.more = None; cx.notify(); }))
-                        .child(MenuItem::new("sticky-trash").icon("bin").label(tr("移至回收站", "Move to Trash")).destructive(true)
-                            .on_click(cx.listener(move |w, _, _, cx| {
-                                w.stickies.more = None;
-                                w.ask_delete(&id_del, cx);
-                            })))).with_priority(2)))
+                    .when(more, |d| d.child(div().absolute().top_full().right_0().mt(px(4.)).child(
+                        deferred(anchored().position_mode(AnchoredPositionMode::Local).anchor(Anchor::TopRight).snap_to_window_with_margin(px(crate::design::menu::EDGE)).child(
+                            Popover::new("sticky-more").menu().w(px(176.))
+                                .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.stickies.more = None; cx.notify(); }))
+                                .keyboard(crate::docmenu::on_ws(cx, |w, cx| { w.stickies.more = None; cx.notify(); }))
+                                .child(MenuItem::new("sticky-trash").icon("bin").label(tr("移至回收站", "Move to Trash")).destructive(true)
+                                    .on_click(cx.listener(move |w, _, _, cx| {
+                                        w.stickies.more = None;
+                                        w.ask_delete(&id_del, cx);
+                                    }))),
+                        )).with_priority(2))))
                     .into_any_element());
             } else {
                 let id = doc_id.clone();
@@ -590,7 +660,7 @@ impl Workspace {
         ] {
             if (pinned && filter == StickyFilter::Unpinned) || (!pinned && filter == StickyFilter::Pinned) { continue; }
             let n = list.len();
-            let mut grid = div().grid().grid_cols(if f32::from(window.viewport_size().width) < 760. { 1 } else { 2 }).gap(px(12.));
+            let mut grid = div().grid().grid_cols(grid_cols).gap(px(GRID_GAP));
             for (ix, (e, source)) in list.into_iter().enumerate() {
                 grid = grid.child(render_card(ix, e, source, pinned, key, cx));
             }
@@ -630,21 +700,40 @@ impl Workspace {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(860.))
+                            .max_w(px(MAX_W))
                             .mx_auto()
-                            .px(px(28.))
-                            .pt(px(12.))
+                            .px(px(PAD_X))
+                            .pt(px(16.))
                             .pb(px(48.))
                             .flex()
                             .flex_col()
-                            .gap(px(14.))
-                            .child(seg)
-                            .child(self.tag_filter(crate::tags_view::TagFilterPage::Stickies, cx))
+                            .gap(px(16.))
+                            .child(filter_bar)
                             .child(quick_bar)
                             .child(sections),
                     )
                     .child(crate::design::scroll::bar("stickies-scroll", &self.stickies.scroll, 0.)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clear_if_unchanged, sticky_content_width, sticky_grid_cols};
+
+    #[test]
+    fn grid_columns_respect_sidebar_cap_padding_and_gap() {
+        assert_eq!(sticky_content_width(1200., 300.), 812.);
+        assert_eq!(sticky_grid_cols(1200., 300.), 2);
+        // 1040 - 300 = 740 main -> 692 content -> (692 - 12) / 2 = 340 -> 2 cols
+        assert_eq!(sticky_grid_cols(1040., 300.), 2);
+        // 1039 - 300 = 739 main -> 691 content -> (691 - 12) / 2 = 339.5 < 340 -> 1 col
+        assert_eq!(sticky_grid_cols(1039., 300.), 1);
+        // Sidebar closed: 740 viewport fits 2 cols, 738 fits 1 col
+        assert_eq!(sticky_grid_cols(740., 0.), 2);
+        assert_eq!(sticky_grid_cols(738., 0.), 1);
+        assert!(clear_if_unchanged("a", "a"));
+        assert!(!clear_if_unchanged("b", "a"));
     }
 }

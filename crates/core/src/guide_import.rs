@@ -181,7 +181,7 @@ mod tests {
         // The new folder's own order is the bundle's top level: Welcome, then the folders.
         let mut kids: Vec<&Entry> = list.iter().filter(|e| e.meta.parent.as_deref() == Some(folder)).collect();
         kids.sort_by_key(|e| e.meta.order);
-        assert_eq!(kids[0].title, if chinese { "欢迎使用 Quiet" } else { "Welcome to Quiet" });
+        assert_eq!(kids[0].title, if chinese { "欢迎使用 PawMD" } else { "Welcome to PawMD" });
         assert!(kids[1..].iter().all(|e| e.meta.folder.is_some()) && kids.len() > 3);
         let ids: HashSet<&str> = list.iter().filter(inside).map(|e| e.id.as_str()).collect();
         let links: Vec<_> = docs.iter().flat_map(|e| e.links.iter()).collect();

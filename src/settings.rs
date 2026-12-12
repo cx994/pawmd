@@ -715,12 +715,18 @@ pub(crate) fn group(id: impl Into<ElementId>, title: Option<&'static str>, rows:
 }
 
 pub(crate) fn caption(t: &'static str) -> Div {
-    div().px(px(4.)).text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 5.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::sidebar_section()).child(t)
+    div().px(px(4.)).text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 5.)).font_weight(FontWeight::SEMIBOLD).text_color(crate::design::color::muted_foreground()).child(t)
 }
 
 /// One setting: `design::Item`, its control on the right.
 fn row(title: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
     div().w_full().child(crate::design::Item::new(title).description(desc).child(control))
+}
+
+/// One setting with a wider control (segmented bar, button group, text field):
+/// stays horizontal on wide panes and stacks cleanly on narrow ones.
+fn row_stacked(title: impl Into<SharedString>, desc: Option<SharedString>, stacked: bool, control: impl IntoElement) -> Div {
+    div().w_full().child(crate::design::Item::new(title).description(desc).stacked(stacked).child(control))
 }
 
 fn desc(s: &'static str) -> Option<SharedString> { Some(s.into()) }
@@ -1871,16 +1877,18 @@ impl Workspace {
         let phone = phone(window);
         self.settings_phone.set(phone);
         if phone && self.settings_index { return self.render_settings_index(cx) }
+        let pane_w = f32::from(window.viewport_size().width) - if self.sidebar_open && !phone { self.sidebar_w(window) } else { 0. };
+        let narrow = phone || pane_w < 620.;
         let page = self.settings_page;
         let body = match page {
-            Page::General => self.general_page(cx),
-            Page::Appearance => self.appearance_page(cx),
-            Page::Editing => self.editing_page(cx),
+            Page::General => self.general_page(narrow, cx),
+            Page::Appearance => self.appearance_page(narrow, cx),
+            Page::Editing => self.editing_page(narrow, cx),
             Page::Privacy => self.privacy_page(cx),
-            Page::Shortcuts => self.shortcut_settings(cx),
+            Page::Shortcuts => self.shortcut_settings(narrow, cx),
             Page::Library => self.library_page(cx),
             Page::Agents => crate::agent_connect::page(cx),
-            Page::About => self.about_page(cx),
+            Page::About => self.about_page(narrow, cx),
         };
         div().flex_1().min_w_0().h_full().flex().flex_col().bg(Theme::bg_body()).text_color(Theme::text()).font_family(theme::ui_family())
             // The bar only drags the window; the page title heads the centred column.
@@ -1890,16 +1898,16 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| w.close_settings(cx)))))
                 .when(!phone && !self.sidebar_open, |d| d.pl(px(theme::traffic_lights_w())).child(self.header_navigation(cx))))
             .child(div().id("settings-content").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.settings_scroll).child(crate::design::scroll::bar_corners("settings-content", &self.settings_scroll, 0., crate::design::scroll::WINDOW_R))
-                .child(div().w_full().flex().flex_col().items_center().px(px(if phone { 16. } else { 32. })).pb(px(64.))
-                    .child(div().w_full().max_w(px(COLUMN_W)).flex().flex_col().gap(px(28.))
-                        .child(div().flex().items_center().gap(px(16.))
-                            .child(div().flex_1().min_w_0().px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                .child(div().w_full().flex().flex_col().items_center().px(px(if phone || pane_w < 580. { 16. } else { 32. })).pb(px(64.))
+                    .child(div().w_full().max_w(px(COLUMN_W)).flex().flex_col().gap(px(24.))
+                        .child(div().flex().flex_wrap().items_center().justify_between().gap_x(px(16.)).gap_y(px(10.))
+                            .child(div().flex_1().min_w(px(140.)).px(px(4.)).text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
                             .when(page == Page::Shortcuts, |d| d.child(self.shortcut_actions(cx))))
                         .child(body))))
             .into_any_element()
     }
 
-    fn general_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn general_page(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = prefs();
         // 打开链接: which browser a clicked link (and 网页搜索) opens in. The
         // list is what this Mac has, so the row is only there when there is a
@@ -1929,7 +1937,7 @@ impl Workspace {
                         .relative()
                         .on_click(cx.listener(move |w, _, _, cx| { w.pref_menu = None; w.lang_menu = if w.lang_menu.is_some() { None } else { Some(current) }; cx.notify(); }))
                 }).into_any_element()),
-                (!cfg!(target_family = "wasm")).then(|| row(tr("启动时打开", "On launch"), desc(tr("上次阅读的文档，或文档文件夹。", "The document read last, or the documents folder.")),
+                (!cfg!(target_family = "wasm")).then(|| row_stacked(tr("启动时打开", "On launch"), desc(tr("上次阅读的文档，或文档文件夹。", "The document read last, or the documents folder.")), narrow,
                     segmented("pref-start", &[tr("上次文档", "Last document"), tr("文档文件夹", "Documents folder")], p.start_folder as usize,
                         |w, i, cx| w.set_pref(|p| p.start_folder = i == 1, cx), cx)).into_any_element()),
                 (!cfg!(target_family = "wasm") && !cfg!(target_os = "ios")).then(|| row(tr("单独打开的文件收起侧栏", "No sidebar for files opened alone"), desc(tr("用「打开文件…」或系统的打开方式打开的 Markdown 文件，在新窗口里不显示侧栏。", "Markdown files opened with Open File… or the system’s Open With get a window without the sidebar.")),
@@ -1972,9 +1980,10 @@ impl Workspace {
                         desc(tr("提醒触发时播放系统提示音。", "Play a system sound when a reminder triggers.")),
                         switch("pref-reminder-sound", p.reminder_sound).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.reminder_sound = !p.reminder_sound, cx))),
                     ).into_any_element()),
-                    Some(row(
+                    Some(row_stacked(
                         tr("循环催促间隔（Nag）", "Nag repeat interval"),
                         desc(tr("未处理已到期提醒时的再次催促频率，最多连续提醒 5 次。", "Re-alert interval for unacknowledged due reminders (up to 5 repeats).")),
+                        narrow,
                         segmented("pref-reminder-nag", &[tr("关闭", "Off"), "3m", "5m", "10m", "15m"], nag_sel, |w, i, cx| {
                             let mins = [0u32, 3, 5, 10, 15][i];
                             w.set_pref(|p| p.reminder_nag_minutes = mins, cx);
@@ -1989,9 +1998,10 @@ impl Workspace {
                             crate::reminder_service::poke(cx);
                         })),
                     ).into_any_element()),
-                    Some(row(
+                    Some(row_stacked(
                         tr("夜间免打扰时段", "Quiet hours"),
                         desc(tr("在指定时间段内自动静默强提醒。", "Automatically silence strong reminders during these hours.")),
+                        narrow,
                         segmented("pref-reminder-quiet", &[tr("关闭", "Off"), "22–08", "23–08", "21–07"], quiet_sel, |w, i, cx| {
                             let (s, e) = [("", ""), ("22:00", "08:00"), ("23:00", "08:00"), ("21:00", "07:00")][i];
                             w.set_pref(|p| { p.reminder_dnd_start = s.into(); p.reminder_dnd_end = e.into(); }, cx);
@@ -2000,10 +2010,11 @@ impl Workspace {
                     ).into_any_element()),
                 ].into_iter().flatten().collect()))
                 .child(group("group-sticky", Some(tr("桌面便签与贴边胶囊", "Desktop Stickies & Edge Capsule")), vec![
-                    row(
+                    row_stacked(
                         tr("贴边胶囊与全局速记框", "Edge Capsule & Quick Capture"),
                         desc(tr("悬停预览，点击胶囊展开或收起便签队列。托盘菜单和全局快捷键可单独显示或隐藏胶囊。", "Hover to preview, or click the capsule to fold or expand the note queue. Toggle the capsule from the tray or global shortcut.")),
-                        div().flex().items_center().gap(px(8.))
+                        narrow,
+                        div().flex().flex_wrap().items_center().gap(px(8.))
                             .child(
                                 crate::design::Button::outline("pref-sticky-toggle")
                                     .sized(crate::design::ButtonSize::Sm)
@@ -2017,10 +2028,11 @@ impl Workspace {
                                     .on_click(cx.listener(|_, _, _, cx| cx.defer(crate::quick_capture::toggle))),
                             ),
                     ).into_any_element(),
-                    row(
+                    row_stacked(
                         tr("独立桌面便签与收纳目录", "Desktop Stickies & Folder"),
                         desc(tr("新建的便签存放在「便签/」。其他文件夹里的笔记可以通过「加入便签」收录，文件位置不变。", "New stickies live in the Sticky Notes/ folder. Add notes from other folders to Stickies without moving their files.")),
-                        div().flex().items_center().gap(px(8.))
+                        narrow,
+                        div().flex().flex_wrap().items_center().gap(px(8.))
                             .child(
                                 crate::design::Button::outline("pref-stickies-mgr")
                                     .sized(crate::design::ButtonSize::Sm)
@@ -2034,9 +2046,10 @@ impl Workspace {
                                     .on_click(cx.listener(|_, _, _, cx| cx.defer(crate::sticky_note::toggle_desktop_stickies_visible))),
                             ),
                     ).into_any_element(),
-                    row(
+                    row_stacked(
                         tr("胶囊默认停靠位置", "Capsule default dock edge"),
                         desc(tr("选择将胶囊停靠在屏幕左侧、右侧，或自由悬浮。", "Choose whether the edge capsule docks to the right edge, left edge, or floats freely.")),
+                        narrow,
                         segmented(
                             "pref-sticky-dock",
                             &[tr("贴靠右侧", "Right"), tr("贴靠左侧", "Left"), tr("自由悬浮", "Float")],
@@ -2049,9 +2062,10 @@ impl Workspace {
                             cx,
                         ),
                     ).into_any_element(),
-                    row(
+                    row_stacked(
                         tr("默认不透明度", "Default opacity"),
                         desc(tr("调节贴边胶囊与新贴出桌面便签卡片的表面不透明度。", "Adjust surface opacity for the edge capsule and newly pinned desktop stickies.")),
+                        narrow,
                         segmented("pref-sticky-opacity", &["65%", "80%", "90%", "100%"], opacity_sel, |w, i, cx| {
                             let v = [65u8, 80, 90, 100][i];
                             w.set_pref(|p| p.sticky_opacity = v, cx);
@@ -2080,7 +2094,7 @@ impl Workspace {
     fn privacy_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = prefs();
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
-            .child(group("group-privacy", None, [
+            .child(group("group-privacy", Some(tr("联网与诊断", "Network & diagnostics")), [
                 Some(row(tr("自动下载网络图片", "Download web images"), desc(tr("关闭后不联网，网络图片显示为占位，点击单独加载。", "When off the app stays offline; web images show a placeholder you can click to load.")),
                     switch("pref-remote", p.remote_images).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.remote_images = !p.remote_images, cx)))).into_any_element()),
                 // the web is always the latest build
@@ -2094,7 +2108,7 @@ impl Workspace {
 
     /// 编辑: how typing behaves, what ⌘N makes, quick notes and the snapshots kept (split off 通用,
     /// 2026-12-04).
-    fn editing_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn editing_page(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = prefs();
         let new_key = crate::shortcuts::hint("workspace::NewDoc", "⌘N");
         let vim_key = crate::shortcuts::hint("workspace::ToggleVim", "⌘ + Shift + J");
@@ -2104,7 +2118,7 @@ impl Workspace {
         let cjk = if ios { tr("输入时在汉字和英文字母、数字之间自动加一个空格，代码、链接和公式里不加。", "While typing, adds a space between Chinese characters and Latin letters or digits, except in code, links and formulas.") }
             else { tr("输入时在汉字和英文字母、数字之间自动加一个空格，代码、链接和公式里不加。已有的文字可用「编辑 › 整理本文空格」。", "While typing, adds a space between Chinese characters and Latin letters or digits, except in code, links and formulas. For existing text use Edit › Add Spaces Between Chinese and English.") };
         div().w_full().flex().flex_col().gap(px(g.section_gap))
-            .child(group("group-editing", None, vec![
+            .child(group("group-editing", Some(tr("输入与排版", "Typing & formatting")), vec![
                 row(tr("退格键回到标题", "Backspace returns to title"), desc(tr("在正文开头按退格键时回到标题，第一段文字并入标题。关闭后光标留在正文。", "Backspace at the start of the body moves to the title, joining the first paragraph to it. When off the caret stays in the body.")),
                     switch("pref-backspace-title", p.backspace_to_title).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.backspace_to_title = !p.backspace_to_title, cx)))).into_any_element(),
                 row(tr("中英文之间自动加空格", "Space between Chinese and English"), desc(cjk),
@@ -2120,15 +2134,15 @@ impl Workspace {
             })).collect()))
             .when(!ios, |d| d.child(group("group-new", Some(tr("新建", "New")), vec![
                 // The key as bound (Ctrl+N off macOS, or the user's own), in every language's text.
-                row(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；默认推荐 Markdown (.md) 通用纯文本格式，富文本文档 (.xml) 支持分栏、文字配色与子页面。", "What ⌘N creates. Markdown (.md) is portable plain text (recommended default); Rich Document (.xml) adds columns, text colors and sub-pages.").replace("⌘N", new_key).into()), {
+                row_stacked(tr("快捷新建默认类型", "Quick new (⌘N)").replace("⌘N", new_key), Some(tr("⌘N 新建时创建的类型；默认推荐 Markdown (.md) 通用纯文本格式，富文本文档 (.xml) 支持分栏、文字配色与子页面。", "What ⌘N creates. Markdown (.md) is portable plain text (recommended default); Rich Document (.xml) adds columns, text colors and sub-pages.").replace("⌘N", new_key).into()), narrow, {
                     let sel = match p.new_default.as_str() { "markdown" => 1, "doc" => 2, _ => 0 };
                     self.select("quick-new", vec![tr("记住上次", "Last used"), "Markdown (.md)", tr("富文本文档 (.xml)", "Rich Document (.xml)")], sel,
                         |w, i, cx| w.set_pref(|p| p.new_default = ["", "markdown", "doc"][i].into(), cx), cx)
                 }).into_any_element(),
             ]))
             // the web has no note windows and no global shortcut
-            .when(!cfg!(target_family = "wasm"), |d| d.child(group("group-quick-notes", Some(tr("快速笔记", "Quick notes")), self.quick_notes(cx)))))
-            .child(group("group-history", None, vec![self.history_row(cx)]))
+            .when(!cfg!(target_family = "wasm"), |d| d.child(group("group-quick-notes", Some(tr("快速笔记", "Quick notes")), self.quick_notes(narrow, cx)))))
+            .child(group("group-history", Some(tr("版本历史", "Version history")), vec![self.history_row(cx)]))
             .into_any_element()
     }
 
@@ -2159,7 +2173,7 @@ impl Workspace {
         })
     }
 
-    fn appearance_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn appearance_page(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let current = prefs().theme_id();
         let list = themes::themes();
         let sel = list.iter().find(|t| t.id == current).or_else(|| list.first());
@@ -2193,13 +2207,13 @@ impl Workspace {
         let sample = div().w_full().h(px(640.)).children(shown);
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
             .child(div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap))
-                .child(group("group-appearance", None, [
-                    Some(row(tr("外观", "Appearance"), None, {
+                .child(group("group-appearance", Some(tr("显示与动效", "Display & motion")), [
+                    Some(row_stacked(tr("外观", "Appearance"), None, narrow, {
                         let at = match prefs().appearance.as_str() { "light" => 1, "dark" => 2, _ => 0 };
                         segmented("appearance", &[tr("跟随系统", "System"), tr("浅色", "Light"), tr("深色", "Dark")], at,
                             |w, i, cx| w.set_pref(|p| p.appearance = ["", "light", "dark"][i].into(), cx), cx)
                     }).into_any_element()),
-                    Some(row(tr("动画", "Animation"), Some(tr("克制：切换即时，只有拖拽带动画。丰富：展开收起、选中和悬停也带动画。", "Low: switching is instant, only dragging animates. High: folding, selection and hover animate too.").into()),
+                    Some(row_stacked(tr("动画", "Animation"), Some(tr("克制：切换即时，只有拖拽带动画。丰富：展开收起、选中和悬停也带动画。", "Low: switching is instant, only dragging animates. High: folding, selection and hover animate too.").into()), narrow,
                         segmented("motion", &[tr("克制", "Low"), tr("丰富", "High")], usize::from(prefs().motion == "high"),
                             |w, i, cx| w.set_pref(|p| p.motion = ["", "high"][i].into(), cx), cx)).into_any_element()),
                     // 窗口背景: the sidebar sits on the desktop material by
@@ -2235,7 +2249,7 @@ impl Workspace {
                     // 正文字号: the note's text, headings and code together (themes::doc_len).
                     // Presets and 自定义: a custom size (12–28pt) steps by 1 under the presets; a size that
                     // is a preset's lights that preset unless 自定义 was picked this time.
-                    row(tr("正文字号", "Text size"), None, {
+                    row_stacked(tr("正文字号", "Text size"), None, narrow, {
                         let body = themes::active().num("page.size");
                         let pref = prefs().doc_size.clone();
                         let pt = themes::doc_size_pt(&pref, body);
@@ -2246,7 +2260,7 @@ impl Workspace {
                             let next = (pt + d).clamp(themes::DOC_MIN, themes::DOC_MAX);
                             if next != pt { w.set_doc_size_soon(format!("{next}"), cx) }
                         };
-                        div().flex_none().flex().flex_col().items_end().gap(px(10.))
+                        div().flex_none().flex().flex_col().when(narrow, |d| d.items_start()).when(!narrow, |d| d.items_end()).gap(px(10.))
                             .child(segmented("doc-size", &[tr("小", "Small"), tr("标准", "Default"), tr("大", "Large"), tr("特大", "Extra large"), tr("自定义", "Custom")], sel,
                                 move |w, i, cx| {
                                     DOC_CUSTOM.with(|c| c.set(i == 4));
@@ -2259,13 +2273,13 @@ impl Workspace {
                                 .child(button("doc-size-plus", "+").on_click(cx.listener(step(1.))))))
                     }).into_any_element(),
                     // 标题 (#558): the page title's size, or none above the text until the caret goes to it.
-                    row(tr("标题", "Title"), desc(tr("文档顶部的大标题。隐藏后只在光标移到标题时显示，标题和文件名不受影响。", "The large title at the top of a note. When hidden it shows only while the caret is in it; the title and file name stay.")), {
+                    row_stacked(tr("标题", "Title"), desc(tr("文档顶部的大标题。隐藏后只在光标移到标题时显示，标题和文件名不受影响。", "The large title at the top of a note. When hidden it shows only while the caret is in it; the title and file name stay.")), narrow, {
                         let sel = title_mode_of(&prefs().title_size) as usize;
                         segmented("title-size", &[tr("标准", "Default"), tr("小", "Small"), tr("隐藏", "Hidden")], sel,
                             |w, i, cx| w.set_pref(|p| p.title_size = ["", "small", "hidden"][i].into(), cx), cx)
                     }).into_any_element(),
                     // 文档大纲 (#518): which margin the outline takes, or none (`hide_outline` stays the off switch).
-                    row(tr("文档大纲", "Outline"), desc(tr("在正文旁显示标题目录。", "Shows the headings beside the text.")), {
+                    row_stacked(tr("文档大纲", "Outline"), desc(tr("在正文旁显示标题目录。", "Shows the headings beside the text.")), narrow, {
                         let p = prefs();
                         let sel = if p.hide_outline { 2 } else { usize::from(p.outline_right) };
                         segmented("pref-outline", &[tr("左侧", "Left"), tr("右侧", "Right"), tr("关闭", "Off")], sel,
@@ -2274,8 +2288,8 @@ impl Workspace {
                     row(tr("文档主题", "Document theme"), None, picker).into_any_element(),
                     sample.into_any_element(),
                 ].into_iter().chain(THEME_CSS.then(|| {
-                    row(tr("主题 CSS", "Theme CSS"), Some(where_),
-                        div().flex().items_center().gap(px(8.))
+                    row_stacked(tr("主题 CSS", "Theme CSS"), Some(where_), narrow,
+                        div().flex().flex_wrap().items_center().gap(px(8.))
                             .when(customized || own, |d| d.child(link_button("theme-remove", if customized { tr("恢复默认", "Restore") } else { tr("删除", "Delete") })
                                 .on_click(cx.listener(move |w, _, _, cx| w.remove_theme(&rm_id, cx)))))
                             .child(button("theme-open-dir", tr("打开目录", "Open Folder")).on_click(cx.listener(|w, _, _, cx| w.open_themes_dir(cx))))
@@ -2350,22 +2364,22 @@ impl Workspace {
     }
 
     /// 通用 › 快速笔记: where 新建笔记窗口 and the global shortcut put a note, and how it is named.
-    fn quick_notes(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn quick_notes(&self, narrow: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = vec![];
         // 快速笔记保存到 (2.8): a choice once there is one to make.
         let open: Vec<(String, String)> = self.store.top_folders().into_iter().filter(|r| r.3.is_none()).map(|r| (r.0, r.1)).collect();
         if open.len() > 1 {
             let at = self.store.quick_note_folder().and_then(|k| open.iter().position(|r| r.0 == k)).unwrap_or(0);
             let keys: Vec<String> = open.iter().map(|r| r.0.clone()).collect();
-            rows.push(row(tr("快速笔记保存到", "Quick notes go to"), desc(tr("「新建笔记窗口」和全局快捷键记下的笔记放在这个文件夹里。", "Notes from New Note Window and the global shortcut are saved in this folder.")),
+            rows.push(row_stacked(tr("快速笔记保存到", "Quick notes go to"), desc(tr("「新建笔记窗口」和全局快捷键记下的笔记放在这个文件夹里。", "Notes from New Note Window and the global shortcut are saved in this folder.")), narrow,
                 self.select("quick-note-folder", open.into_iter().map(|r| r.1).collect(), at, move |w, i, cx| { let k = keys[i].clone(); w.set_pref(|p| p.quick_note_folder = k, cx) }, cx)).into_any_element());
         }
-        let field = |id: &'static str, f: &Entity<TextField>| Field::new(id).sized(FieldSize::Sm).w(px(200.)).child(div().flex_1().min_w_0().child(f.clone()));
+        let field = |id: &'static str, f: &Entity<TextField>| Field::new(id).sized(FieldSize::Sm).when(!narrow, |d| d.w(px(200.))).when(narrow, |d| d.w_full()).child(div().flex_1().min_w_0().child(f.clone()));
         let drop_empty = prefs().quick_note_drop_empty;
         rows.extend([
-            row(tr("子文件夹", "Subfolder"), desc(tr("放在快速笔记文件夹里的哪个文件夹，用 / 分隔，没有就新建。也可以用下面的日期代码。", "Where in the quick notes folder they go, separated by /; missing folders are made. The date codes below work here too.")),
+            row_stacked(tr("子文件夹", "Subfolder"), desc(tr("放在快速笔记文件夹里的哪个文件夹，用 / 分隔，没有就新建。也可以用下面的日期代码。", "Where in the quick notes folder they go, separated by /; missing folders are made. The date codes below work here too.")), narrow,
                 field("quick-note-path", &self.quick_path_field)).into_any_element(),
-            row(tr("名称格式", "Name format"), desc(tr("新快速笔记的标题：YYYY 年、MM 月、DD 日、HH 时、mm 分、ss 秒，方括号里的文字原样保留。留空则不命名。", "The title a new quick note gets: YYYY year, MM month, DD day, HH hour, mm minute, ss second; text in [brackets] stays as written. Empty: untitled.")),
+            row_stacked(tr("名称格式", "Name format"), desc(tr("新快速笔记的标题：YYYY 年、MM 月、DD 日、HH 时、mm 分、ss 秒，方括号里的文字原样保留。留空则不命名。", "The title a new quick note gets: YYYY year, MM month, DD day, HH hour, mm minute, ss second; text in [brackets] stays as written. Empty: untitled.")), narrow,
                 field("quick-note-name", &self.quick_name_field)).into_any_element(),
             row(tr("关闭时删除空白笔记", "Remove empty notes on close"), desc(tr("什么都没写就关掉的快速笔记移到回收站。", "A quick note closed with nothing written in it goes to the Trash.")),
                 switch("pref-quick-drop-empty", drop_empty).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.quick_note_drop_empty = !p.quick_note_drop_empty, cx)))).into_any_element(),
@@ -2384,7 +2398,7 @@ impl Workspace {
                 .child(button("history-plus", "+").on_click(cx.listener(|w, _, window, cx| w.change_history_limit(1, window, cx))))).into_any_element()
     }
 
-    fn about_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn about_page(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         div().w_full().flex().flex_col().gap(px(crate::design::geo().section_gap)).child(div().w_full().pt(px(24.)).flex().flex_col().items_center().gap(px(10.))
             .child(img(about_icon()).size(px(88.)))
             .child(div().text_size(px(20.)).line_height(px(26.)).font_weight(FontWeight::SEMIBOLD).child("PawMD"))
@@ -2392,12 +2406,14 @@ impl Workspace {
             .child(div().text_size(px(theme::ui_font())).line_height(px(theme::ui_font() + 7.)).text_color(Theme::text_caption()).child(if cfg!(target_os = "macos") { tr("本地优先的笔记应用：无需账号，文档就是你电脑上的文件。", "Local-first notes: no account, your documents are files on your Mac.") }
                 else { tr("本地优先的笔记应用：无需账号，文档就是你电脑上的文件。", "Local-first notes: no account, your documents are files on your computer.") })))
             // the web is always the latest build: nothing to update
-            .when(!cfg!(target_family = "wasm"), |d| d.child(group("group-update", None, vec![update_row(cx).into_any_element()])))
+            .when(!cfg!(target_family = "wasm"), |d| d.child(group("group-update", Some(tr("软件更新", "Updates")), vec![update_row(cx).into_any_element()])))
             // The guides of this version beside the ones there are (a first launch's, maybe older).
-            .child(group("group-guide", None, vec![row(tr("开始指南", "Getting started"), desc(tr("把这个版本的开始指南放进一个新文件夹，已有的指南和文档不变。", "Puts this version’s guide in a new folder; your existing guides and documents stay as they are.")),
-                button("import-guide", tr("导入最新的开始指南", "Import the latest guide")).on_click(cx.listener(|w, _, window, cx| w.import_guides(window, cx)))).into_any_element()]))
-            .child(group("group-repo", None, vec![row(tr("项目主页", "Project page"), Some(REPO.trim_start_matches("https://").into()),
-                button("open-repo", tr("打开", "Open")).on_click(|_, _, cx| { crate::editor::open_link(cx, REPO); })).into_any_element()]))
+            .child(group("group-guide", Some(tr("指南与资源", "Guides & resources")), vec![
+                row_stacked(tr("开始指南", "Getting started"), desc(tr("把这个版本的开始指南放进一个新文件夹，已有的指南和文档不变。", "Puts this version’s guide in a new folder; your existing guides and documents stay as they are.")), narrow,
+                    button("import-guide", tr("导入最新的开始指南", "Import the latest guide")).on_click(cx.listener(|w, _, window, cx| w.import_guides(window, cx)))).into_any_element(),
+                row(tr("项目主页", "Project page"), Some(REPO.trim_start_matches("https://").into()),
+                    button("open-repo", tr("打开", "Open")).on_click(|_, _, cx| { crate::editor::open_link(cx, REPO); })).into_any_element(),
+            ]))
             .into_any_element()
     }
 }

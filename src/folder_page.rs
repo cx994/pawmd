@@ -16,8 +16,8 @@ use crate::store::Entry;
 use crate::editor::image::picture;
 use crate::theme::Theme;
 use crate::trash::{empty_state, list_header_text, row_hover, row_line};
-use crate::design::{MenuItem, MenuSeparator, Popover};
-use crate::ui::{ROW_RADIUS, icon, ui_text};
+use crate::design::{Button, ButtonSize, MenuItem, MenuSeparator, Popover};
+use crate::ui::{ROW_RADIUS, TipExt, icon, ui_text};
 use gpui::{prelude::FluentBuilder, *};
 use std::cell::RefCell;
 use std::collections::{HashMap};
@@ -54,6 +54,35 @@ impl Col {
 
 /// The list's columns beside 标题.
 const COLS: [Col; 3] = [Col::Modified, Col::Created, Col::Visited];
+const LIST_PAD_X: f32 = 24.;
+const LIST_TITLE_MIN: f32 = 200.;
+const LIST_COL_MIN: f32 = 128.;
+const LIST_MORE_W: f32 = 60.;
+
+/// Time columns that fit cleanly in `pane_w` without shrinking text or pushing
+/// 标题 / 「…」 off screen. Always keeps the currently sorted time column when
+/// at least one time column fits.
+fn visible_list_cols(pane_w: f32, sort: Option<Col>) -> Vec<Col> {
+    let row_w = (pane_w - LIST_PAD_X * 2.).max(0.);
+    let time_room = (row_w - LIST_TITLE_MIN - LIST_MORE_W).max(0.);
+    let count = ((time_room / LIST_COL_MIN).floor() as usize).min(COLS.len());
+    match count {
+        3 => COLS.to_vec(),
+        2 => match sort {
+            Some(Col::Visited) => vec![Col::Modified, Col::Visited],
+            _ => vec![Col::Modified, Col::Created],
+        },
+        1 => vec![sort.unwrap_or(Col::Modified)],
+        _ => vec![],
+    }
+}
+
+fn all_times_tip(e: &Entry) -> String {
+    COLS.iter()
+        .map(|c| format!("{} · {}", crate::settings::label(c.label()), cell_text(e, *c)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// Bounded document trees retain formatting without retaining a whole long document.
 type EquationNumbers = HashMap<crate::model::BlockId, u32>;
@@ -577,6 +606,10 @@ pub struct FolderPage {
     pub sort_sub: bool,
     /// The header's 显示 menu (view and sort) is open.
     pub view_menu: bool,
+    /// The narrow list header's time-column sort menu is open.
+    pub(crate) list_sort_menu: bool,
+    /// Last measured outer width of the folder list container.
+    list_width: Rc<std::cell::Cell<f32>>,
     thumbs: RefCell<HashMap<String, (u64, Thumb, web_time::Instant)>>,
     /// Last-frame bounds of the controls the popovers hang from.
     anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
@@ -616,6 +649,8 @@ impl Default for FolderPage {
             saved_sorts: Default::default(),
             sort_sub: false,
             view_menu: false,
+            list_sort_menu: false,
+            list_width: Rc::new(std::cell::Cell::new(0.)),
             thumbs: Default::default(),
             anchors: Default::default(),
             folders: Default::default(),
@@ -938,6 +973,7 @@ impl Workspace {
         self.folder_page.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.folder_page.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.folder_page.view_menu = false;
+        self.folder_page.list_sort_menu = false;
         self.folder_page.sort_sub = false;
         self.row_menu = None;
         cx.notify();
@@ -1016,6 +1052,7 @@ impl Workspace {
         // A sort picked shows everything in it, the latest visits too.
         release_visits(None);
         self.save_page_view();
+        self.folder_page.list_sort_menu = false;
         self.folder_page.folder_grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.folder_page.folder_list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -1237,16 +1274,55 @@ impl Workspace {
             || self.row_menu.as_ref().is_some_and(|m| m.id == entry.id)
     }
 
+    fn list_sort_menu(&self, cx: &mut Context<Self>) -> Popover {
+        let order = self.level_order(self.folder_current.as_deref());
+        let sort = sort_col(order);
+        let mut menu = Popover::new("page-list-sort-menu")
+            .menu()
+            .w(px(crate::design::menu_w::SM))
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| {
+                w.folder_page.list_sort_menu = false;
+                cx.notify();
+            }))
+            .keyboard(crate::docmenu::on_ws(cx, |w, cx| {
+                w.folder_page.list_sort_menu = false;
+                cx.notify();
+            }));
+        for c in COLS {
+            let active = sort == Some(c);
+            let mut item = MenuItem::new(SharedString::from(format!("page-list-sort-{}", c.label())))
+                .label(crate::settings::label(c.label()))
+                .checked(active);
+            if active {
+                item = item.shortcut(order.dir.label());
+            }
+            if let Some(field) = c.sort() {
+                item = item.on_click(cx.listener(move |w, _, _, cx| {
+                    w.folder_page.list_sort_menu = false;
+                    w.sort_open_folder(field, cx);
+                }));
+            }
+            menu = menu.child(item);
+        }
+        menu
+    }
+
     pub(crate) fn render_page_list(&self, entries: &Rc<Vec<Entry>>, cx: &mut Context<Self>) -> AnyElement {
         let list_scroll = &self.folder_page.folder_list_scroll;
         self.page_nav.cols.set(1);
-        let cols = COLS.to_vec();
+        let scroll_w = f32::from(list_scroll.0.borrow().base_handle.bounds().size.width);
+        let measured_w = self.folder_page.list_width.get();
+        let pane_w = if measured_w > 0. { measured_w } else if scroll_w > 0. { scroll_w } else { 1000. };
         // The arrows and the lit title follow the order shown (文件夹级排序 included).
         let order = self.level_order(self.folder_current.as_deref());
         let sort = sort_col(order);
+        let cols = visible_list_cols(pane_w, sort);
+        let has_hidden = cols.len() < COLS.len();
+        let row_w = (pane_w - LIST_PAD_X * 2.).max(0.);
+        let title_min = LIST_TITLE_MIN.min((row_w - LIST_MORE_W - cols.len() as f32 * LIST_COL_MIN).max(0.));
         // The title is sized at about three times a column.
-        let title_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).min_w(px(200.));
-        let col_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).max_w(px(240.)).min_w(px(120.));
+        let title_cell = move || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).min_w(px(title_min));
+        let col_cell = || div().flex_grow_1().flex_shrink_1().flex_basis(relative(0.)).max_w(px(240.)).min_w(px(LIST_COL_MIN));
         // The list: 13pt tertiary headers over a hairline; the
         // sorted column in the text colour, semibold, with its arrow.
         // A row is lit while hovered or holding its menu; the lines touching it hide.
@@ -1272,8 +1348,40 @@ impl Workspace {
                 ),
             );
         }
-        header = header.child(div().w(px(60.)).flex_none());
+        let sort_menu_open = self.folder_page.list_sort_menu;
+        header = header.child(
+            div()
+                .w(px(LIST_MORE_W))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .pr(px(12.))
+                .when(has_hidden, |d| {
+                    d.child(
+                        Button::ghost("page-list-sort")
+                            .sized(ButtonSize::Xs)
+                            .relative()
+                            .icon("sort-down")
+                            .has_popup()
+                            .selected(sort_menu_open)
+                            .child(self.folder_page.track("page-list-sort"))
+                            .when(!sort_menu_open, |b| b.tip(crate::settings::tr("排序", "Sort by"), None))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, _, cx| {
+                                cx.stop_propagation();
+                                w.folder_page.view_menu = false;
+                                w.folder_page.list_sort_menu = !sort_menu_open;
+                                cx.notify();
+                            }))
+                            .on_click(crate::design::focus::keyboard_click(cx.listener(move |w, _, _, cx| {
+                                w.folder_page.view_menu = false;
+                                w.folder_page.list_sort_menu = !sort_menu_open;
+                                cx.notify();
+                            }))),
+                    )
+                }),
+        );
         let entries = entries.clone();
+        let active_col = sort.unwrap_or(Col::Modified);
         // Nothing here: the illustration in the rows' place, as before the rows were virtual.
         let rows = if entries.is_empty() {
             div().id("page-rows").flex_1().min_h_0().overflow_y_scroll().track_scroll(&list_scroll.0.borrow().base_handle).px(px(24.)).pb(px(24.))
@@ -1293,6 +1401,32 @@ impl Workspace {
                     return div().px(px(24.)).child(ws.card_motion(&e.id, slot.into_any_element())).into_any_element();
                 }
                 let over = ws.card_drop_over(&e.id);
+                let all_times = has_hidden.then(|| all_times_tip(e));
+                let title_text = if cols.is_empty() {
+                    let sub = format!("{} · {}", crate::settings::label(active_col.label()), cell_text(e, active_col));
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
+                        .child(
+                            div()
+                                .id((SharedString::from("page-row-time"), i))
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(Theme::text_caption())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .when_some(all_times.as_ref(), |d, tip| d.tip(tip, None))
+                                .child(sub),
+                        )
+                        .into_any_element()
+                } else {
+                    div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))).into_any_element()
+                };
                 let mut row = div()
                     .id(key.clone())
                     .relative().child(ws.record_card(&e.id)).children(crate::devtools::anchor_probe(format!("list:{}", display_title(&e.title))))
@@ -1324,19 +1458,41 @@ impl Workspace {
                             .items_center()
                             .when_some(check, |d, c| d.child(c.mr(px(12.))))
                             .child(entry_icon(e))
-                            .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
+                            .child(title_text)
                             .when(ws.sticky_index().members.get(e.note.as_deref().unwrap_or(&e.id)) == Some(&crate::sticky_store::StickySource::Collected),
                                 |d| d.child(icon("sticky-note", 12., Theme::icon()).opacity(0.65).ml(px(6.))))
                             .when(e.meta.pinned, |d| d.child(icon("pin-filled", 14., Theme::pinned()).ml(px(6.)))),
                     );
                 for c in &cols {
-                    row = row.child(col_cell().pl(px(24.)).text_size(px(13.)).text_color(Theme::text_caption()).whitespace_nowrap().overflow_hidden().child(cell_text(e, *c)));
+                    row = row.child(
+                        col_cell()
+                            .id((SharedString::from(format!("page-cell-{}", c.label())), i))
+                            .pl(px(24.))
+                            .text_size(px(13.))
+                            .text_color(Theme::text_caption())
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .when_some(all_times.as_ref(), |d, tip| d.tip(tip, None))
+                            .child(cell_text(e, *c)),
+                    );
                 }
-                row = row.child(div().w(px(60.)).flex_none().flex().justify_end().pr(px(12.)).when(ws.batch.is_none(), |d| d.child(ws.card_more(e, format!("page-more-{}", e.id), cx))));
+                row = row.child(div().w(px(LIST_MORE_W)).flex_none().flex().justify_end().pr(px(12.)).when(ws.batch.is_none(), |d| d.child(ws.card_more(e, format!("page-more-{}", e.id), cx))));
                 div().px(px(24.)).child(ws.card_motion(&e.id, row.into_any_element())).into_any_element()
             }).collect::<Vec<_>>()
         })).flex_1().min_h_0().pb(px(24.)).track_scroll(list_scroll).into_any_element() };
-        div().flex_1().min_h_0().flex().flex_col().child(header.mx(px(24.)))
+        let track_w = self.folder_page.list_width.clone();
+        let measure = canvas(
+            move |b, window, _| {
+                let w = f32::from(b.size.width);
+                if w > 0. && (track_w.get() - w).abs() > 0.5 {
+                    track_w.set(w);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        ).absolute().inset_0();
+        div().relative().flex_1().min_h_0().flex().flex_col().child(measure).child(header.mx(px(24.)))
             .child(div().relative().flex_1().min_h_0().flex().flex_col()
                 .on_mouse_move(cx.listener(|w, ev: &MouseMoveEvent, _, cx| w.track_card_press(ev, cx)))
                 .child(rows).child(self.folder_page.list_scrollbar.render(&list_scroll.0.borrow().base_handle))).into_any_element()
@@ -1504,6 +1660,16 @@ impl Workspace {
             out.push(place(pos, corner, self.view_menu(self.phone_pages(window), cx)));
             if let Some(folder) = self.folder_current.as_deref() { out.extend(self.folder_sort_sub(folder, self.folder_page.sort_sub, view_sort_sub(), cx)); }
         }
+        if self.folder_page.list_sort_menu && !self.shows_grid(window) {
+            let order = self.level_order(self.folder_current.as_deref());
+            let pane_w = self.folder_page.list_width.get();
+            if pane_w > 0. && visible_list_cols(pane_w, sort_col(order)).len() < COLS.len()
+                && let Some(b) = self.folder_page.anchor("page-list-sort")
+            {
+                let (pos, corner) = crate::design::hang(b, crate::design::Align::End, None);
+                out.push(place(pos, corner, self.list_sort_menu(cx)));
+            }
+        }
         out
     }
 }
@@ -1511,7 +1677,7 @@ impl Workspace {
 #[cfg(test)]
 mod sort_tests {
     // Not `use super::*`: it would bring in gpui's `test` attribute macro.
-    use super::{FolderPage, Order, PageSort, SortDir, SortSpec, level_of, parse_folder_sorts, sort_entries, hold, release_visits, held_generation};
+    use super::{Col, FolderPage, Order, PageSort, SortDir, SortSpec, level_of, parse_folder_sorts, sort_entries, hold, release_visits, held_generation, visible_list_cols};
     use crate::store::Entry;
 
     fn page(id: &str, title: &str, modified: u64, created: u64, order: u64, folder: bool) -> Entry {
@@ -1828,6 +1994,21 @@ mod sort_tests {
         let after: Vec<(Option<u64>, Option<u64>, (bool, u64, std::cmp::Reverse<u64>))> =
             entries.iter().map(|e| (e.meta.order.into(), e.meta.top_order, e.meta.place())).collect();
         assert_eq!(before, after, "the hand order on disk is untouched by an automatic sort");
+    }
+
+    #[test]
+    fn narrow_list_keeps_sorted_column_within_available_width() {
+        // 3 columns fit at >= 48 + 200 + 60 + 3 * 128 = 692
+        assert_eq!(visible_list_cols(700., None), vec![Col::Modified, Col::Created, Col::Visited]);
+        // 2 columns fit at 564..692: Visited stays when sorted by Visited
+        assert_eq!(visible_list_cols(620., None), vec![Col::Modified, Col::Created]);
+        assert_eq!(visible_list_cols(620., Some(Col::Visited)), vec![Col::Modified, Col::Visited]);
+        // 1 column fits at 436..564: active sorted column stays
+        assert_eq!(visible_list_cols(500., None), vec![Col::Modified]);
+        assert_eq!(visible_list_cols(500., Some(Col::Created)), vec![Col::Created]);
+        assert_eq!(visible_list_cols(500., Some(Col::Visited)), vec![Col::Visited]);
+        // 0 inline time columns when ultra-narrow (< 436): Title + More remain reachable
+        assert!(visible_list_cols(420., Some(Col::Visited)).is_empty());
     }
 }
 

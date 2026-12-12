@@ -4,7 +4,7 @@
 <h2>A project at a glance</h2><p>This example combines header cells, a merged row, backgrounds, alignment, tasks and lists.</p>
 <table><colgroup><col width="130"/><col width="130"/><col width="150"/><col width="280"/></colgroup><thead><tr><th background-color="light-gray"><p>Stage</p></th><th background-color="light-gray"><p>Owner</p></th><th background-color="light-gray"><p>Status</p></th><th background-color="light-gray"><p>Deliverables</p></th></tr></thead><tbody>
 <tr><td rowspan="2" vertical-align="middle"><p><b>Design</b></p></td><td><p>Alex</p></td><td background-color="light-green"><p>Done</p></td><td><checkbox done="true">Interaction design</checkbox><checkbox done="true">Visual guidelines</checkbox></td></tr>
-<tr><td><p>Jordan</p></td><td background-color="light-yellow"><p>In progress</p></td><td><checkbox done="true">Icons</checkbox><checkbox done="false">Illustrations</checkbox></td></tr>
+<tr><td><p>Jordan</p></td><td background-color="light-yellow"><p>In review</p></td><td><checkbox done="true">Icons</checkbox><checkbox done="true">Illustrations</checkbox></td></tr>
 <tr><td><p><b>Build</b></p></td><td><p>Sam</p></td><td background-color="light-blue"><p>Scheduled</p></td><td><ul><li>Client review: November 18</li><li>Service review: November 20</li></ul></td></tr>
 <tr><td><p><b>Release</b></p></td><td colspan="2" background-color="light-gray"><p align="center">Waiting for earlier stages</p></td><td><p>Release notes and screenshots</p></td></tr>
 </tbody></table>
@@ -79,7 +79,7 @@ ORDER  BY 1;</code></pre>
 }</code></pre>
 <pre lang="bash" caption="Back up your documents"><code># Create a dated archive of your documents.
 cd ~/Documents
-tar -czf "Quiet-$(date +%F).tar.gz" "Quiet Notes"</code></pre>
+tar -czf "PawMD-$(date +%F).tar.gz" "PawMD Notes"</code></pre>
 <h2>Names and wrapping</h2><p>Click the caption above a code block to give it a filename or a useful description. Long lines scroll horizontally by default. Enable wrapping in the block's controls when you would rather read them without scrolling.</p>
 <pre lang="plaintext" caption="Example error log" wrap="true"><code>2026-11-01 09:42:17.381 ERROR [save] No space left on device. The document remains unsaved; free some space and save again.</code></pre>
 <h2>Copy and fold</h2><ul><li>The copy button copies the complete code block without its line numbers.</li><li>Use the triangle on the left to fold a long block.</li><li>The document theme controls line numbers. Craft, Feishu and Obsidian show them; Notion does not.</li></ul>

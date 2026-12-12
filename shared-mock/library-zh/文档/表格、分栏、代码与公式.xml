@@ -4,7 +4,7 @@
 <h2>项目进度一览</h2><p>下面这个示例综合用到了标题行、合并单元格、背景色、对齐方式、任务和列表。</p>
 <table><colgroup><col width="130"/><col width="130"/><col width="150"/><col width="280"/></colgroup><thead><tr><th background-color="light-gray"><p>阶段</p></th><th background-color="light-gray"><p>负责人</p></th><th background-color="light-gray"><p>状态</p></th><th background-color="light-gray"><p>交付内容</p></th></tr></thead><tbody>
 <tr><td rowspan="2" vertical-align="middle"><p><b>设计</b></p></td><td><p>小林</p></td><td background-color="light-green"><p>已完成</p></td><td><checkbox done="true">交互设计</checkbox><checkbox done="true">视觉规范</checkbox></td></tr>
-<tr><td><p>小周</p></td><td background-color="light-yellow"><p>进行中</p></td><td><checkbox done="true">图标</checkbox><checkbox done="false">插画</checkbox></td></tr>
+<tr><td><p>小周</p></td><td background-color="light-yellow"><p>审阅中</p></td><td><checkbox done="true">图标</checkbox><checkbox done="true">插画</checkbox></td></tr>
 <tr><td><p><b>开发</b></p></td><td><p>小陈</p></td><td background-color="light-blue"><p>已排期</p></td><td><ul><li>客户端评审：11 月 18 日</li><li>服务端评审：11 月 20 日</li></ul></td></tr>
 <tr><td><p><b>发布</b></p></td><td colspan="2" background-color="light-gray"><p align="center">等待前序阶段完成</p></td><td><p>发布说明和截图</p></td></tr>
 </tbody></table>
@@ -79,7 +79,7 @@ ORDER  BY 1;</code></pre>
 }</code></pre>
 <pre lang="bash" caption="备份文档"><code># 给文档打一个带日期的压缩包。
 cd ~/Documents
-tar -czf "Quiet-$(date +%F).tar.gz" "Quiet Notes"</code></pre>
+tar -czf "PawMD-$(date +%F).tar.gz" "PawMD Notes"</code></pre>
 <h2>命名与换行</h2><p>点击代码块上方的描述，可以写上文件名或一句说明。长代码行默认横向滚动；如果更想不滚动就能读完，可以在代码块的控件里打开“自动换行”。</p>
 <pre lang="plaintext" caption="错误日志示例" wrap="true"><code>2026-11-01 09:42:17.381 ERROR [save] 磁盘空间不足（No space left on device）。文档尚未保存，请先清理出一些磁盘空间，然后再重新保存这篇文档。</code></pre>
 <h2>复制与折叠</h2><ul><li>点击复制按钮，会复制整个代码块的内容，不带行号。</li><li>代码块很长时，可以点左侧的三角形把它折叠起来。</li><li>是否显示行号由文档主题决定：Craft、飞书和 Obsidian 显示行号，Notion 不显示。</li></ul>

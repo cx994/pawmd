@@ -113,7 +113,7 @@ impl Workspace {
             }
         }
         menu = menu.child(MenuSeparator::new()).child(MenuItem::new("page-folders-first").label(tr("文件夹优先", "Folders first")).checked(self.folder_page.folders_first && self.folder_page.sort != PageSort::Manual)
-            .when(self.folder_page.sort == PageSort::Manual, |d| d.opacity(0.4))
+            .disabled(self.folder_page.sort == PageSort::Manual)
             .on_click(cx.listener(|w, _, _, cx| { if w.folder_page.sort == PageSort::Manual { return; } w.folder_page.folders_first = !w.folder_page.folders_first; w.save_page_view(); w.folder_page.view_menu = false; cx.notify(); })));
         // 文件夹级排序: the open folder's own sort, in a submenu (`folder_sort_sub`)
         if self.folder_current.is_some() {

@@ -39,11 +39,14 @@ pub mod w {
 
 /// Where each item starts (from the toolbar's left edge) and the toolbar's width, for items of
 /// these widths.
-pub fn toolbar_layout(widths: &[f32]) -> (Vec<f32>, f32) {
+pub fn toolbar_layout(widths: &[f32]) -> (Vec<f32>, f32) { toolbar_layout_gap(widths, TOOLBAR_GAP) }
+
+/// [`toolbar_layout`] with a custom gap between items (compact narrow-pane toolbars).
+pub fn toolbar_layout_gap(widths: &[f32], gap: f32) -> (Vec<f32>, f32) {
     let mut x = TOOLBAR_PAD;
     let mut at = Vec::with_capacity(widths.len());
     for (i, w) in widths.iter().enumerate() {
-        if i > 0 { x += TOOLBAR_GAP }
+        if i > 0 { x += gap }
         at.push(x);
         x += w;
     }
@@ -174,10 +177,11 @@ impl RenderOnce for ButtonGroupSeparator {
 /// A floating toolbar: the popover's face and edge (`shadow::popover()`), p-1, its items 4 apart
 /// in one row. `overlay` hangs dropdowns off it (absolutely placed, from its top-left corner).
 #[derive(IntoElement)]
-pub struct Toolbar { pop: super::Popover, items: Vec<AnyElement>, over: Vec<AnyElement> }
+pub struct Toolbar { pop: super::Popover, items: Vec<AnyElement>, over: Vec<AnyElement>, gap: f32 }
 
 impl Toolbar {
-    pub fn new(id: impl Into<ElementId>) -> Self { Toolbar { pop: super::Popover::new(id), items: vec![], over: vec![] } }
+    pub fn new(id: impl Into<ElementId>) -> Self { Toolbar { pop: super::Popover::new(id), items: vec![], over: vec![], gap: TOOLBAR_GAP } }
+    pub fn gap(mut self, gap: f32) -> Self { self.gap = gap; self }
     pub fn overlay(mut self, e: impl IntoElement) -> Self { self.over.push(e.into_any_element()); self }
     pub fn overlays(mut self, e: impl IntoIterator<Item = impl IntoElement>) -> Self { self.over.extend(e.into_iter().map(|e| e.into_any_element())); self }
 }
@@ -189,7 +193,7 @@ impl StatefulInteractiveElement for Toolbar {}
 impl RenderOnce for Toolbar {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         self.pop.relative().p(px(TOOLBAR_PAD))
-            .child(div().h(px(TOOLBAR_H - 2. * TOOLBAR_PAD)).flex().items_center().gap(px(TOOLBAR_GAP)).children(self.items))
+            .child(div().h(px(TOOLBAR_H - 2. * TOOLBAR_PAD)).flex().items_center().gap(px(self.gap)).children(self.items))
             .children(self.over)
     }
 }

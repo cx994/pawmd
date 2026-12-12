@@ -12,7 +12,7 @@ This page is an ordinary `.md` file in your documents folder. Any Markdown edito
 - Lists start with `-`, `*` or `1.`
   - Indent to nest them
 - [x] Tasks are a GFM extension
-- [ ] Try ticking this one
+- [x] Click this checkbox to toggle it, or type `- [ ] ` on a new line to add an open task
 
 > A quote starts with `>`.
 

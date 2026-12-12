@@ -467,25 +467,36 @@ impl Workspace {
         });
         let front_glass = { let pose = pose.clone(); canvas(|_, _, _| {}, move |b, _, window, _| glass(b.origin, &pose, window)).absolute().inset_0() };
         let menu_on = self.row_menu.as_ref().is_some_and(|r| r.id == id);
-        // The buttons come with hover only, not under a carried card.
-        let reveal = if menu_on { 1. } else { (o - m).clamp(0., 1.) };
+        let has_actions = self.batch.is_none() && !crate::design::touch();
+        let new_btn_id = SharedString::from(format!("page-fnew-{id}"));
+        let more_btn_id = SharedString::from(format!("page-fmore-{id}"));
+        let actions_focused = has_actions && (
+            crate::design::focus::showing(&ElementId::from(new_btn_id.clone()), window, cx)
+            || crate::design::focus::showing(&ElementId::from(more_btn_id.clone()), window, cx)
+        );
+        // The buttons come with hover or keyboard focus only, not under a carried card.
+        let reveal = if menu_on || actions_focused { 1. } else { (o - m).clamp(0., 1.) };
+        let actions_room = if has_actions { 72. * reveal } else { 0. };
         let (open_id, menu_id, new_id) = (id.clone(), id.clone(), id.clone());
         let hover_id = id.clone();
-        let label = div().absolute().left(px(16.)).right(px(14.)).bottom(px(14. - lift)).flex().items_end().gap(px(8.))
-            .child(div().flex_1().min_w_0().flex().flex_col()
+        let label = div().absolute().left(px(16.)).right(px(14.)).bottom(px(14. - lift))
+            .child(div().w_full().min_w_0().pr(px(actions_room)).flex().flex_col()
                 .child(div().text_size(px(15.)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text())
                     .overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(display_title(&e.title))))
                 .child(div().text_size(px(12.)).line_height(px(18.)).text_color(Theme::text_caption())
+                    .overflow_hidden().whitespace_nowrap().text_ellipsis()
                     .child(crate::localized_count!(count, "{} 项", "{} item", "{} items", count))))
             // touch: no hover to show them by (a long press is the folder's menu), and they would take the name's room
-            .when(self.batch.is_none() && !crate::design::touch(), |d| d
-                // Outline buttons floating on the tile, round.
-                .child(crate::design::Button::outline(SharedString::from(format!("page-fnew-{id}"))).sized(crate::design::ButtonSize::Tool).rounded_full().opacity(reveal)
-                    .tip(crate::settings::tr("新建文档", "New document"), None)
-                    .child(crate::design::icon("plus", 16., crate::design::color::muted_foreground()).with_transformation(Transformation::scale(size(0.7 + 0.3 * reveal, 0.7 + 0.3 * reveal))))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); let md = w.quick_markdown(Some(&new_id)); w.create_doc(md, Some(new_id.clone()), window, cx); })))
-                .child(self.card_more(e, format!("page-fmore-{id}"), cx).variant(crate::design::ButtonVariant::Outline).sized(crate::design::ButtonSize::Tool).rounded_full().opacity(reveal)));
+            .when(has_actions, |d| d.child(
+                div().absolute().right_0().bottom_0().flex().items_center().gap(px(8.))
+                    // Outline buttons floating on the tile, round.
+                    .child(crate::design::Button::outline(new_btn_id).sized(crate::design::ButtonSize::Tool).rounded_full().opacity(reveal)
+                        .tip(crate::settings::tr("新建文档", "New document"), None)
+                        .child(crate::design::icon("plus", 16., crate::design::color::muted_foreground()).with_transformation(Transformation::scale(size(0.7 + 0.3 * reveal, 0.7 + 0.3 * reveal))))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); let md = w.quick_markdown(Some(&new_id)); w.create_doc(md, Some(new_id.clone()), window, cx); })))
+                    .child(self.card_more(e, more_btn_id.to_string(), cx).variant(crate::design::ButtonVariant::Outline).sized(crate::design::ButtonSize::Tool).rounded_full().opacity(reveal)),
+            ));
         // 批量管理: checked like a document card, its box where a card's is (12 into the folder's body).
         let check = self.card_check(e).map(|c| div().absolute().left(px(12.)).top(px(TAB * h + 12. + lift)).child(c));
         div().id(SharedString::from(format!("page-folder-{id}"))).relative().w_full().min_w_0().h(px(h)).cursor_default()

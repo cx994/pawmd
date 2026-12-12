@@ -24,7 +24,7 @@ must be ones the English guides bring along too.
 The output is a library in the current format (store::FORMAT, read from
 crates/core/src/store.rs; FORMAT 6, docs/FORMAT.md): folders on disk, each
 document a file named after its title (store::file_name_for), links as paths
-relative to the file, and what the files cannot say in .quiet/meta/, as one
+relative to the file, and what the files cannot say in .pawmd/meta/, as one
 device's shards. That device is DEVICE: the app seeds the library as this
 computer's (`guides.rs`), so a new library opens with nothing to upgrade.
 """
@@ -39,9 +39,11 @@ assert len(args) == 1, __doc__
 out = Path(args[0]).resolve()
 NS = uuid.UUID("6f7c1e9a-9d0b-4a51-8c7e-2a1d3b4c5e6f")
 # The format the app writes; a new one needs its layout here first.
-FORMAT = int(re.search(r"^pub const FORMAT: u32 = (\d+);", (here.parents[1] / "crates/core/src/store.rs").read_text(), re.M).group(1))
+store_rs = (here.parents[1] / "crates/core/src/store.rs").read_text(encoding="utf-8")
+FORMAT = int(re.search(r"^pub const FORMAT: u32 = (\d+);", store_rs, re.M).group(1))
+INTERNAL = re.search(r'^pub const INTERNAL: &str = "([^"]+)";', store_rs, re.M).group(1)
 assert FORMAT == 6, f"store::FORMAT is {FORMAT}: teach build.py that layout (docs/FORMAT.md)"
-# The device folder in .quiet/meta/ the app renames to this computer's id (guides.rs).
+# The device folder in .pawmd/meta/ the app renames to this computer's id (guides.rs).
 DEVICE = "guides"
 # Folders in the guide library: key -> title, a folder on disk. The guides
 # name a folder with {{folder:key}}, so renaming one is done here.
@@ -80,7 +82,7 @@ ids = {k: guide_id(k) for k, _, _ in KEYS.values()}
 ids.update({k: guide_id(k) for k in FOLDERS})
 files = [p for p in sorted((here / "src" / ("zh" if zh else "")).iterdir()) if p.is_file() and not p.name.startswith(".")]
 ext = {KEYS[p.stem][0]: p.suffix for p in files}
-srcs = {KEYS[p.stem][0]: p.read_bytes() if p.suffix == ".sqlite" else p.read_text() for p in files}
+srcs = {KEYS[p.stem][0]: p.read_bytes() if p.suffix == ".sqlite" else p.read_text(encoding="utf-8") for p in files}
 def folder(m):
     assert m.group(1) in FOLDERS, f"unknown folder {m.group(1)}"
     return FOLDERS[m.group(1)]
@@ -170,7 +172,7 @@ def fill_notes(path):
 if out.exists() and any(out.iterdir()):
     sys.exit(f"{out} is not empty")
 out.mkdir(parents=True, exist_ok=True)
-(out / ".quiet").mkdir()
+(out / INTERNAL).mkdir()
 # id -> fields, as store's meta.rs writes them: `path` (a folder's ends in
 # `/`), `created` / `modified` in seconds, the place among siblings as a
 # fractional index in `order` (in a folder) or `root_order` (at the top).
@@ -182,9 +184,9 @@ for k, title in FOLDERS.items():
     items[ids[k]] = {"path": file_name(title) + "/", "created": now - 3600, "modified": now}
 for i, (k, parent, pinned) in enumerate(order):
     here_dir = paths[k].rpartition("/")[0]
-    if ext[k] == ".xml": (out / paths[k]).write_text(fill(srcs[k]))
+    if ext[k] == ".xml": (out / paths[k]).write_text(fill(srcs[k]), encoding="utf-8", newline="\n")
     elif ext[k] == ".sqlite": (out / paths[k]).write_bytes(srcs[k]); fill_notes(out / paths[k])
-    else: (out / paths[k]).write_text(srcs[k])
+    else: (out / paths[k]).write_text(srcs[k], encoding="utf-8", newline="\n")
     # Reading order is written out: TOP places the top level, and a folder's
     # pages are numbered in file order.
     t = now - 60 * i
@@ -211,20 +213,20 @@ shards = {}
 for id, f in items.items():
     # meta::shard_of: the low six bits of the SHA-1 of the id.
     shards.setdefault(hashlib.sha1(id.encode()).digest()[0] & 63, {})[id] = {k: [v, stamp] for k, v in f.items()}
-dev = out / ".quiet" / "meta" / DEVICE
+dev = out / INTERNAL / "meta" / DEVICE
 dev.mkdir(parents=True)
 # As serde_json's to_vec_pretty writes them (struct fields in order, maps
 # sorted), so the app's first clean-up finds nothing to write again.
 pretty = lambda v: json.dumps(v, ensure_ascii=False, indent=2)
-(dev / "device.json").write_text(pretty({"id": DEVICE, "name": "", "platform": ""}))
+(dev / "device.json").write_text(pretty({"id": DEVICE, "name": "", "platform": ""}), encoding="utf-8", newline="\n")
 for n, its in sorted(shards.items()):
-    (dev / f"{n:02x}.json").write_text(pretty({"v": 1, "items": {id: dict(sorted(f.items())) for id, f in sorted(its.items())}}))
+    (dev / f"{n:02x}.json").write_text(pretty({"v": 1, "items": {id: dict(sorted(f.items())) for id, f in sorted(its.items())}}), encoding="utf-8", newline="\n")
 # No id: the app gives each library its own when it seeds it.
-(out / ".quiet" / "format.json").write_text(pretty({"format": FORMAT}))
+(out / INTERNAL / "format.json").write_text(pretty({"format": FORMAT}), encoding="utf-8", newline="\n")
 if zh:
     # Images and covers come from the English library (see above).
     used = {m for x in srcs.values() if isinstance(x, str) for m in re.findall(r'(?:src|path)="assets/guides/([^"]+)"', x)}
-    missing = {m for m in used if not (here / "assets" / m).is_file()} | (covers - {c for p in (here / "src").glob("*.xml") for c in re.findall(r'cover="covers/([^"]+)"', p.read_text())})
+    missing = {m for m in used if not (here / "assets" / m).is_file()} | (covers - {c for p in (here / "src").glob("*.xml") for c in re.findall(r'cover="covers/([^"]+)"', p.read_text(encoding="utf-8"))})
     assert not missing, f"not in the English guides' assets: {missing}"
     print(out)
     sys.exit()

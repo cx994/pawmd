@@ -9,7 +9,7 @@ python3 tools/harness/run.py my.txt /path/to/lib /tmp/my-run              # Cust
 FDL_BIN=/other/quiet_md python3 tools/harness/run.py my.txt
 ```
 
-- Screenshots go to `<work_dir>/<name>.png`. An offscreen `shot` draws the transparent sidebar on the window background, as in fullscreen, without the desktop or system glass. Use `deskshot` to capture the actual glass. Comparing against an older binary with a black sidebar will show sidebar differences.
+- Screenshots go to `<work_dir>/<name>.png`. An offscreen `shot` draws the transparent sidebar on the window background, as in fullscreen, without the desktop or system glass. On Windows, `shot` and `burst` save GPU offscreen PNGs via `render_offscreen` (no `deskshot` or `FDL_WINDOW_CAPTURE`). Use `deskshot` to capture the actual glass. Comparing against an older binary with a black sidebar will show sidebar differences.
 - Logs go to `<work_dir>/log`. Run `grep -a bench log` for benchmark results.
 - `lib_clean/` contains a review document covering all block styles and several example images.
 - Run `swift winid.swift` to list on-screen quiet_md window IDs for system screenshots.

@@ -16,6 +16,13 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.8", &[
+        ("搜索结果显示文件夹路径，按 Esc 回到原处继续写", "Search results show folder paths. Press Esc to resume writing where you left off."),
+        ("窄窗口里，长路径自动折叠，选区工具栏更紧凑，宽设置项分行显示", "In narrow windows, long paths collapse, selection tools take less space and wide settings wrap."),
+        ("添加待办前可以核对或取消提醒时间，保存失败时保留输入", "Check or dismiss a detected reminder before adding a task. Your text stays if saving fails."),
+        ("便签自动切换单栏或双栏，菜单中的删除操作更醒目", "Sticky notes adapt to one or two columns. Delete actions stand out in menus."),
+        ("新版开始指南不再添加未完成的示例待办", "The new getting started guides leave your open tasks list clear."),
+    ]),
     ("0.2.7", &[
         ("全新多胶囊架构：支持同时创建多个独立便签胶囊（总览胶囊 + 任意多个独立便签胶囊），可跨屏独立停靠左/右边缘或自由悬浮，同边自动防重叠排布；桌面便签点「—」一键折叠为独立胶囊，浮层右上角 `+` 号或便签管理页随时新建/添加", "Multi-capsule architecture: run the Master overview capsule alongside any number of independent Note capsules docked to any screen edge or floating freely with automatic non-overlapping edge stacking; fold any desktop sticky card into its own capsule or create/add new ones from the `+` button and Stickies view"),
         ("极致紧凑胶囊形态：取消原有 208px 中间展开轨道，贴边态缩至 8×44px 极窄微胶囊（悬停平滑探出至 11×44px，不遮挡窗口滚动条），悬浮态精简为 148×28px 单行胶囊并彻底修复文本截断成 `…` 的问题；总览浮层整合「待办 / 便签 / 速记」三标签", "Compact capsule design: retired the 208px intermediate rail, slimmed edge tabs to 8×44px (peeking smoothly to 11×44px on hover without blocking scrollbars), refined floating pills to 148×28px with full title room (eliminating `…` truncation), and unified Todos / Stickies / Quick Note tabs in the Master flyout"),

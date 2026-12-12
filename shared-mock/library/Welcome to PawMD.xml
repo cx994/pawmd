@@ -1,0 +1,40 @@
+<title>Welcome to PawMD</title>
+<p>Your notes live on your computer. You don’t need an account. This guide is a note too, so you can edit it as you read.</p>
+<h1>Your first minute</h1>
+<ol><li><b>Write a note.</b> Press <code>⌘ N</code>, give the note a title, then press Enter to start writing. PawMD saves your changes when you pause.</li><li><b>Set a reminder.</b> Open <b>Todos &amp; Reminders</b> in the sidebar and type <code>tomorrow 9:00 send report</code>. Check the time and press Enter, or click <code>×</code> beside the time to keep just the text.</li><li><b>Find your note.</b> Press <code>⌘ J</code> and type part of the title to see matching notes.</li></ol>
+<p>Have a quick thought? Open <b>Sticky Notes</b> in the sidebar, type a title and press Enter to create a sticky.</p>
+<h1>Three ways to write</h1>
+<grid><column width-ratio="0.3333"><h3>Slash commands</h3><p>Type <code>/</code> on an empty line to insert a block. Keep typing to filter: try <code>/table</code> or <code>/code</code>.</p></column><column width-ratio="0.3333"><h3>Markdown</h3><p>Type <code># </code> for a heading or <code>- </code> for a list. Wrapping words in <code>**bold**</code> applies <b>bold</b> as you finish typing.</p></column><column width-ratio="0.3334"><h3>Keyboard shortcuts</h3><p>Use <code>⌘ B</code> for bold and <code>⌘ ⌥ 1</code> for a heading. Press <code>⌘ /</code> to see all shortcuts.</p></column></grid>
+<h1>Explore the guides</h1>
+<p>Read them in order, or jump straight to what you need. In the sidebar they are grouped in folders: Documents, Markdown files, Boards, Databases and Everyday use. Markdown files, Boards and Databases each hold a real file to try.</p>
+<table><colgroup><col width="300"/><col width="390"/></colgroup><thead><tr><th><p>Guide</p></th><th><p>What you will learn</p></th></tr></thead><tbody>
+<tr><td><p><cite type="doc" href="Documents/Writing： text, lists and callouts.xml" file-type="docx">Writing: text, lists and callouts</cite></p></td><td><p>Headings, text styles, colors, links, lists, tasks, quotes, callouts, reminders and buttons</p></td></tr>
+<tr><td><p><cite type="doc" href="Documents/Tables, columns, code and equations.xml" file-type="docx">Tables, columns, code and equations</cite></p></td><td><p>Tables and their captions, columns, code blocks, Mermaid diagrams and LaTeX equations</p></td></tr>
+<tr><td><p><cite type="doc" href="Documents/Images, files and covers.xml" file-type="docx">Images, files and covers</cite></p></td><td><p>Images, cropping, attachments, document icons and covers</p></td></tr>
+<tr><td><p><cite type="doc" href="Markdown files/Markdown in Quiet.xml" file-type="docx">Markdown in Quiet</cite></p></td><td><p>Markdown files edited where they are, sharing a vault with Obsidian, Markdown shortcuts, export and converting a document</p></td></tr>
+<tr><td><p><cite type="doc" href="Boards/Boards： diagrams and sketches.xml" file-type="docx">Boards: diagrams and sketches</cite></p></td><td><p>Shapes, connected arrows, sticky notes and sketches on a board</p></td></tr>
+<tr><td><p><cite type="doc" href="Databases/Databases： records, fields and filters.xml" file-type="docx">Databases: records, fields and filters</cite></p></td><td><p>Records with typed fields, filters, sorts and groups</p></td></tr>
+<tr><td><p><cite type="doc" href="Everyday use/Organize and find your notes.xml" file-type="docx">Organize and find your notes</cite></p></td><td><p>Folders, sorting, pins, backlinks, back and forward, search, reading mode, focused writing and trash</p></td></tr>
+<tr><td><p><cite type="doc" href="Everyday use/Import, export and back up.xml" file-type="docx">Import, export and back up</cite></p></td><td><p>Importing (from other apps too), exporting, printing, backups and moving your documents</p></td></tr>
+<tr><td><p><cite type="doc" href="Everyday use/Make it yours： themes and shortcuts.xml" file-type="docx">Make it yours: themes and shortcuts</cite></p></td><td><p>Themes, custom CSS, shortcuts, quick notes, Vim mode, software updates and interface language</p></td></tr>
+</tbody></table>
+<p>Click Import the latest guide in Settings › About at any time to add a fresh copy in a new folder without touching your notes.</p>
+<h1>A look around</h1>
+<img src=".assets/guides/home.jpg" caption="A folder: your documents at a glance" align="center"/>
+<ol><li><b>The sidebar</b> holds Todos &amp; Reminders, Sticky Notes, Tags, Pinned, your folders and Settings. Press <code>⌘ ⌥ B</code> to hide or show it.</li><li><b>The document</b> is the writing surface, with the page path and title at the top and More, Search and New controls on the right. Documents with headings also show an <b>outline</b> near the top left.</li></ol>
+<h1>Shortcuts worth remembering</h1>
+<table><colgroup><col width="210"/><col width="480"/></colgroup><tbody>
+<tr><td><p><code>⌘ N</code> / <code>⌘ J</code></p></td><td><p>Create a document / Search your documents</p></td></tr>
+<tr><td><p><code>/</code> / <code>⌘ F</code></p></td><td><p>Insert a block / Find in the current document</p></td></tr>
+<tr><td><p><code>⌘ B</code> / <code>⌘ I</code> / <code>⌘ U</code></p></td><td><p>Bold / Italic / Underline</p></td></tr>
+<tr><td><p><code>⌘ K</code> / <code>⌘ ⌥ W</code></p></td><td><p>Add or edit a link / Insert a date reminder</p></td></tr>
+<tr><td><p><code>Tab</code> / <code>⇧ Tab</code></p></td><td><p>Indent / Outdent</p></td></tr>
+<tr><td><p><code>⌘ Z</code> / <code>⌘ ⇧ Z</code></p></td><td><p>Undo / Redo</p></td></tr>
+<tr><td><p><code>⌘ [</code> / <code>⌘ ]</code></p></td><td><p>Back / Forward through the documents you opened</p></td></tr>
+<tr><td><p><code>⌘ ⌥ B</code> / <code>⌘ /</code></p></td><td><p>Toggle the sidebar / View shortcuts</p></td></tr>
+</tbody></table>
+<h1>Your notes belong to you</h1>
+<p>By default, your documents live in <code>~/Documents/PawMD Notes</code> (check or add folders in Settings › Library). Each document is a file named after its title; images and attachments stay in <code>.assets</code> and PawMD metadata in <code>.pawmd</code>. Copy or back up the whole folder whenever you like.</p>
+<blockquote><p>Writing and reading local notes do not require a network connection. Remote images can access the network when loaded; you can control automatic downloading in Settings › Network &amp; Privacy.</p></blockquote>
+<p>For backup and migration details, see <cite type="doc" href="Everyday use/Import, export and back up.xml" file-type="docx">Import, export and back up</cite>.</p>
+<hr/><p align="center">Ready to go further? Open <cite type="doc" href="Documents/Writing： text, lists and callouts.xml" file-type="docx">Writing: text, lists and callouts</cite>.</p>

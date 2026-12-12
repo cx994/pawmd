@@ -225,9 +225,8 @@ impl Workspace {
         let (overdue, today) = crate::todos_view::attention_count_for(self, cx);
         let attention = overdue + today;
         let index = self.sticky_index();
-        let in_sticky_doc = self.view == View::Doc && self.current.as_ref().is_some_and(|id| index.members.contains_key(id));
         let todos_active = self.view == View::Todos;
-        let stickies_active = self.view == View::Stickies || in_sticky_doc;
+        let stickies_active = stickies_nav_active(self.view, self.current.as_deref(), &index);
         let total = index.members.len();
         let desktop = crate::sticky_store::with_state(cx, |s| s.pinned.iter().filter(|p| index.members.contains_key(&p.doc_id)).count());
         drop(index);
@@ -924,7 +923,8 @@ impl Workspace {
                 .child(item("bm-copy", "copy", crate::settings::text("创建副本")).on_click(cx.listener(|w, _, window, cx| w.batch_copy(window, cx))))
                 .child(item("bm-move", "folder-input", crate::settings::text("移动到")).on_click(cx.listener(|w, _, window, cx| w.batch_move(window, cx))))
                 .child(item("bm-sticky", "sticky-note", crate::settings::tr("加入便签", "Add to Stickies")).on_click(cx.listener(|w, _, _, cx| w.collect_batch(cx))))
-                .child(item("bm-delete", "bin", crate::settings::text("删除")).on_click(cx.listener(|w, _, _, cx| w.ask_batch_delete(cx))));
+                .child(divider())
+                .child(item("bm-delete", "bin", crate::settings::text("删除")).destructive(true).on_click(cx.listener(|w, _, _, cx| w.ask_batch_delete(cx))));
             return vec![
                 deferred(anchored().anchor(m.corner).position(m.pos).snap_to_window_with_margin(px(8.)).child(menu.fit(crate::design::room(m.pos, m.corner))))
                     .with_priority(2)
@@ -1091,6 +1091,14 @@ impl Workspace {
     }
 }
 
+/// The sidebar's "便签" nav row takes full-row selection only for the Stickies view or a document
+/// inside a Stickies folder (which is hidden from the sidebar tree). Collected documents in other
+/// folders keep their tree row as the sole primary selection with the small sticky indicator.
+fn stickies_nav_active(view: View, current: Option<&str>, index: &fdl_core::stickies::StickyIndex) -> bool {
+    view == View::Stickies
+        || (view == View::Doc && current.is_some_and(|id| index.members.get(id) == Some(&crate::sticky_store::StickySource::Folder)))
+}
+
 /// The drawer closes once another document or page opens from it. `from`:
 /// what was shown when it opened (`None` while it is closed). True: it stays.
 pub(crate) fn drawer_stays<K: Clone + PartialEq>(from: &mut Option<K>, open: bool, current: &K) -> bool {
@@ -1102,7 +1110,22 @@ pub(crate) fn drawer_stays<K: Clone + PartialEq>(from: &mut Option<K>, open: boo
 
 #[cfg(test)]
 mod tests {
-    use super::drawer_stays;
+    use super::{drawer_stays, stickies_nav_active};
+    use crate::app::View;
+    use fdl_core::stickies::{StickyIndex, StickySource};
+
+    #[test]
+    fn stickies_nav_highlights_only_view_or_folder_docs() {
+        let mut index = StickyIndex::default();
+        index.members.insert("in-folder".into(), StickySource::Folder);
+        index.members.insert("collected".into(), StickySource::Collected);
+
+        assert!(stickies_nav_active(View::Stickies, None, &index));
+        assert!(stickies_nav_active(View::Doc, Some("in-folder"), &index));
+        assert!(!stickies_nav_active(View::Doc, Some("collected"), &index));
+        assert!(!stickies_nav_active(View::Doc, Some("plain"), &index));
+        assert!(!stickies_nav_active(View::Folder, Some("in-folder"), &index));
+    }
 
     #[test]
     fn the_drawer_closes_once_another_document_opens() {

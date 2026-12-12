@@ -1,6 +1,6 @@
 //! Scripted UI driver for development: `FDL_SCRIPT=steps.txt` replays input
 //! into the window and `shot <name>` saves PNGs of the window to `FDL_SHOTS`
-//! (default /tmp). One step per line:
+//! (default /tmp, or the temp directory on Windows). One step per line:
 //!   wait <ms> | key <keystroke> | type <text> | move x y | click x y |
 //!   dclick x y | rclick x y | drag x1 y1 x2 y2 | shot <name> | burst <name> n |
 //!   nav back | nav forward (a mouse's back / forward side button) |
@@ -409,10 +409,13 @@ pub fn start(window: &mut Window, cx: &mut App) {
             // `burst name n`: n captures ~8ms apart, to catch transient frames.
             if cmd == "burst" {
                 let (name, n) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "10"));
-                let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
+                let dir = shots_dir();
                 for i in 0..n.trim().parse().unwrap_or(10) {
-                    let path = format!("{dir}/{name}-{i:02}.png");
-                    let _ = handle.update(cx, |_, window, cx| capture(window, cx, &path));
+                    let path = dir.join(format!("{name}-{i:02}.png"));
+                    match handle.update(cx, |_, window, cx| capture(window, cx, &path)) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) | Err(e) => eprintln!("devtools: capture failed: {e}"),
+                    }
                     cx.background_executor().timer(Duration::from_millis(8)).await;
                 }
                 continue;
@@ -1186,7 +1189,7 @@ fn mouse_step(view: usize, cmd: &str, n: &[f32]) -> bool {
 
 fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
     match cmd {
-        "move" | "dragto" | "dragby" if BENCHING.load(std::sync::atomic::Ordering::Relaxed) => {
+        "move" | "dragto" | "dragby" if BENCHING.load(std::sync::atomic::Ordering::Relaxed) || cfg!(not(target_os = "macos")) => {
             let n = nums(rest);
             if n.len() >= 2 {
                 let (x, y) = match cmd {
@@ -1194,8 +1197,57 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
                     "dragto" => { *DRAG_AT.lock().unwrap() = (n[0], n[1]); (n[0], n[1]) }
                     _ => { let mut d = DRAG_AT.lock().unwrap(); d.0 += n[0]; d.1 += n[1]; *d }
                 };
+                if cmd == "move" { log_pointer(x, y, "move"); }
                 let pressed_button = (cmd != "move").then_some(MouseButton::Left);
-                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button, modifiers: Modifiers::default() }), cx);
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button, modifiers: held() }), cx);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        "click" | "dclick" | "down" | "up" | "drag" => {
+            let n = nums(rest);
+            let modifiers = held();
+            match cmd {
+                "click" if n.len() >= 2 => {
+                    let position = point(px(n[0]), px(n[1]));
+                    log_pointer(n[0], n[1], "click");
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false }), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }), cx);
+                }
+                "dclick" if n.len() >= 2 => {
+                    let position = point(px(n[0]), px(n[1]));
+                    log_pointer(n[0], n[1], "click");
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                    for click_count in [1, 2] {
+                        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count, first_mouse: false }), cx);
+                        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count }), cx);
+                    }
+                }
+                "down" if n.len() >= 2 => {
+                    *DRAG_AT.lock().unwrap() = (n[0], n[1]);
+                    let position = point(px(n[0]), px(n[1]));
+                    let click_count = n.get(2).map_or(1, |c| *c as usize);
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count, first_mouse: false }), cx);
+                }
+                "up" if n.len() >= 2 => {
+                    let position = point(px(n[0]), px(n[1]));
+                    let click_count = n.get(2).map_or(1, |c| *c as usize);
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count }), cx);
+                }
+                "drag" if n.len() >= 4 => {
+                    let start = point(px(n[0]), px(n[1]));
+                    let end = point(px(n[2]), px(n[3]));
+                    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: start, pressed_button: None, modifiers }), cx);
+                    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: start, modifiers, click_count: 1, first_mouse: false }), cx);
+                    for i in 1..=8 {
+                        let t = i as f32 / 8.;
+                        let position = point(px(n[0] + (n[2] - n[0]) * t), px(n[1] + (n[3] - n[1]) * t));
+                        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), modifiers }), cx);
+                    }
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: end, modifiers, click_count: 1 }), cx);
+                }
+                _ => {}
             }
         }
         // A finger: `tdown x y`, `tmove x y`, `tup x y`, raw touches through
@@ -1304,11 +1356,10 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
         "shake" => { crate::phone::SHAKEN.store(true, std::sync::atomic::Ordering::Relaxed); window.refresh(); }
         "statustap" => { crate::phone::TO_TOP.store(true, std::sync::atomic::Ordering::Relaxed); window.refresh(); }
         "shot" => {
-            let name = rest.trim().to_string();
-            let dir = std::env::var("FDL_SHOTS").unwrap_or_else(|_| "/tmp".into());
-            let path = format!("{dir}/{name}.png");
+            let name = rest.trim();
+            let path = shots_dir().join(format!("{name}.png"));
             match capture(window, cx, &path) {
-                Ok(()) => eprintln!("devtools: saved {path}"),
+                Ok(()) => eprintln!("devtools: saved {}", path.display()),
                 Err(e) => eprintln!("devtools: capture failed: {e}"),
             }
         }
@@ -1345,24 +1396,33 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
+fn shots_dir() -> std::path::PathBuf {
+    std::env::var_os("FDL_SHOTS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| {
+        if cfg!(target_os = "windows") { std::env::temp_dir() } else { std::path::PathBuf::from("/tmp") }
+    })
+}
+
 /// The window's content as tightly packed BGRA, rendered offscreen so it
 /// works even while the window doesn't (occluded, screen locked). Falls back
-/// to the window server's copy, which also has the system-drawn traffic lights.
+/// to the window server's copy on macOS, which also has the system-drawn traffic lights.
 fn frame(window: &mut Window, cx: &mut App) -> anyhow::Result<(usize, usize, Vec<u8>)> {
-    if std::env::var_os("FDL_WINDOW_CAPTURE").is_none()
-        && let Ok(image) = window.render_offscreen(cx)
-    {
-        let (w, h) = (image.width() as usize, image.height() as usize);
-        let mut px = image.into_raw();
-        // RGBA → BGRA, as the window server's capture has it.
-        for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); }
-        return Ok((w, h, px));
+    if std::env::var_os("FDL_WINDOW_CAPTURE").is_none() {
+        match window.render_offscreen(cx) {
+            Ok(image) => {
+                let (w, h) = (image.width() as usize, image.height() as usize);
+                let mut px = image.into_raw();
+                // RGBA → BGRA, as the window server's capture has it.
+                for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); }
+                return Ok((w, h, px));
+            }
+            Err(e) => { if !cfg!(target_os = "macos") { return Err(e); } }
+        }
     }
     grab(window)
 }
 
-#[cfg(target_os = "macos")]
-fn capture(window: &mut Window, cx: &mut App, path: &str) -> anyhow::Result<()> {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn capture(window: &mut Window, cx: &mut App, path: &std::path::Path) -> anyhow::Result<()> {
     let (w, h, mut px) = frame(window, cx)?;
     // The offscreen frame has no system glass or desktop behind the clear
     // sidebar: lay it on the window colour full screen uses, not on black.
@@ -1374,6 +1434,9 @@ fn capture(window: &mut Window, cx: &mut App, path: &str) -> anyhow::Result<()> 
         let rest = 1. - p[3] as f32 / 255.;
         for i in 0..3 { p[i] = (p[i] as f32 + bg[i] * rest).round().min(255.) as u8; }
         p[3] = 255;
+    }
+    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
     }
     image::save_buffer(path, &px, w as u32, h as u32, image::ColorType::Rgba8)?;
     Ok(())
@@ -1496,18 +1559,18 @@ fn start_recording(handle: AnyWindowHandle, path: &str, cx: &mut AsyncApp) -> st
 // when it reads this line in the console, status bar and keyboard included; the
 // pause gives it the time to.
 #[cfg(target_os = "ios")]
-fn capture(_: &mut Window, _: &mut App, path: &str) -> anyhow::Result<()> {
-    eprintln!("devtools: shot {path}");
+fn capture(_: &mut Window, _: &mut App, path: &std::path::Path) -> anyhow::Result<()> {
+    eprintln!("devtools: shot {}", path.display());
     std::thread::sleep(Duration::from_millis(1200));
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn capture(_: &mut Window, _: &mut App, _: &str) -> anyhow::Result<()> {
-    anyhow::bail!("capture is only implemented on macOS")
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+fn capture(_: &mut Window, _: &mut App, _: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("capture is only implemented on macOS and Windows")
 }
 
 #[cfg(not(target_os = "macos"))]
 fn grab(_: &Window) -> anyhow::Result<(usize, usize, Vec<u8>)> {
-    anyhow::bail!("capture is only implemented on macOS")
+    anyhow::bail!("window-server capture is only implemented on macOS")
 }

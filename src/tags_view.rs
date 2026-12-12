@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui::*;
 use crate::ui::TipExt;
 use fdl_core::tags;
-use crate::{app::{View, Workspace}, design::{self, Badge, Button, ButtonSize, Field, FieldSize, MenuItem, Popover, color}, input::{TextField, TextFieldEvent}, settings::tr};
+use crate::{app::{View, Workspace}, design::{self, Badge, Button, ButtonSize, Field, FieldSize, MenuItem, Popover, Segment, Segmented, color}, input::{TextField, TextFieldEvent}, settings::tr};
 
 const PAGE: usize = 100;
 const NEUTRAL: usize = 9;
@@ -108,8 +108,8 @@ impl Workspace {
     pub(crate) fn tag_filter(&self, page: TagFilterPage, cx: &mut Context<Self>) -> AnyElement {
         let filter = page.get(self);
         let index = self.tag_index();
-        let mut control = div().relative();
-        let mut bar = div().flex().items_center().gap(px(6.));
+        let mut control = div().relative().flex_none().max_w_full();
+        let mut bar = div().flex().flex_wrap().items_center().gap(px(6.));
         // The outside-press handler runs in capture; use the rendered state for the toggle.
         let open = filter.open;
         let toggle = move |w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
@@ -185,12 +185,18 @@ impl Workspace {
             Button::outline(id).sized(ButtonSize::Sm).label(label).selected(on)
                 .on_click(cx.listener(move |w, _, _, cx| { flip(&mut w.tags); w.tags.limit = PAGE; cx.notify(); }))
         };
+        let match_mode = Segmented::new().named("tag-match-mode")
+            .child(Segment::new("tag-and", tr("匹配全部标签", "Match all tags")).flex_none()
+                .selected(!self.tags.any)
+                .on_click(cx.listener(|w, _, _, cx| { w.tags.any = false; w.tags.limit = PAGE; cx.notify(); })))
+            .child(Segment::new("tag-or", tr("匹配任一标签", "Match any tag")).flex_none()
+                .selected(self.tags.any)
+                .on_click(cx.listener(|w, _, _, cx| { w.tags.any = true; w.tags.limit = PAGE; cx.notify(); })));
         let filters = div().px(px(24.)).pb(px(10.)).flex().flex_col().gap(px(8.))
             .child(div().flex().flex_wrap().items_center().gap(px(6.))
                 .child(Field::new("tag-keywords").sized(FieldSize::Sm).w(px(220.)).focused(self.tags.keywords.read(cx).is_focused(window))
                     .child(self.tags.keywords.clone()))
-                .child(control("tag-and", tr("匹配全部标签", "Match all tags"), !self.tags.any, |s| s.any = false, cx))
-                .child(control("tag-or", tr("匹配任一标签", "Match any tag"), self.tags.any, |s| s.any = true, cx))
+                .child(match_mode)
                 .child(control("tag-stickies", tr("只看便签", "Stickies only"), self.tags.stickies, |s| s.stickies = !s.stickies, cx))
                 .child(control("tag-todos", tr("只看含待办", "With to-dos only"), self.tags.todos, |s| s.todos = !s.todos, cx)))
             .child(chips);

@@ -54,8 +54,8 @@
 <ol><li>准备材料<ol><li>15 克咖啡粉，中细研磨</li><li>250 毫升热水</li></ol></li><li>先注入 30 毫升水，等待 30 秒</li><li>剩下的水分三次注入</li></ol>
 <p>点击编号，可以继续之前的编号、开始新列表，或者设置起始值。</p><ol><li seq="5">移开滤杯，轻轻摇晃咖啡</li><li>倒入温热的杯子</li></ol>
 <h2>折叠列表</h2><p>带有子级的列表项会显示折叠三角形。试试这一个：</p><ul><li folded="true">参考笔记<ul><li>研磨粗细会影响萃取时间</li><li>比较不同咖啡豆时，用同一套参数</li></ul></li></ul>
-<h1>任务</h1><p>输入 <code>[] </code> 或按 <code>⌘ ⌥ T</code>。点击复选框，或者在光标位于任务中时按 <code>⌘ Enter</code>，即可切换完成状态。</p>
-<checkbox done="true">确定发布日期</checkbox><checkbox done="true">完成设计评审</checkbox><checkbox done="false">准备发布<checkbox done="true">撰写更新说明</checkbox><checkbox done="false">截取界面截图</checkbox><checkbox done="false">审校英文文案</checkbox></checkbox><checkbox done="false">同步最新进展</checkbox>
+<h1>任务</h1><p>输入 <code>[] </code> 或按 <code>⌘ ⌥ T</code>。点击复选框，或者在光标位于任务中时按 <code>⌘ Enter</code>，即可切换完成状态。下面的示例都先标为已完成，避免占满你的<b>待办与提醒</b>——点任意一项即可试着切换，或者另起一行输入 <code>[] </code> 新建一条待办。</p>
+<checkbox done="true">确定发布日期</checkbox><checkbox done="true">完成设计评审</checkbox><checkbox done="true">准备发布<checkbox done="true">撰写更新说明</checkbox><checkbox done="true">截取界面截图</checkbox><checkbox done="true">审校英文文案</checkbox></checkbox><checkbox done="true">同步最新进展</checkbox>
 <p>任务可以嵌套、设置颜色和移动，也可以放在表格或高亮块里。</p>
 <h1>引用</h1><p>输入 <code>&gt; </code> 或按 <code>⌘ ⇧ &gt;</code> 创建引用。引用里可以包含多个段落和列表。</p>
 <blockquote><p><b>评审会记录</b></p><ul><li>先保证稳定性，再增加新功能。</li><li>每周五回顾本周的改动。</li></ul></blockquote>
@@ -67,12 +67,12 @@
 <callout emoji="🗒️" background-color="light-gray"><p>不带边框的低调样式，适合放补充说明。</p></callout>
 <p>鼠标悬停在高亮块上，用调色板按钮可以修改文字、边框和填充颜色。点击图标可以换一个表情。</p>
 <h1>分隔线</h1><p>输入 <code>---</code> 或按 <code>⌘ ⌥ S</code>。分隔线是点线、实线还是虚线，由文档主题决定。</p><hr/>
-<h1>互动块</h1><h2>日期提醒</h2><p>从斜杠菜单插入日期提醒，或按 <code>⌘ ⌥ W</code>。比如，可以把评审安排在 {{reminder:2026-11-09 10:00}}，并把年底截止日期设为 {{reminder-day:2026-12-31}}。</p>
+<h1>互动块</h1><h2>日期提醒</h2><p>从斜杠菜单插入日期提醒，或按 <code>⌘ ⌥ W</code>。在 Markdown 笔记里也可以直接写成带时间的 <code>(@2026-11-09 10:00)</code> 或全天日期 <code>(@2026-12-31)</code>。这篇指南没有放真实的提醒标签，避免弹出多余的到期提醒——可以另起一行按 <code>⌘ ⌥ W</code> 亲自插入一个试试。</p>
 <ul><li>点击日期即可修改。可以加上具体时间，也可以设为全天。</li><li>可以选择在事件发生时提醒，也可以提前提醒。全天提醒在上午 9:00 发出。</li><li>一周内即将到来的日期显示为橙色，已过期的显示为红色，更晚的显示为蓝色。</li></ul>
-<callout emoji="🔔" background-color="light-yellow" border-color="yellow"><p>Quiet 需要保持运行才能发送提醒通知。退出应用后，提醒会暂停，直到再次打开应用。</p></callout>
-<h2>倒计时</h2><p>插入倒计时后，点击铅笔按钮设置时长或日期，用调色板修改颜色。下面这个示例倒数到元旦：</p>
-{{countdown:2027-01-01 00:00}}
-<p>还可以开启倒计时结束时的应用内提醒。</p>
+<callout emoji="🔔" background-color="light-yellow" border-color="yellow"><p>PawMD 需要保持运行才能发送提醒通知。退出应用后，提醒会暂停，直到再次打开应用。</p></callout>
+<h2>倒计时</h2><p>在空行输入 <code>/倒计时</code> 插入倒计时块，点击铅笔按钮即可设置时长或目标日期，用调色板切换颜色。下面这个示例默认未启动且关闭了提醒，不会自动弹窗——点击它的铅笔图标就可以亲自试试设置倒计时：</p>
+<countdown duration="0" start-time="0" notify="false" color="#4E83FD" timing="duration"/>
+<p>需要结束提示时，可以在它的设置里开启倒计时结束提醒。</p>
 <h2>按钮</h2><p>按钮可以打开一个网址，或者为当前文档创建副本。在会议记录或日记这类可重复使用的模板里，创建副本按钮特别好用。</p>
 <p>{{button:OpenLink|https://www.apple.com/macos/|了解 macOS|light-blue}} {{button:DuplicatePage||为这篇指南创建副本|light-green}}</p><p>鼠标悬停在按钮上并点击编辑，可以修改它的文字、颜色和动作。</p>
 <callout emoji="⌨️" background-color="light-gray"><p>打字时用 Markdown 写法（<code>## </code>、<code>- </code>、<code>**粗体**</code> 等）也能排版，中文输入法打出的全角符号同样有效。完整的对照表见 {{doc:markdown}}。</p></callout>
