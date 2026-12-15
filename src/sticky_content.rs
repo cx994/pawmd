@@ -136,8 +136,16 @@ fn flatten_slice(pins: &FxHashMap<BlockId, String>, blocks: &[Block], depth: usi
                     });
                 }
             }
-            BlockKind::Divider => {
+            BlockKind::Divider | BlockKind::SlideBreak => {
                 out.push(CardRow { depth, pin, kind: CardRowKind::Divider, text: RichText::default() });
+            }
+            BlockKind::HtmlEmbed(h) => {
+                out.push(CardRow {
+                    depth,
+                    pin,
+                    kind: CardRowKind::Placeholder { icon: "braces", label: h.display_label() },
+                    text: RichText::default(),
+                });
             }
             BlockKind::Image { caption, .. } => {
                 let label = caption.as_deref().filter(|s| !s.trim().is_empty())

@@ -2609,6 +2609,8 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "颜色" => "Color",
         "在下方添加" => "Add below",
         "分隔线" => "Divider",
+        "演示分页线" => "Slide break",
+        "嵌入 HTML" => "Embed HTML",
         "团队协作" => "Collaboration",
         "小应用" => "Widgets",
         "按钮" => "Button",

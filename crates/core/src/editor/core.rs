@@ -768,6 +768,7 @@ impl Core {
             doc.for_each_block(|b| {
                 match &b.kind {
                     BlockKind::Image { src, .. } | BlockKind::File(FileBlock { src, .. }) => out.push(src.clone()),
+                    BlockKind::HtmlEmbed(h) if !h.src.is_empty() => out.push(h.src.clone()),
                     BlockKind::DataTable(t) => out.push(t.src.clone()),
                     _ => {}
                 }
@@ -958,8 +959,54 @@ impl Core {
         }
     }
 
-    /// Drop empty containers left behind after deletions/moves.
+    /// Drop empty containers left behind after deletions/moves and keep
+    /// `BlockKind::SlideBreak` strictly at the document's top level.
     fn normalize(&mut self) {
+        fn extract_nested_slide_breaks(b: &mut Block, out: &mut Vec<Block>) {
+            let mut i = 0;
+            while i < b.children.len() {
+                if matches!(b.children[i].kind, BlockKind::SlideBreak) {
+                    let mut sb = b.children.remove(i);
+                    sb.children.clear();
+                    out.push(sb);
+                } else {
+                    extract_nested_slide_breaks(&mut b.children[i], out);
+                    i += 1;
+                }
+            }
+            if let BlockKind::Table(t) = &mut b.kind {
+                for row in &mut t.rows {
+                    for cell in row {
+                        let mut j = 0;
+                        while j < cell.blocks.len() {
+                            if matches!(cell.blocks[j].kind, BlockKind::SlideBreak) {
+                                let mut sb = cell.blocks.remove(j);
+                                sb.children.clear();
+                                out.push(sb);
+                            } else {
+                                extract_nested_slide_breaks(&mut cell.blocks[j], out);
+                                j += 1;
+                            }
+                        }
+                        if cell.blocks.is_empty() && !cell.is_covered() {
+                            cell.blocks.push(Block::text(""));
+                        }
+                    }
+                }
+            }
+        }
+        let mut idx = 0;
+        while idx < self.doc.blocks.len() {
+            let mut hoisted = vec![];
+            extract_nested_slide_breaks(&mut self.doc.blocks[idx], &mut hoisted);
+            if !hoisted.is_empty() {
+                let n = hoisted.len();
+                self.doc.blocks.splice(idx + 1..idx + 1, hoisted);
+                idx += 1 + n;
+            } else {
+                idx += 1;
+            }
+        }
         fn walk(list: &mut Vec<Block>, in_cell: bool) {
             for b in list.iter_mut() {
                 walk(&mut b.children, false);
@@ -1336,6 +1383,15 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id) { b.kind = BlockKind::DataTable(t); }
+        true
+    }
+
+    /// 嵌入 HTML: updates the embed's source, selector, label or height through Core.
+    pub fn set_html_embed(&mut self, id: BlockId, h: crate::model::HtmlEmbed) -> bool {
+        if !matches!(self.kind_of(id), Some(BlockKind::HtmlEmbed(old)) if *old != h) { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id) { b.kind = BlockKind::HtmlEmbed(h); }
         true
     }
 
@@ -1813,7 +1869,7 @@ impl Core {
         let Some(prev) = block_at(&self.doc.blocks, &prev_path) else { return false };
         let can_parent = prev.kind.nests();
         let me = block_at(&self.doc.blocks, &p).unwrap();
-        can_parent && !matches!(me.kind, BlockKind::Column { .. }) && nest_depth(&p) < MAX_NEST_DEPTH
+        can_parent && !matches!(me.kind, BlockKind::Column { .. } | BlockKind::SlideBreak) && nest_depth(&p) < MAX_NEST_DEPTH
     }
 
     /// Whether Shift+Tab would lift `id` out of its parent.
@@ -1843,7 +1899,7 @@ impl Core {
                 | BlockKind::Todo { .. }
         );
         let me = block_at(&self.doc.blocks, &p).unwrap();
-        if !can_parent || matches!(me.kind, BlockKind::Column { .. }) || nest_depth(&p) >= MAX_NEST_DEPTH {
+        if !can_parent || matches!(me.kind, BlockKind::Column { .. } | BlockKind::SlideBreak) || nest_depth(&p) >= MAX_NEST_DEPTH {
             return false;
         }
         let b = self.remove_subtree(id).unwrap();
@@ -2034,6 +2090,7 @@ impl Core {
             .iter()
             .copied()
             .filter(|id| !self.parent_of(*id).is_some_and(|p| std::mem::discriminant(&p.kind) == disc))
+            .filter(|id| !self.kind_of(*id).is_some_and(|k| matches!(k, BlockKind::SlideBreak)))
             .filter(|id| !(disc == std::mem::discriminant(&BlockKind::Quote) && self.kind_of(*id).is_some_and(|k| matches!(k, BlockKind::Quote | BlockKind::Table(_)))))
             .collect();
         let mut groups: Vec<Vec<BlockId>> = vec![];
@@ -2094,6 +2151,9 @@ impl Core {
         }
         match kind {
             BlockKind::Quote | BlockKind::Callout { .. } => {
+                if self.kind_of(id).is_some_and(|k| matches!(k, BlockKind::SlideBreak)) {
+                    return;
+                }
                 // Already inside such a container? Then nothing to do.
                 if self.parent_of(id).is_some_and(|p| std::mem::discriminant(&p.kind) == std::mem::discriminant(&kind)) {
                     return;
@@ -2330,11 +2390,20 @@ impl Core {
     }
 
     /// Insert a new block after the caret block (or replace it when it's an
-    /// empty paragraph), returning its id.
+    /// empty paragraph), returning its id. `BlockKind::SlideBreak` always stays
+    /// at the document's top level so Markdown export never silently drops it.
     pub fn insert_block(&mut self, b: Block) -> BlockId {
         self.checkpoint(EditKind::Other);
         let id = b.id;
         let at = self.sel.head.block;
+        if matches!(b.kind, BlockKind::SlideBreak) && at != TITLE
+            && let Some(p) = self.path(at)
+            && p.len() > 1
+        {
+            let top_i = seg_index(p[0]);
+            self.doc.blocks.insert((top_i + 1).min(self.doc.blocks.len()), b);
+            return id;
+        }
         let replace = at != TITLE
             && self.block(at).is_some_and(|x| matches!(x.kind, BlockKind::Text) && x.text.is_empty() && x.children.is_empty());
         if replace {
@@ -2386,15 +2455,20 @@ impl Core {
     }
 
     /// Move block `id` before/after `target` (drag and drop).
-    pub fn move_block(&mut self, id: BlockId, target: BlockId, after: bool) {
+    pub fn move_block(&mut self, id: BlockId, mut target: BlockId, after: bool) {
         if id == target {
             return;
         }
         // Can't drop a block inside itself.
-        if let (Some(p), Some(t)) = (self.path(id), self.path(target))
-            && t.starts_with(&p)
-        {
-            return;
+        if let (Some(p), Some(t)) = (self.path(id), self.path(target)) {
+            if t.starts_with(&p) {
+                return;
+            }
+            if matches!(self.kind_of(id), Some(BlockKind::SlideBreak)) && t.len() > 1 {
+                let top_id = self.doc.blocks[seg_index(t[0])].id;
+                if top_id == id { return; }
+                target = top_id;
+            }
         }
         self.checkpoint(EditKind::Other);
         let Some(b) = self.remove_subtree(id) else { return };
@@ -2405,13 +2479,26 @@ impl Core {
 
     /// Drag and drop: move `ids` (top-most blocks, document order) next to
     /// `target` or in as its first children. False when nothing would change.
-    pub fn move_blocks(&mut self, ids: &[BlockId], target: BlockId, place: DropPlace) -> bool {
+    pub fn move_blocks(&mut self, ids: &[BlockId], mut target: BlockId, place: DropPlace) -> bool {
         let Some(tp) = self.path(target) else { return false };
         if ids.iter().any(|id| self.path(*id).is_none_or(|p| tp.starts_with(&p))) {
             return false;
         }
         if place == DropPlace::FirstChild && !self.holds_dropped(target) {
             return false;
+        }
+        let has_slide_break = ids.iter().any(|id| matches!(self.kind_of(*id), Some(BlockKind::SlideBreak)));
+        if has_slide_break {
+            if place == DropPlace::FirstChild {
+                return false;
+            }
+            if tp.len() > 1 {
+                let top_id = self.doc.blocks[seg_index(tp[0])].id;
+                if ids.contains(&top_id) {
+                    return false;
+                }
+                target = top_id;
+            }
         }
         let before = self.doc.blocks.clone();
         let blocks: Vec<Block> = ids.iter().filter_map(|id| self.remove_subtree(*id)).collect();
@@ -3655,6 +3742,7 @@ impl Core {
         }
         self.normalize();
         self.sel = Selection::caret(caret);
+        self.fix_selection();
     }
 
     /// Put the caret at the end of the last text unit inside block `id`

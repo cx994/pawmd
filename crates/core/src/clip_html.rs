@@ -87,6 +87,8 @@ fn block(b: &Block, dir: &Path, out: &mut String) {
             return;
         }
         BlockKind::Divider => out.push_str("<hr>"),
+        BlockKind::SlideBreak => out.push_str("<hr data-paw-slide=\"1\">"),
+        BlockKind::HtmlEmbed(h) => { let _ = write!(out, "<p>{}</p>", esc(&h.display_label())); }
         BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => return write_blocks(std::slice::from_ref(b), dir, out),
         BlockKind::Image { src, width, caption, .. } => {
             let Some(url) = image_url(src, dir) else { return };

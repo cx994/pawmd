@@ -55,6 +55,8 @@ pub enum EditorEvent {
     LibraryChanged,
     /// A note edited in a 数据库's record panel was saved: its row follows.
     NoteSaved(Box<crate::table::NoteSaved>),
+    /// Start fullscreen slide presentation at the given 0-based slide index.
+    StartPresentation(usize),
 }
 
 /// A child page shown by 子页面列表 blocks.
@@ -356,6 +358,7 @@ pub struct Editor {
     pub(super) btn: super::button::BtnUi,
     pub(super) rm: super::reminder::RmUi,
     pub(super) file: super::file::FileUi,
+    pub(super) html_embed: super::html_embed::HtmlEmbedUi,
     /// Numbers of auto-numbered headings, refreshed each frame.
     pub(super) heading_orders: rustc_hash::FxHashMap<BlockId, String>,
     /// (rows, cols) under the pointer in the "+" panel's table / column size picker.
@@ -612,6 +615,7 @@ impl Editor {
             lang_btns: Rc::default(),
             img: super::image::ImageUi::new(window.window_handle(), cx),
             file: super::file::FileUi::new(),
+            html_embed: super::html_embed::HtmlEmbedUi::new(),
             heading_orders: Default::default(),
             size_pick: (0, 0),
             modified,
@@ -1202,6 +1206,15 @@ impl Editor {
                 let nid = self.core.insert_block(Block::new(k, RichText::default()));
                 let p = self.core.ensure_paragraph_after(nid);
                 self.core.sel = Selection::caret(Pos::new(p, 0));
+            }
+            SlashKind::SlideBreak => {
+                let nid = self.core.insert_block(Block::new(BlockKind::SlideBreak, RichText::default()));
+                let p = self.core.ensure_paragraph_after(nid);
+                self.core.sel = Selection::caret(Pos::new(p, 0));
+            }
+            SlashKind::HtmlEmbed => {
+                self.open_insert_html_modal(window, cx);
+                return;
             }
             SlashKind::Countdown => {
                 let nid = self.core.insert_block(Block::new(BlockKind::Countdown(Default::default()), RichText::default()));
@@ -2146,6 +2159,14 @@ impl Editor {
     }
 
     fn on_escape(&mut self, _: &k::Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.html_embed.has_modal() {
+            self.close_html_modals(window, cx);
+            return;
+        }
+        if self.has_active_html_embed() {
+            self.deactivate_html_embed(window, cx);
+            return;
+        }
         if self.menu_holds_keys() && self.focus.is_focused(window) {
             self.menu = None;
             return cx.notify();
@@ -2596,6 +2617,20 @@ impl Editor {
         }
     }
 
+    fn on_insert_slide_break(&mut self, _: &k::InsertSlideBreak, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.core.clear_block_sel();
+            self.run_slash(SlashKind::SlideBreak, window, cx);
+        }
+    }
+
+    fn on_insert_html_embed(&mut self, _: &k::InsertHtmlEmbed, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.core.clear_block_sel();
+            self.run_slash(SlashKind::HtmlEmbed, window, cx);
+        }
+    }
+
     fn on_insert_table(&mut self, _: &k::InsertTable, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard(window, cx) {
             self.core.clear_block_sel();
@@ -2699,7 +2734,13 @@ impl Editor {
             .on_action(guard(cx, Self::on_toggle_todo))
             .on_action(guard(cx, Self::on_tab))
             .on_action(guard(cx, Self::on_shift_tab))
-            .on_action(guard(cx, Self::on_escape))
+            .on_action(cx.listener(|e, a: &k::Escape, w, cx| {
+                if e.html_embed.has_modal() || e.has_active_html_embed() || (e.cd.dialog.is_none() && !e.tables_focused(w, cx)) {
+                    e.on_escape(a, w, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(guard(cx, Self::on_select_all))
             .on_action(guard(cx, Self::on_copy))
             .on_action(guard(cx, Self::on_copy_markdown))
@@ -2735,6 +2776,8 @@ impl Editor {
             .on_action(guard(cx, Self::on_turn_code))
             .on_action(guard(cx, Self::on_turn_quote))
             .on_action(guard(cx, Self::on_insert_divider))
+            .on_action(guard(cx, Self::on_insert_slide_break))
+            .on_action(guard(cx, Self::on_insert_html_embed))
             .on_action(guard(cx, Self::on_insert_table))
             .on_action(guard(cx, Self::on_align_left))
             .on_action(guard(cx, Self::on_align_center))
@@ -2789,6 +2832,9 @@ impl Editor {
     }
 
     pub fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_html_embed() {
+            self.deactivate_html_embed(window, cx);
+        }
         window.focus(&self.focus, cx);
         self.tag_pick = None;
         self.tag_click = None;
@@ -3543,7 +3589,7 @@ fn guard<A: Action, F: Fn(&mut Editor, &A, &mut Window, &mut Context<Editor>) + 
     f: F,
 ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
     cx.listener(move |e, a: &A, w, cx| {
-        if e.cd.dialog.is_none() && !e.tables_focused(w, cx) {
+        if e.cd.dialog.is_none() && !e.html_embed.has_modal() && !e.tables_focused(w, cx) {
             f(e, a, w, cx)
         } else {
             cx.propagate()

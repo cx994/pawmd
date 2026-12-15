@@ -1038,6 +1038,194 @@ pub fn export_path_in(root: &std::path::Path, src: &str) -> Option<PathBuf> {
 }
 
 pub const EXPORT_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+/// Maximum byte size allowed for an embedded HTML attachment (import & runtime read).
+pub const HTML_EMBED_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Whether a filename or path has an `.html` or `.htm` extension (case-insensitive)
+/// and is not a hidden dotfile or malformed name.
+pub fn is_html_extension(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.ends_with(' ') || name.contains(':') {
+        return false;
+    }
+    if is_windows_reserved_name(name) {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+/// Sanitize a user-supplied filename for storing an `.html`/`.htm` attachment.
+pub fn sanitize_html_filename(name_hint: &str) -> String {
+    let base = name_hint.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut clean: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    if clean.is_empty() {
+        clean = "snippet.html".to_string();
+    }
+    let lower = clean.to_ascii_lowercase();
+    if !lower.ends_with(".html") && !lower.ends_with(".htm") {
+        clean.push_str(".html");
+    }
+    if is_windows_reserved_name(&clean) {
+        clean.insert_str(0, "embed_");
+    }
+    clean
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = path.fs_symlink_metadata() else { return true };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lexically validate and resolve an `HtmlEmbed::src` strictly inside the active
+/// library's managed `.assets` (or legacy `assets`) directory.
+/// Rejects external paths, traversal, URI schemes, UNC/device paths, non-HTML
+/// extensions, and symlinks/reparse points — performing ZERO I/O on untrusted
+/// paths that fail lexical validation.
+pub fn html_embed_path(src: &str) -> Option<PathBuf> {
+    html_embed_path_in(&Store::active_dir(), src)
+}
+
+pub fn html_embed_path_in(root: &Path, src: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let raw = src.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    // Reject URI schemes, UNC (`\\server\share`, `//server/share`), and Windows device paths (`\\?\`, `\\.\`).
+    if raw.contains("://")
+        || raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || raw.starts_with("data:")
+        || raw.starts_with("file:")
+        || raw.starts_with("javascript:")
+    {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    // Reject drive-relative paths like `C:foo.html` (missing separator after colon).
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive && !matches!(bytes.get(2), Some(b'/' | b'\\')) {
+        return None;
+    }
+    // Reject any `:` beyond an initial drive prefix (blocks schemes and NTFS Alternate Data Streams).
+    if raw[if has_drive { 2 } else { 0 }..].contains(':') {
+        return None;
+    }
+    // Reject any `..` traversal segment lexically before joining or touching disk.
+    for seg in raw.split(['/', '\\']) {
+        if seg == ".." {
+            return None;
+        }
+    }
+
+    let plain_root: PathBuf = {
+        #[cfg(windows)]
+        {
+            match root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+                Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+                _ => root.to_path_buf(),
+            }
+        }
+        #[cfg(not(windows))]
+        { root.to_path_buf() }
+    };
+    let root_lex = crate::paths::lexical(&plain_root);
+    let assets_lex = crate::paths::lexical(&Store::assets_in(&plain_root));
+    let cand_lex = if crate::paths::is_absolute_anywhere(raw) {
+        let p = Path::new(raw);
+        if !p.fs_is_absolute() {
+            return None;
+        }
+        crate::paths::lexical(p)
+    } else {
+        crate::paths::resolve(raw, &root_lex)
+    };
+
+    // Lexical containment check: `cand_lex` MUST sit strictly inside `assets_lex` (zero disk I/O).
+    let assets_parts: Vec<Component<'_>> = assets_lex.components().collect();
+    let cand_parts: Vec<Component<'_>> = cand_lex.components().collect();
+    if cand_parts.len() <= assets_parts.len() {
+        return None;
+    }
+    let same_comp = |a: &Component<'_>, b: &Component<'_>| match (a, b) {
+        (Component::Prefix(x), Component::Prefix(y)) => x.as_os_str().eq_ignore_ascii_case(y.as_os_str()),
+        #[cfg(windows)]
+        (Component::Normal(x), Component::Normal(y)) => x.eq_ignore_ascii_case(y),
+        _ => a == b,
+    };
+    if !assets_parts.iter().zip(&cand_parts).all(|(a, b)| same_comp(a, b)) {
+        return None;
+    }
+    let rel_parts = &cand_parts[assets_parts.len()..];
+    let mut rel_names: Vec<String> = Vec::with_capacity(rel_parts.len());
+    for (idx, c) in rel_parts.iter().enumerate() {
+        let Component::Normal(os) = c else { return None };
+        let s = os.to_str()?;
+        if s.is_empty() || s.starts_with('.') || s.ends_with('.') || s.ends_with(' ') || s.contains(':') || is_windows_reserved_name(s) {
+            return None;
+        }
+        // Never treat internal preview thumbnails as embeddable HTML attachments.
+        if idx == 0 && s.eq_ignore_ascii_case("thumbs") {
+            return None;
+        }
+        rel_names.push(s.to_string());
+    }
+    if !is_html_extension(&cand_lex) {
+        return None;
+    }
+
+    // Lexical validation passed — now verify on disk with anti-symlink/reparse checks and canonicalization.
+    let canon_root = root.fs_canonicalize().ok()?;
+    let assets_disk = Store::assets_in(root);
+    if is_reparse_or_symlink(&assets_disk) {
+        return None;
+    }
+    let canon_assets = assets_disk.fs_canonicalize().ok()?;
+    if !canon_assets.starts_with(&canon_root) {
+        return None;
+    }
+    let mut cur = assets_disk;
+    for seg in &rel_names {
+        cur.push(seg);
+        if is_reparse_or_symlink(&cur) {
+            return None;
+        }
+    }
+    let canon_file = cur.fs_canonicalize().ok()?;
+    if !canon_file.starts_with(&canon_assets) || !canon_file.fs_is_file() || !is_html_extension(&canon_file) {
+        return None;
+    }
+    Some(canon_file)
+}
 
 /// Bound the actual read as well as metadata: files can grow after inspection.
 pub fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {

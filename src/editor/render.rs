@@ -133,6 +133,7 @@ fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>, h: &mu
         }
         BlockKind::Column { ratio } => ratio.to_bits().hash(h),
         BlockKind::File(f) => (&f.src, &f.name, f.view).hash(h),
+        BlockKind::HtmlEmbed(e) => (&e.src, &e.name, &e.selector, &e.label, e.height.map(f32::to_bits)).hash(h),
         BlockKind::Board(bd) => bd.height.to_bits().hash(h),
         BlockKind::DataTable(t) => (&t.src, t.height.to_bits()).hash(h),
         BlockKind::Table(t) => {
@@ -467,6 +468,8 @@ impl R<'_> {
             // The default separator ('light'): a dotted rule, 1.5pt dots
             // every 5pt at half the text colour.
             BlockKind::Divider => divider(20., Theme::separator_dots()),
+            BlockKind::SlideBreak => self.slide_break(b, cx),
+            BlockKind::HtmlEmbed(h) => self.html_embed(b, h, env, cx),
             BlockKind::Image { .. } => self.image(b, env, cx),
             BlockKind::SubPageList => self.sub_page_list(b, cx),
             BlockKind::Countdown(c) => self.countdown(b, c, cx),
@@ -497,7 +500,7 @@ impl R<'_> {
         let atomic_caret = !self.ghost
             && !b.kind.has_text()
             && !b.kind.is_container()
-            && !matches!(b.kind, BlockKind::Table(_) | BlockKind::Image { .. } | BlockKind::File(_))
+            && !matches!(b.kind, BlockKind::Table(_) | BlockKind::Image { .. } | BlockKind::File(_) | BlockKind::HtmlEmbed(_))
             && self.ed.core.sel.is_collapsed()
             && self.ed.core.sel.head.block == b.id
             && !self.ed.core.in_block_mode();
@@ -546,7 +549,7 @@ impl R<'_> {
                 )
             })
             // A table draws its own selection (tinted bars and cells).
-            .when(selected && !matches!(b.kind, BlockKind::Table(_) | BlockKind::File(_)), |d| {
+            .when(selected && !matches!(b.kind, BlockKind::Table(_) | BlockKind::File(_) | BlockKind::HtmlEmbed(_)), |d| {
                 // Rows of a flattened subtree continue the highlight below.
                 let (tint, r) = self.ed.block_tint();
                 let hl = div().absolute().top_0().left(px(-2.)).right(px(-2.)).bottom_0().bg(tint);
@@ -1765,6 +1768,8 @@ impl Editor {
         // The handle floats above everything (deferred), so the page viewport
         // doesn't clip it: hide it once its block's top scrolls out of view.
         let viewport = self.list.viewport_bounds();
+        *self.html_embed.viewport.borrow_mut() = Some(viewport);
+        let html_modals = self.render_html_embed_modals(cx);
         self.hover_clipped = self
             .hover
             .and_then(|id| self.block_bounds.borrow().get(&id).copied())
@@ -1791,6 +1796,8 @@ impl Editor {
         self.tables.geo.borrow_mut().clear();
         self.tables.stuck.borrow_mut().clear();
         self.img.boxes.borrow_mut().clear();
+        self.html_embed.boxes.borrow_mut().clear();
+        self.html_embed.needed_keys.borrow_mut().clear();
 
         if self.tick_grid_animations() {
             window.request_animation_frame();
@@ -2018,6 +2025,8 @@ impl Editor {
                 entity.update(cx, |ed, cx| {
                     ed.start_downloads(cx);
                     ed.start_thumbs(cx);
+                    *ed.html_embed.viewport.borrow_mut() = Some(ed.list.viewport_bounds());
+                    ed.sync_html_embeds(window, cx);
                     // A notify during the draw is dropped (even a deferred
                     // one); send it from a task, after the frame.
                     if ed.update_active() {
@@ -2095,6 +2104,7 @@ impl Editor {
             .children(marquee)
             .children(find_box)
             .children(lightbox)
+            .children(html_modals)
             .children(board)
             .child(root_canvas)
     }
@@ -2308,6 +2318,8 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                     .into_any_element()
             }
             BlockKind::Divider => divider(25., theme::style().color("hr.color").unwrap_or_else(Theme::line_divider)),
+            BlockKind::SlideBreak => self.slide_break(b, cx),
+            BlockKind::HtmlEmbed(h) => self.html_embed(b, h, env, cx),
             BlockKind::Image { .. } => self.image(b, env, cx),
             BlockKind::SubPageList => self.sub_page_list(b, cx),
             BlockKind::Countdown(c) => self.countdown(b, c, cx),
@@ -2338,7 +2350,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
         let atomic_caret = !self.ghost
             && !b.kind.has_text()
             && !b.kind.is_container()
-            && !matches!(b.kind, BlockKind::Table(_) | BlockKind::Image { .. } | BlockKind::File(_))
+            && !matches!(b.kind, BlockKind::Table(_) | BlockKind::Image { .. } | BlockKind::File(_) | BlockKind::HtmlEmbed(_))
             && self.ed.core.sel.is_collapsed()
             && self.ed.core.sel.head.block == b.id
             && !self.ed.core.in_block_mode();
@@ -2385,7 +2397,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                 )
             })
             // A table draws its own selection (tinted bars and cells).
-            .when(selected && !matches!(b.kind, BlockKind::Table(_) | BlockKind::File(_)), |d| {
+            .when(selected && !matches!(b.kind, BlockKind::Table(_) | BlockKind::File(_) | BlockKind::HtmlEmbed(_)), |d| {
                 // Rows of a flattened subtree continue the highlight below.
                 let (tint, r) = self.ed.block_tint();
                 let hl = div().absolute().top_0().left(px(-2.)).right(px(-2.)).bottom_0().bg(tint);

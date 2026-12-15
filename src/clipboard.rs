@@ -11,6 +11,25 @@ pub struct FakeClipboard {
 
 pub static FAKE_CLIPBOARD: std::sync::Mutex<Option<FakeClipboard>> = std::sync::Mutex::new(None);
 
+/// Read plain text from the clipboard, honoring `FAKE_CLIPBOARD` in scripted/test mode.
+pub fn read_plain_text(cx: &gpui::App) -> Option<String> {
+    if let Some(fake) = FAKE_CLIPBOARD.lock().unwrap().clone() {
+        return Some(fake.text).filter(|s| !s.is_empty());
+    }
+    cx.read_from_clipboard().and_then(|i| i.text())
+}
+
+/// Read text or HTML source from the clipboard, honoring `FAKE_CLIPBOARD` in scripted/test mode.
+pub fn read_text_or_html(cx: &gpui::App) -> Option<String> {
+    if let Some(fake) = FAKE_CLIPBOARD.lock().unwrap().clone() {
+        return Some(fake.text).filter(|s| !s.trim().is_empty()).or(fake.html);
+    }
+    let item = cx.read_from_clipboard()?;
+    item.text()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| clipboard_html(Some(&item)))
+}
+
 /// The HTML other apps copied beside the text, `item` as read from the
 /// clipboard. macOS: the `public.html` flavor of the general pasteboard
 /// (gpui reads only plain text and images there).

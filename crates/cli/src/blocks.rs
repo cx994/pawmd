@@ -64,6 +64,11 @@ pub fn block_json(it: &Item) -> Value {
         BlockKind::Code { lang, .. } if !lang.is_empty() => { v["lang"] = json!(lang); }
         BlockKind::Image { src, .. } => { v["src"] = json!(src); }
         BlockKind::DataTable(t) => { v["src"] = json!(t.src); }
+        BlockKind::HtmlEmbed(h) => {
+            v["src"] = json!(h.src);
+            if let Some(sel) = &h.selector { v["selector"] = json!(sel); }
+            if let Some(lbl) = &h.label { v["label"] = json!(lbl); }
+        }
         _ => {}
     }
     if !b.children.is_empty() { v["children"] = json!(b.children.len()); }

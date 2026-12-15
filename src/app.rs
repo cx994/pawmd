@@ -24,7 +24,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 
 actions!(workspace, [NewDoc, OpenFile, OpenFolder, ImportDoc, ImportFolder, ImportFromApps, ToggleSidebar, RevealInSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, CloseWindow, Quit,
-    HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, ToggleDarkMode]);
+    HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, ToggleDarkMode, StartPresentationFromStart, StartPresentationFromCurrent]);
 // A confirmation dialog's keys, in its own key context: ↩ is the action button, Esc 取消.
 actions!(confirm, [ConfirmOk, ConfirmCancel]);
 
@@ -243,6 +243,10 @@ pub fn bind_keys(cx: &mut App) {
     // Windows: F11 for full screen, and Ctrl+H for 查找和替换 as in Office
     // and Notepad (written cmd-h: `shortcuts::pc_binding` maps cmd to
     // ctrl and drops a literal ctrl-h, Cocoa's backspace).
+    cx.bind_keys([
+        KeyBinding::new("f5", StartPresentationFromStart, None),
+        KeyBinding::new("shift-f5", StartPresentationFromCurrent, None),
+    ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([KeyBinding::new("f11", ToggleFullScreen, None), KeyBinding::new("cmd-h", ReplaceInDoc, None)]);
     // Ctrl+Shift+D there (written cmd-shift-d, mapped by `pc_binding`): Ctrl+Alt reads as AltGr on Windows (#290).
@@ -508,6 +512,8 @@ pub struct Workspace {
     pub on_top: bool,
     /// 专注模式 (the 「…」 menu, ⌘.): the document alone in the window; not remembered.
     pub focus_mode: crate::focus::Focus,
+    /// Fullscreen slide presentation session (preserves original editor and scroll state).
+    presentation: Option<PresentationSession>,
     /// Last-frame bounds of the open submenu (clicks there keep the menu open).
     pub doc_sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub doc_info: Option<DocInfo>,
@@ -898,6 +904,7 @@ impl Workspace {
             doc_menu: false,
             on_top: false,
             focus_mode: Default::default(),
+            presentation: None,
             doc_sub: None,
             doc_sub_bounds: Rc::new(Cell::new(None)),
             doc_info: None,
@@ -1336,6 +1343,10 @@ impl Workspace {
                     let _ = this.store.set_catalogue(&id, *pinned);
                 }
             }
+            EditorEvent::StartPresentation(slide_idx) => {
+                let idx = *slide_idx;
+                cx.defer_in(window, move |w, window, cx| w.start_presentation(false, Some(idx), window, cx));
+            }
         }));
         // Opening a document puts the caret in it, unless the user is typing a search.
         // Not on iOS, where a focused editor brings up the keyboard: a tap in the text does.
@@ -1352,6 +1363,9 @@ impl Workspace {
         self.schedule_view_state(cx);
         if let Some(previous) = &self.current
             && self.document_peers(previous, window, cx).is_empty() { self.store.forget_loaded(previous); }
+        if let Some(prev_ed) = self.editor.clone() {
+            prev_ed.update(cx, |e, cx| e.close_html_webviews(window, cx));
+        }
         self.editor = Some(editor);
         self.current = Some(id.to_string());
         // The disk loop looks at the new document's file now (a page read off the main thread may have
@@ -2422,6 +2436,11 @@ impl Workspace {
                             .on_click(cx.listener(|w, _, window, cx| if let Some(e) = w.editor.clone() { e.update(cx, |e, cx| e.toggle_outline(window, cx)); })),
                     ))
                     // a phone makes documents from its pages' 新建
+                    .when(!compact && self.current.is_some() && !board_block && !table_block && !table_file, |d| d.child(
+                        seg("doc-present", "circle-play")
+                            .tip(crate::settings::tr("分页演示（从当前页 · ⇧F5；从头放映 · F5）", "Present slides (Current: Shift+F5 · Start: F5)"), None)
+                            .on_click(cx.listener(|w, _, window, cx| w.start_presentation(true, None, window, cx))),
+                    ))
                     .when(!compact, |d| d.child(
                         // Straight to a new document: no 新建 menu, as 导入 is rare.
                         seg("doc-new", "plus").tip(crate::settings::tr("新建文档", "New document"), None).on_click(cx.listener(|w, _, window, cx| w.new_doc(window, cx))),
@@ -2519,6 +2538,16 @@ impl Render for Workspace {
         if let (Some(id), Some(ed)) = (&self.current, &self.editor) && ed.read(cx).table_file && let Some(p) = self.store.file_path(id) { ed.update(cx, |e, cx| e.table_file_at(&p, cx)); }
         // Full screen: the sidebar is solid (`Theme::window`) and the native glass stays hidden.
         crate::theme::set_fullscreen(window.is_fullscreen());
+        if let Some(pres) = &self.presentation {
+            return div().size_full().child(pres.view.clone()).into_any_element();
+        }
+        // Hide any active editor HTML WebView2 whenever a Workspace-level overlay/dialog/page takes over.
+        if (self.view != View::Doc || self.doc_menu || self.search_open || self.confirm.is_some() || self.doc_info.is_some() || self.export_md.is_some() || self.import_apps.is_some() || self.move_dlg.is_some())
+            && let Some(ed) = self.editor.clone()
+            && ed.read(cx).has_active_html_embed()
+        {
+            ed.update(cx, |e, cx| e.deactivate_html_embed(window, cx));
+        }
         self.native_sidebar.sync(if self.sidebar_open && !crate::theme::fullscreen() { self.sidebar_w(window) } else { 0. }, window);
         // The pane keeps its minimum beside the sidebar: opening the sidebar in
         // a narrow window widens the window rather than squeezing the note, and
@@ -2742,6 +2771,8 @@ impl Render for Workspace {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
+            .on_action(cx.listener(|w, _: &StartPresentationFromStart, window, cx| w.start_presentation(false, Some(0), window, cx)))
+            .on_action(cx.listener(|w, _: &StartPresentationFromCurrent, window, cx| w.start_presentation(true, None, window, cx)))
             .on_action(cx.listener(|w, _: &OpenSettings, _, cx| w.show_view(View::Settings, cx)))
             .on_action(cx.listener(|w, _: &OpenAbout, _, cx| w.open_settings(crate::settings::Page::About, cx)))
             .on_action(cx.listener(|w, _: &CheckForUpdates, _, cx| { w.open_settings(crate::settings::Page::About, cx); crate::update::check(true, cx); }))
@@ -3009,6 +3040,86 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
         }).unwrap();
         eprintln!("save-safety: PASS; remaining conflict blocked quit; copy preserved; edit after reload saved cleanly");
         for (handle, _) in windows { handle.update(cx, |_, window, _| window.remove_window()).unwrap(); }
+    }
+}
+
+struct PresentationSession {
+    view: Entity<crate::presentation::PresentationView>,
+    _sub: Subscription,
+    was_fullscreen: bool,
+    saved_sidebar_open: bool,
+    saved_sidebar_auto_hidden: bool,
+}
+
+impl Workspace {
+    /// Enter fullscreen paginated presentation mode from the current document's
+    /// live read-only state. Preserves the open editor (caret, selection, scroll).
+    pub fn start_presentation(&mut self, from_current: bool, explicit_slide: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presentation.is_some() || self.view != View::Doc {
+            return;
+        }
+        let Some(ed) = self.editor.clone() else { return };
+        if ed.read(cx).board_file || ed.read(cx).table_file {
+            return;
+        }
+        self.doc_menu = false;
+        self.doc_sub = None;
+        self.search_open = false;
+        // Close any active editor HTML WebView2 before entering presentation.
+        ed.update(cx, |e, cx| e.close_html_webviews(window, cx));
+        let (doc, caret_block) = {
+            let r = ed.read(cx);
+            (r.core.doc.clone(), r.core.sel.head.block)
+        };
+        let start_slide = explicit_slide.unwrap_or_else(|| {
+            if from_current {
+                fdl_core::slides::slide_index_for_block(&doc, caret_block)
+            } else {
+                0
+            }
+        });
+        let was_fullscreen = window.is_fullscreen();
+        let saved_sidebar_open = self.sidebar_open;
+        let saved_sidebar_auto_hidden = self.sidebar_auto_hidden;
+        let view = cx.new(|cx| crate::presentation::PresentationView::new(&doc, start_slide, cx));
+        let sub = cx.subscribe_in(&view, window, |w, _, ev: &crate::presentation::PresentationEvent, window, cx| {
+            match ev {
+                crate::presentation::PresentationEvent::Exit => w.exit_presentation(window, cx),
+            }
+        });
+        let focus = view.read(cx).focus.clone();
+        self.presentation = Some(PresentationSession {
+            view,
+            _sub: sub,
+            was_fullscreen,
+            saved_sidebar_open,
+            saved_sidebar_auto_hidden,
+        });
+        self.sidebar_open = false;
+        self.sidebar_auto_hidden = false;
+        if !was_fullscreen {
+            window.toggle_fullscreen();
+        }
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Exit presentation mode and restore original window/sidebar state and editor focus/position.
+    pub fn exit_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.presentation.take() else { return };
+        session.view.update(cx, |v, cx| v.close_webviews(window, cx));
+        self.sidebar_open = session.saved_sidebar_open;
+        self.sidebar_auto_hidden = session.saved_sidebar_auto_hidden;
+        if !session.was_fullscreen && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        if let Some(ed) = &self.editor {
+            let focus = ed.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
     }
 }
 

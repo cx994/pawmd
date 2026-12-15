@@ -15,6 +15,7 @@ mod file;
 mod find;
 mod gap;
 mod grid;
+pub mod html_embed;
 pub mod image;
 pub mod keymap;
 mod link;

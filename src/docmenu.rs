@@ -30,7 +30,7 @@ thread_local! {
 /// 窗口保持在最前 switches: the user's order, 2026-11-25; 打字机模式 and 专注模式, a document's only, after 阅读模式),
 /// then what is done to it.
 #[derive(Clone, Copy, PartialEq)]
-enum Item { Width, Read, Typewriter, Focus, Refs, OnTop, Find, IndentAll, RemoveEmptyLines, Move, Pin, Sticky, DesktopSticky, Child, Window, Copy, Download, CopyMd, Print, Info, History, Delete, Shortcuts, Rule }
+enum Item { Width, Read, Typewriter, Focus, PresentStart, PresentCurrent, Refs, OnTop, Find, IndentAll, RemoveEmptyLines, Move, Pin, Sticky, DesktopSticky, Child, Window, Copy, Download, CopyMd, Print, Info, History, Delete, Shortcuts, Rule }
 
 /// The page open: a document, one with a 画板 opened in its place, a 画板 file, a 数据库 file.
 #[derive(Clone, Copy, PartialEq)]
@@ -44,7 +44,7 @@ fn items(page: Page, child: bool) -> Vec<Item> {
     let top_rule: &[Item] = if crate::on_top::SUPPORTED { &[OnTop, Rule] } else { &[] };
     let list: Vec<&[Item]> = match page {
         // 在新窗口中打开 where the sidebar row's menu has it: after 新建子文档, before 创建副本
-        Page::Doc => vec![&[Width, Read, Typewriter, Focus, Refs], top, &[Rule, Find, IndentAll, RemoveEmptyLines, Rule, Move, Pin, Sticky, DesktopSticky, Rule], child, &[Window, Copy, Download, CopyMd, Rule], print, &[Info, History, Rule, Delete, Rule, Shortcuts]],
+        Page::Doc => vec![&[Width, Read, Typewriter, Focus, Rule, PresentStart, PresentCurrent, Rule, Refs], top, &[Rule, Find, IndentAll, RemoveEmptyLines, Rule, Move, Pin, Sticky, DesktopSticky, Rule], child, &[Window, Copy, Download, CopyMd, Rule], print, &[Info, History, Rule, Delete, Rule, Shortcuts]],
         // a board isn't the page: no page width, no find in its text, its own shortcut help (`?`)
         Page::Board => vec![&[Read, Refs], top, &[Rule, Move, Pin, Rule], child, &[Window, Copy, Download, CopyMd, Rule], print, &[Info, History, Rule, Delete]],
         // a board file: no Markdown, no reading mode or references either
@@ -351,6 +351,14 @@ impl Workspace {
                     .tip_right(crate::settings::tr("只留正文，鼠标移到顶部可退出", "Just the page; point at the top to exit"), Some(crate::focus::hint()))
                     .on_hover(hover_sub(None))
                     .on_click(cx.listener(|w, _, _, cx| w.focus_switch(cx))).into_any_element(),
+                Item::PresentStart => menu_item("dm-present-start", "circle-play", crate::settings::tr("从头演示放映", "Present from Start"), false, false)
+                    .shortcut("F5")
+                    .on_hover(hover_sub(None))
+                    .on_click(cx.listener(|w, _, window, cx| { w.close_doc_menu(cx); w.start_presentation(false, Some(0), window, cx); })).into_any_element(),
+                Item::PresentCurrent => menu_item("dm-present-current", "circle-play", crate::settings::tr("从当前页演示", "Present from Current Slide"), false, false)
+                    .shortcut("⇧F5")
+                    .on_hover(hover_sub(None))
+                    .on_click(cx.listener(|w, _, window, cx| { w.close_doc_menu(cx); w.start_presentation(true, None, window, cx); })).into_any_element(),
                 Item::Find => menu_item("dm-find", "text-search", crate::settings::text("查找和替换"), false, false)
                     .shortcut(crate::shortcuts::hint("workspace::FindInDoc", "⌘F"))
                     .on_hover(hover_sub(None))

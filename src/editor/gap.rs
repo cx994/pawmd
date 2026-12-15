@@ -22,6 +22,8 @@ fn one_line(b: &Block) -> bool {
             | BlockKind::Quote
             | BlockKind::Callout { .. }
             | BlockKind::Divider
+            | BlockKind::SlideBreak
+            | BlockKind::HtmlEmbed(_)
             | BlockKind::Image { .. }
             | BlockKind::Table(_)
             | BlockKind::Grid

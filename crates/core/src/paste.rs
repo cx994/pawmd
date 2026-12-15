@@ -792,7 +792,7 @@ pub fn markdown_to_blocks(text: &str, off: Off) -> Vec<Block> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
     let _file = FileRules::set(off.file);
-    md_blocks(&lines, off, None)
+    md_blocks(&lines, off, None, true)
 }
 
 thread_local! { static FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -812,7 +812,7 @@ pub fn markdown_to_blocks_with_lines(text: &str, off: Off) -> (Vec<Block>, Vec<(
     let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
     let mut spans = vec![];
     let _file = FileRules::set(off.file);
-    let blocks = md_blocks(&lines, off, Some(&mut spans));
+    let blocks = md_blocks(&lines, off, Some(&mut spans), true);
     (blocks, spans)
 }
 
@@ -1037,7 +1037,7 @@ fn item_todo(s: &str) -> Option<(bool, &str)> {
     todo_prefix(s).or_else(|| match s.trim_end() { "[ ]" => Some((false, "")), "[x]" | "[X]" => Some((true, "")), _ => None })
 }
 
-fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)>>) -> Vec<Block> {
+fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)>>, top_level: bool) -> Vec<Block> {
     let mut out: Vec<Block> = vec![];
     let mut i = 0;
     // Ordered items continue the previous item's numbering.
@@ -1143,7 +1143,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
                     }
                 },
             };
-            out.push(Block::new(kind, md_inline(text.trim())).with_children(md_blocks(&sub, off, None)));
+            out.push(Block::new(kind, md_inline(text.trim())).with_children(md_blocks(&sub, off, None, false)));
             last_list = true;
             i = j;
             continue;
@@ -1167,6 +1167,16 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             let t = if words.len() < t.len() && (words.is_empty() || words.ends_with([' ', '\t'])) { words.trim_end() } else { t };
             out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, md_inline(t)));
             i += 1;
+            continue;
+        }
+        if top_level && !off.code_divider && body == "<!-- paw:slide -->" {
+            out.push(Block::new(BlockKind::SlideBreak, RichText::default()));
+            i += 1;
+            continue;
+        }
+        if !off.code_divider && let Some(embed) = paw_html_block(&lines[i..]) {
+            out.push(Block::new(BlockKind::HtmlEmbed(embed), RichText::default()));
+            i += 2;
             continue;
         }
         if divider(body) && !off.code_divider {
@@ -1193,7 +1203,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             // In a Markdown file edited as itself too: the callout keeps its `[!type]` (`md`) to be written back.
             if let Some(b) = md_callout(&sub, off) { out.push(b); continue; }
             // A file's `> >` is a quote in the quote (a paste's stays words).
-            let kids = md_blocks(&sub, Off { quote: !off.file, ..off }, None);
+            let kids = md_blocks(&sub, Off { quote: !off.file, ..off }, None, false);
             if !kids.is_empty() {
                 out.push(Block::new(BlockKind::Quote, RichText::default()).with_children(kids));
             }
@@ -1233,6 +1243,57 @@ fn image_line(s: &str) -> Option<(&str, &str)> {
     let src = inner.split_once([' ', '\t']).map_or(inner, |(a, _)| a);
     let src = src.trim_start_matches('<').trim_end_matches('>');
     (!src.is_empty() && !inner.contains(')')).then_some((alt, src))
+}
+
+/// Explicit HTML embed marker followed by a standalone Markdown link:
+/// ```markdown
+/// <!-- paw:html selector="#fig-1c" label="Figure 1c" height="420" -->
+/// [report.html](.assets/files/uuid/report.html)
+/// ```
+fn paw_html_block(lines: &[&str]) -> Option<HtmlEmbed> {
+    let head = lines.first()?.trim();
+    let tail = head.strip_prefix("<!-- paw:html")?.strip_suffix("-->")?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let link_line = lines.get(1)?.trim();
+    let rest = link_line.strip_prefix('[')?;
+    let at = rest.match_indices("](").map(|(k, _)| k).find(|&k| !escaped(rest.as_bytes(), k))?;
+    let (raw_name, after) = (&rest[..at], &rest[at + 2..]);
+    let inner = after.strip_suffix(')')?;
+    let src_raw = inner.split_once([' ', '\t']).map_or(inner, |(a, _)| a);
+    let src = src_raw.trim_start_matches('<').trim_end_matches('>').trim();
+    if src.is_empty() || inner.contains(')') {
+        return None;
+    }
+    let name = md_inline(raw_name).text;
+    let unesc = |v: &str| v.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    let mut selector = None;
+    let mut label = None;
+    let mut height = None;
+    let mut s = tail.trim();
+    while !s.is_empty() {
+        let eq = s.find('=')?;
+        let key = s[..eq].trim();
+        let after_eq = s[eq + 1..].trim_start();
+        let val_rest = after_eq.strip_prefix('"')?;
+        let close = val_rest.find('"')?;
+        let val = unesc(&val_rest[..close]);
+        match key {
+            "selector" if !val.is_empty() => selector = Some(val),
+            "label" if !val.is_empty() => label = Some(val),
+            "height" => height = val.parse::<f32>().ok().filter(|h| h.is_finite() && *h > 0.),
+            _ => {}
+        }
+        s = val_rest[close + 1..].trim_start();
+    }
+    let src = crate::markdown::percent_decode(src);
+    let name = if name.is_empty() {
+        std::path::Path::new(&src).file_name().and_then(|n| n.to_str()).unwrap_or("embed.html").to_string()
+    } else {
+        name
+    };
+    Some(HtmlEmbed { src, name, selector, label, height })
 }
 
 /// Obsidian's `![alt|300](…)` / `![alt|300x200](…)`: the alt without its size, and the width.
@@ -1291,7 +1352,7 @@ fn md_callout(lines: &[&str], off: Off) -> Option<Block> {
         rest[0] = body;
         (e.to_string(), "orange", None, rest, None)
     };
-    let mut kids = md_blocks(&rest, Off { quote: !off.file, ..off }, None);
+    let mut kids = md_blocks(&rest, Off { quote: !off.file, ..off }, None, false);
     if let Some(t) = title {
         let mut t = md_inline(&t);
         let n = t.len();

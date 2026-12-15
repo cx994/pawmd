@@ -141,6 +141,14 @@ impl Gen<'_> {
                 Block::new(BlockKind::DataTable(t), RichText::default())
             }
             17 => parse(rng.pick(&["<title></title><okr id=\"1\"><p>未知 &amp; x</p></okr>", "<title></title><sheet token=\"shtabc\"/>", "<title></title><bookmark href=\"https://e.com/?a&amp;b\" title=\"书签\"/>"])).unwrap().blocks.remove(0),
+            18 => Block::new(if depth == 0 && !self.in_cell { BlockKind::SlideBreak } else { BlockKind::Divider }, RichText::default()),
+            19 => {
+                let mut h = HtmlEmbed::new(*rng.pick(&[".assets/files/a/report.html", "报告/chart & 1.html"]), "report & 1.html");
+                h.selector = rng.chance(60).then(|| rng.pick(&["#fig-1c", "section > figure:nth-of-type(1)", "[data-k=\"a&b\"]"]).to_string());
+                h.label = rng.chance(50).then(|| "图 & <1>".to_string());
+                h.height = rng.chance(50).then(|| (200 + rng.below(500)) as f32);
+                Block::new(BlockKind::HtmlEmbed(h), RichText::default())
+            }
             _ => {
                 let k = text_kind(rng);
                 Block::new(k, rich(rng, false))
@@ -148,7 +156,7 @@ impl Gen<'_> {
         };
         let rng = &mut *self.rng;
         // (a code block has no alignment)
-        if b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }) || matches!(b.kind, BlockKind::Image { .. } | BlockKind::File(_)) {
+        if b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }) || matches!(b.kind, BlockKind::Image { .. } | BlockKind::File(_) | BlockKind::HtmlEmbed(_)) {
             b.align = *rng.pick(&[Align::Left, Align::Left, Align::Center, Align::Right]);
         }
         if b.kind.takes_bg() && rng.chance(15) {

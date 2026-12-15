@@ -119,6 +119,7 @@ pub(crate) fn is_block_tag(name: &str) -> bool {
             | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
             | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "datatable"
+            | "slide-break" | "html-embed"
     )
 }
 
@@ -197,6 +198,25 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         out.push(Block::new(BlockKind::DataTable(crate::table::TableRef { src: src.to_string(), table: named("table"), view: named("view"), height, width }), RichText::default()));
         return;
     }
+    // Ours: an embedded local HTML file with optional CSS selector.
+    if name == "html-embed" && let Some(path) = e.attr("path").filter(|s| !s.is_empty()) {
+        let named = |k: &str| e.attr(k).filter(|v| !v.is_empty()).map(str::to_string);
+        let default_name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("embed.html").to_string();
+        let height = e.attr("height").and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.);
+        let mut block = Block::new(
+            BlockKind::HtmlEmbed(HtmlEmbed {
+                src: path.to_string(),
+                name: named("name").unwrap_or(default_name),
+                selector: named("selector"),
+                label: named("label"),
+                height,
+            }),
+            RichText::default(),
+        );
+        block.align = parse_align(e);
+        out.push(block);
+        return;
+    }
     let mut block = match name {
         // Blocks nested in a paragraph or heading are its (indented) children.
         "p" => {
@@ -232,6 +252,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         }
         "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children))),
         "hr" => Block::new(BlockKind::Divider, RichText::default()),
+        "slide-break" => Block::new(BlockKind::SlideBreak, RichText::default()),
         "sub-page-list" => Block::new(BlockKind::SubPageList, RichText::default()),
         "countdown" => {
             let d = Countdown::default();
@@ -923,6 +944,23 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             s.push_str("</callout>\n");
         }
         BlockKind::Divider => s.push_str("<hr/>\n"),
+        BlockKind::SlideBreak => s.push_str("<slide-break/>\n"),
+        BlockKind::HtmlEmbed(h) => {
+            s.push_str(&format!("<html-embed path=\"{}\"", esc_attr(&h.src)));
+            if !h.name.is_empty() {
+                s.push_str(&format!(" name=\"{}\"", esc_attr(&h.name)));
+            }
+            if let Some(sel) = h.selector.as_deref().filter(|v| !v.is_empty()) {
+                s.push_str(&format!(" selector=\"{}\"", esc_attr(sel)));
+            }
+            if let Some(lbl) = h.label.as_deref().filter(|v| !v.is_empty()) {
+                s.push_str(&format!(" label=\"{}\"", esc_attr(lbl)));
+            }
+            if let Some(ht) = h.height.filter(|v| v.is_finite() && *v > 0.) {
+                s.push_str(&format!(" height=\"{}\"", fmt_num(ht)));
+            }
+            s.push_str(&format!("{al}/>\n"));
+        }
         BlockKind::SubPageList => s.push_str("<sub-page-list/>\n"),
         BlockKind::Countdown(c) => {
             s.push_str(&format!(

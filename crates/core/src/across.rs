@@ -217,10 +217,55 @@ impl Store {
                 if moved(&target).is_some() { return layout::rebase_link(&was, &now_dir, h, &moved); }
                 crate::paths::portable(&src_top.join(&target), &dst_top.join(&now_dir)).map(|p| written_like(h, p)).filter(|n| n != h)
             });
+            // Copy only validated managed HTML embed attachments across libraries (preserving `.assets/files/<uuid>/<name>`).
+            let mut rejected_embeds: HashSet<String> = HashSet::new();
+            fn copy_html_embeds(
+                blocks: &mut [crate::model::Block],
+                src_top: &Path,
+                to: &Store,
+                copied: &mut HashMap<PathBuf, PathBuf>,
+                rejected: &mut HashSet<String>,
+                changed: &mut bool,
+            ) {
+                for b in blocks.iter_mut() {
+                    copy_html_embeds(&mut b.children, src_top, to, copied, rejected, changed);
+                    if let crate::model::BlockKind::Table(t) = &mut b.kind {
+                        for cell in t.rows.iter_mut().flatten() {
+                            copy_html_embeds(&mut cell.blocks, src_top, to, copied, rejected, changed);
+                        }
+                    }
+                    let crate::model::BlockKind::HtmlEmbed(h) = &mut b.kind else { continue };
+                    let Some(valid_src) = crate::store::html_embed_path_in(src_top, &h.src) else {
+                        if !h.src.is_empty() { rejected.insert(h.src.clone()); }
+                        continue;
+                    };
+                    let dest = if let Some(prev) = copied.get(&valid_src) {
+                        prev.clone()
+                    } else {
+                        let Ok(bytes) = crate::store::read_bounded(&valid_src, crate::store::HTML_EMBED_MAX_BYTES) else {
+                            rejected.insert(h.src.clone());
+                            continue;
+                        };
+                        let safe_name = crate::store::sanitize_html_filename(
+                            valid_src.file_name().and_then(|s| s.to_str()).unwrap_or(&h.name),
+                        );
+                        let dir = Store::assets_in(&to.top_dir).join("files").join(uuid::Uuid::new_v4().to_string());
+                        if crate::vfs::create_dir_all(&dir).is_err() { rejected.insert(h.src.clone()); continue }
+                        let dest = dir.join(&safe_name);
+                        if write_atomic(&dest, &bytes).is_err() { rejected.insert(h.src.clone()); continue }
+                        copied.insert(valid_src, dest.clone());
+                        dest
+                    };
+                    h.src = dest.to_string_lossy().into_owned();
+                    *changed = true;
+                }
+            }
+            copy_html_embeds(&mut doc.blocks, &src_top, to, &mut assets, &mut rejected_embeds, &mut changed);
             // A Markdown page names its pictures from itself (those in the moved folder read the
             // same), a DocxXML page from the library's top.
             let markdown = self.is_markdown(&k);
             doc.map_sources(|src| {
+                if rejected_embeds.contains(src) { return None }
                 let at = Path::new(src);
                 if !at.fs_is_absolute() { return None }
                 let rel = crate::paths::portable_in(at, &src_top)?;

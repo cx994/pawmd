@@ -464,7 +464,7 @@ impl TextField {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+        if let Some(t) = crate::clipboard::read_plain_text(cx) {
             self.replace(self.sel.clone(), &t, cx);
         }
     }

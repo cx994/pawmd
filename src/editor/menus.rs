@@ -27,6 +27,8 @@ pub enum SlashKind {
     Reminder,
     Board,
     DataTable,
+    HtmlEmbed,
+    SlideBreak,
 }
 
 pub struct SlashItem {
@@ -176,6 +178,20 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
     },
     SlashItem { kind: SlashKind::DataTable, label: "数据库", icon: "doc-table", color: TEAL, group: 1, keywords: &["数据库", "数据表", "多维表格", "shujuku", "sjk", "shujubiao", "sjb", "duoweibiaoge", "database", "bitable", "datatable", "base"] },
     SlashItem { kind: SlashKind::Board, label: "画板", icon: "board", color: GREEN, group: 1, keywords: &["画板", "huaban", "hb", "board", "whiteboard", "excalidraw", "draw"] },
+    SlashItem {
+        kind: SlashKind::HtmlEmbed,
+        label: "嵌入 HTML",
+        icon: "braces", color: WATHET,
+        group: 1,
+        keywords: &["嵌入", "网页", "图表", "html", "embed", "qianru", "qr", "wangye", "wy", "chart", "report"],
+    },
+    SlashItem {
+        kind: SlashKind::SlideBreak,
+        label: "演示分页线",
+        icon: "columns-2", color: ORANGE,
+        group: 1,
+        keywords: &["演示", "分页", "幻灯片", "slide", "break", "ppt", "yanshi", "ys", "fenye", "fy", "presentation"],
+    },
     SlashItem { kind: SlashKind::Button, label: "按钮", icon: "button", color: BLUE, group: 1, keywords: &["按钮", "anniu", "an", "button"] },
     SlashItem {
         kind: SlashKind::Reminder,
@@ -228,13 +244,13 @@ pub fn basic_tip(kind: SlashKind) -> (Option<&'static str>, Option<&'static str>
 /// while an input method still composes them. A new label's characters go here (a test checks).
 const PINYIN: &[(char, &str)] = &[
     ('一', "yi"), ('三', "san"), ('二', "er"), ('五', "wu"), ('亮', "liang"), ('代', "dai"), ('件', "jian"),
-    ('任', "ren"), ('倒', "dao"), ('公', "gong"), ('分', "fen"), ('列', "lie"), ('务', "wu"), ('四', "si"),
-    ('图', "tu"), ('块', "kuai"), ('序', "xu"), ('库', "ku"), ('式', "shi"), ('引', "yin"), ('或', "huo"),
+    ('任', "ren"), ('倒', "dao"), ('入', "ru"), ('公', "gong"), ('分', "fen"), ('列', "lie"), ('务', "wu"), ('四', "si"),
+    ('图', "tu"), ('块', "kuai"), ('嵌', "qian"), ('序', "xu"), ('库', "ku"), ('式', "shi"), ('引', "yin"), ('或', "huo"),
     ('按', "an"), ('据', "ju"), ('接', "jie"), ('提', "ti"), ('数', "shu"), ('文', "wen"), ('无', "wu"),
     ('日', "ri"), ('时', "shi"), ('有', "you"), ('期', "qi"), ('本', "ben"), ('板', "ban"), ('标', "biao"),
-    ('栏', "lan"), ('格', "ge"), ('片', "pian"), ('用', "yong"), ('画', "hua"), ('码', "ma"), ('级', "ji"),
+    ('栏', "lan"), ('格', "ge"), ('演', "yan"), ('片', "pian"), ('用', "yong"), ('画', "hua"), ('码', "ma"), ('示', "shi"), ('级', "ji"),
     ('线', "xian"), ('表', "biao"), ('视', "shi"), ('计', "ji"), ('醒', "xing"), ('钮', "niu"), ('链', "lian"),
-    ('隔', "ge"), ('频', "pin"), ('题', "ti"), ('高', "gao"),
+    ('隔', "ge"), ('页', "ye"), ('频', "pin"), ('题', "ti"), ('高', "gao"), (' ', ""),
 ];
 
 /// A label in 拼音, lowercase (`表格` → `biaoge`); None when a character isn't in `PINYIN`.
@@ -426,8 +442,8 @@ mod tests {
         assert_eq!(SLASH_ITEMS[r[0]].label, "表格");
         let r = filter_slash("cy");
         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
-        // 子页面列表 left the menu with folders (pages no longer hold pages).
-        assert_eq!(r.len(), 10);
+        // 子页面列表 left the menu with folders (pages no longer hold pages); 嵌入 HTML and 演示分页线 joined 常用.
+        assert_eq!(r.len(), 12);
         assert!(filter_slash("zzz").is_empty());
         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
         let r = filter_slash("list");

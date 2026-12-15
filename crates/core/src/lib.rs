@@ -22,6 +22,7 @@ pub mod find;
 #[cfg(test)]
 mod format_fuzz_tests;
 pub mod guides;
+pub mod html_embed;
 pub mod lang;
 pub mod markdown;
 pub mod model;
@@ -32,6 +33,7 @@ pub mod pins;
 pub mod paste;
 pub mod shown;
 pub mod siyuan;
+pub mod slides;
 pub mod spacing;
 pub mod spell;
 pub mod stickies;

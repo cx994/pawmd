@@ -137,7 +137,7 @@ pub fn to_markdown(doc: &Document) -> String {
 }
 
 pub fn export(doc: &Document, opts: &Options) -> Export {
-    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
+    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None, depth: 0 };
     let mut out = String::new();
     let title = doc.title.text.trim();
     if !title.is_empty() && !opts.in_place {
@@ -220,7 +220,7 @@ pub fn keepable(blocks: Vec<Block>) -> Vec<Block> {
 /// linked by their absolute paths, nothing is copied.
 pub fn clipboard(title: Option<&str>, blocks: &[Block], library_dir: &Path) -> String {
     let opts = Options { in_place: true, absolute: true, library_dir: Some(library_dir), ..Default::default() };
-    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None };
+    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None, depth: 0 };
     let mut out = title.map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("# {}\n\n", escape(t))).unwrap_or_default();
     out.push_str(&w.blocks(blocks));
     let trimmed = out.trim_end().len();
@@ -249,6 +249,8 @@ struct Writer<'a> {
     generated: Vec<(String, String)>,
     /// What `block` last wrote through `nested`: its line and its children's pieces.
     nest: Option<(String, Vec<Piece>)>,
+    /// Nesting depth (0 at document top-level; >0 inside lists, quotes, callouts).
+    depth: usize,
 }
 
 impl Writer<'_> {
@@ -333,7 +335,7 @@ impl Writer<'_> {
         let text = if !self.opts.file { text } else if b.kind == BlockKind::Text && b.text.is_empty() { BLANK.into() } else if text == BLANK { format!("\\{BLANK}") } else { hold_end(text) };
         let nested = |w: &mut Self, head: String| -> String {
             // (children written as nothing, a 电子表格 alone, add no line)
-            let pieces = if b.children.is_empty() { vec![] } else { w.pieces(&b.children) };
+            let pieces = if b.children.is_empty() { vec![] } else { w.depth += 1; let p = w.pieces(&b.children); w.depth -= 1; p };
             let kids = joined_raw(&pieces);
             if kids.is_empty() {
                 return head;
@@ -372,10 +374,11 @@ impl Writer<'_> {
                 let fence = if b.text.text.contains("```") { "````" } else { "```" };
                 format!("{fence}{lang}\n{}\n{fence}", b.text.text)
             }
-            BlockKind::Quote => indent(&self.blocks(&b.children), "> "),
+            BlockKind::Quote => { self.depth += 1; let s = indent(&self.blocks(&b.children), "> "); self.depth -= 1; s }
             // Read from `> [!tip]+ 标题`: written so again, a bold first paragraph its title.
             BlockKind::Callout { md: Some(ty), .. } => {
                 // (the first block written, as read back: blocks Markdown has nothing for are none)
+                self.depth += 1;
                 let first = b.children.iter().position(|c| !self.pieces(std::slice::from_ref(c)).is_empty());
                 let (title, body) = match first.map(|k| (k, &b.children[k])) {
                     Some((k, t)) if callout_title(t) => {
@@ -391,6 +394,7 @@ impl Writer<'_> {
                 // A body of one empty paragraph is no body (`> [!tip]` alone), with blocks Markdown
                 // has nothing for (written as nothing) too.
                 let body = self.callout_body(&body);
+                self.depth -= 1;
                 let body = if body.trim() == BLANK { String::new() } else { body };
                 // `md` is the type and its folding sign: `[!tip]+`.
                 let (ty, fold) = match ty.strip_suffix(['+', '-']) { Some(t) => (t, &ty[t.len()..]), None => (ty.as_str(), "") };
@@ -398,10 +402,42 @@ impl Writer<'_> {
                 indent(&if body.is_empty() { head } else { format!("{head}\n{body}") }, "> ")
             }
             BlockKind::Callout { emoji, .. } => {
+                self.depth += 1;
                 let body = self.blocks(&b.children);
+                self.depth -= 1;
                 indent(&format!("{emoji} {body}"), "> ")
             }
             BlockKind::Divider => "---".into(),
+            BlockKind::SlideBreak => if self.depth == 0 { "<!-- paw:slide -->".into() } else { String::new() },
+            BlockKind::HtmlEmbed(h) => {
+                let url = if self.opts.in_place {
+                    (!h.src.is_empty()).then(|| link_target(&self.keep_html_embed(&h.src)))
+                } else {
+                    self.opts.assets.and_then(|dir| {
+                        let link = self.html_embed_asset(&h.src, dir);
+                        (!link.is_empty()).then(|| link.replace(' ', "%20").replace(')', "%29").replace('(', "%28"))
+                    })
+                };
+                match url {
+                    Some(url) => {
+                        let esc_a = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+                        let mut head = String::from("<!-- paw:html");
+                        if let Some(sel) = h.selector.as_deref().filter(|s| !s.is_empty()) {
+                            head.push_str(&format!(" selector=\"{}\"", esc_a(sel)));
+                        }
+                        if let Some(lbl) = h.label.as_deref().filter(|s| !s.is_empty()) {
+                            head.push_str(&format!(" label=\"{}\"", esc_a(lbl)));
+                        }
+                        if let Some(ht) = h.height.filter(|v| v.is_finite() && *v > 0.) {
+                            let n = if ht.fract() == 0. { format!("{}", ht as i64) } else { format!("{}", (ht * 1000.).round() / 1000.) };
+                            head.push_str(&format!(" height=\"{n}\""));
+                        }
+                        head.push_str(" -->");
+                        format!("{head}\n[{}]({url})", escape(&h.name))
+                    }
+                    None => escape(&h.display_label()),
+                }
+            }
             // A width Markdown has no room for: an `<img>` line, as GitHub writes one (and as it is read).
             // In a file that writes Obsidian's `![alt|300](…)`, that.
             // In an Obsidian vault, a picture without a caption is linked the way the vault links.
@@ -587,6 +623,41 @@ impl Writer<'_> {
         self.files.push((path, rel.clone()));
         rel
     }
+
+    /// Copy only managed `.html`/`.htm` library attachments during Markdown export.
+    fn html_embed_asset(&mut self, src: &str, dir: &str) -> String {
+        let root = self.opts.library_dir.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::active_dir);
+        let Some(path) = crate::store::html_embed_path_in(&root, src) else { self.missing += 1; return String::new() };
+        if path.fs_metadata().is_ok_and(|m| m.len() > crate::store::HTML_EMBED_MAX_BYTES) {
+            self.missing += 1;
+            return String::new();
+        }
+        if let Some((_, rel)) = self.files.iter().find(|(p, _)| *p == path) {
+            return rel.clone();
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("embed").to_string();
+        let ext = path.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_else(|| ".html".into());
+        let mut rel = format!("{dir}/{stem}{ext}");
+        let mut n = 1;
+        while self.files.iter().any(|(_, r)| *r == rel) {
+            n += 1;
+            rel = format!("{dir}/{stem}-{n}{ext}");
+        }
+        self.files.push((path, rel.clone()));
+        rel
+    }
+
+    /// In-place path writing for `HtmlEmbed`: only copies attachments out of `.assets`
+    /// when `src` passes the unified managed HTML attachment boundary.
+    fn keep_html_embed(&mut self, src: &str) -> String {
+        let root = self.opts.library_dir.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::active_dir);
+        if (self.opts.base.is_some() || self.opts.attach.is_some())
+            && crate::store::html_embed_path_in(&root, src).is_none()
+        {
+            return src.to_string();
+        }
+        self.keep(src, false)
+    }
 }
 
 /// The column widths of the tables in `blocks` (reading order, nested ones too) for a
@@ -689,7 +760,9 @@ fn stale(b: &Block, opts: &Options, absolute: bool) -> bool {
         if p.fs_is_absolute() != absolute { false }
         else if absolute { crate::paths::portable_in(&PathBuf::from(percent_decode(src)), &root).is_some() } else { crate::paths::resolve(&percent_decode(src), &root).fs_is_file() }
     };
-    matches!(&b.kind, BlockKind::Image { src, .. } if here(src)) || b.children.iter().any(|c| stale(c, opts, absolute))
+    matches!(&b.kind, BlockKind::Image { src, .. } if here(src))
+        || matches!(&b.kind, BlockKind::HtmlEmbed(h) if here(&h.src))
+        || b.children.iter().any(|c| stale(c, opts, absolute))
         || matches!(&b.kind, BlockKind::Table(t) if t.rows.iter().flatten().any(|c| c.blocks.iter().any(|c| stale(c, opts, absolute))))
 }
 
@@ -702,9 +775,18 @@ pub fn resolve_present(blocks: &mut [Block], dir: &Path) {
         if let BlockKind::Table(t) = &mut b.kind {
             for cell in t.rows.iter_mut().flatten() { resolve_present(&mut cell.blocks, dir); }
         }
-        let BlockKind::Image { src, .. } = &mut b.kind else { continue };
-        if src.contains("://") || src.starts_with("data:") || Path::new(src.as_str()).fs_is_absolute() { continue }
+        let (src, is_html_embed) = match &mut b.kind {
+            BlockKind::Image { src, .. } => (src, false),
+            BlockKind::HtmlEmbed(h) => (&mut h.src, true),
+            _ => continue,
+        };
+        if src.contains("://") || src.starts_with("data:") || Path::new(src.as_str()).fs_is_absolute() || crate::paths::is_absolute_anywhere(src) { continue }
         let path = from_dir(dir, src);
+        // Avoid probing the filesystem for untrusted non-HTML / non-asset relative paths.
+        if is_html_embed {
+            let under_assets = path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".assets" | "assets")));
+            if !under_assets || !crate::store::is_html_extension(&path) { continue }
+        }
         if path.fs_is_file() || crate::vfs::lazy(&path) { *src = path.to_string_lossy().into_owned(); }
     }
 }
@@ -1209,7 +1291,7 @@ pub fn write_file(doc: &Document, front: &str, base: Option<&Path>) -> String {
 /// relative to the file's folder).
 pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
     let opts = Options { in_place: true, file: true, library_dir: opts.library_dir, base: opts.base, name: opts.name, copied: opts.copied, original: opts.original, wiki: opts.wiki, dir: opts.dir, mentions: opts.mentions, attach: opts.attach, ..Default::default() };
-    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None };
+    let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None, depth: 0 };
     let mut pieces = w.pieces(&doc.blocks);
     // Empty lines at the very end show nothing (the editor adds one for a click below the text),
     // nor does an empty one with only empty ones indented under it.
@@ -1264,7 +1346,7 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
     // The file's blocks as written now, each with the lines it came from.
     let mut old: Vec<(String, (usize, usize), bool)> = vec![];
     {
-        let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
+        let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None, depth: 0 };
         let mut prev_list = false;
         let mut seq = 0u32;
         // `pieces` drops empty blocks; walk the same way to keep each span.
@@ -1512,7 +1594,7 @@ fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
     if let Some(dir) = opts.dir { resolve_present(&mut blocks, dir); }
     if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
-    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
+    let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None, depth: 0 };
     joined(&w.pieces(&blocks)) == canonical
 }
 

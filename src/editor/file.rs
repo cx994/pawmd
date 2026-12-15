@@ -702,6 +702,7 @@ impl Editor {
     pub(crate) fn files_changed(&mut self, cx: &mut Context<Self>) {
         self.file.sizes.borrow_mut().clear();
         self.file.texts.borrow_mut().clear();
+        self.html_embed.clear_caches();
         // One still being made stays queued; a preview is kept by the file's size and time (`thumb_dir`).
         self.file.thumbs.borrow_mut().retain(|_, t| *t == Thumb::Pending);
         self.img.generation += 1;

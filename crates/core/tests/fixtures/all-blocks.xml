@@ -66,6 +66,9 @@
 <pre lang="mermaid" view="code"><code>sequenceDiagram
     A-&gt;&gt;B: 你好</code></pre>
 <hr/>
+<slide-break/>
+<html-embed path=".assets/files/a1/report.html" name="report.html" selector="#fig-1c" label="Figure 1c" height="420"/>
+<html-embed path=".assets/files/a1/report.html" name="report.html"/>
 <callout emoji="💡" background-color="light-orange" border-color="orange">
   <p>提示</p>
   <checkbox done="false">里的待办</checkbox>

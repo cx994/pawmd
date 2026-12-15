@@ -16,6 +16,11 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.9", &[
+        ("支持通过 /html 嵌入自包含本地 HTML 页面（≤ 16 MiB），可按整页、粘贴源码或点选局部元素嵌入，并可复用同一份文件展示多个图表", "Embed self-contained local HTML pages (up to 16 MiB) via /html from files, pasted source, or picked page regions, reusing one file across multiple figures."),
+        ("嵌入块默认以静态预览展示，Windows 下通过 WebView2 按需激活原位交互；默认禁用脚本，允许脚本需按文件内容哈希显式授权并限制网络与本地访问", "HTML embeds render as cached static previews with on-demand in-place WebView2 interaction on Windows; scripts stay disabled by default and require content-hash confirmation with network and local access blocked."),
+        ("新增 /slide 自定义演示分页线与全屏放映：支持 F5 从头播放、Shift+F5 从当前页播放、方向键翻页，按 Esc 分层退出交互与演示并恢复原位置", "Added /slide custom slide breaks and fullscreen presentation: press F5 to present from the start or Shift+F5 from the current slide, navigate with arrow keys, and press Esc to leave interaction before exiting back to your place."),
+    ]),
     ("0.2.8", &[
         ("搜索结果显示文件夹路径，按 Esc 回到原处继续写", "Search results show folder paths. Press Esc to resume writing where you left off."),
         ("窄窗口里，长路径自动折叠，选区工具栏更紧凑，宽设置项分行显示", "In narrow windows, long paths collapse, selection tools take less space and wide settings wrap."),

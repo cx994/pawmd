@@ -102,6 +102,8 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
         BlockKind::Quote => "quote",
         BlockKind::Callout { .. } => "callout",
         BlockKind::Divider => "divider",
+        BlockKind::SlideBreak => "columns-2",
+        BlockKind::HtmlEmbed(_) => "braces",
         BlockKind::Image { .. } => "image",
         BlockKind::Table(_) => "table",
         BlockKind::Grid | BlockKind::Column { .. } => "columns-2",
@@ -119,13 +121,13 @@ pub fn kind_color(k: &BlockKind) -> Hsla {
     theme::c(match k {
         BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } | BlockKind::Grid | BlockKind::Column { .. } => menus::INDIGO,
         BlockKind::Code { .. } => menus::GREEN,
-        BlockKind::Divider | BlockKind::Callout { .. } => menus::ORANGE,
+        BlockKind::Divider | BlockKind::SlideBreak | BlockKind::Callout { .. } => menus::ORANGE,
         BlockKind::Image { .. } => menus::YELLOW,
         BlockKind::Table(_) | BlockKind::DataTable(_) => menus::TEAL,
         BlockKind::Raw { .. } => menus::NEUTRAL,
         BlockKind::Countdown(_) => menus::ORANGE,
         BlockKind::Board(_) => menus::GREEN,
-        BlockKind::File(_) => menus::WATHET,
+        BlockKind::File(_) | BlockKind::HtmlEmbed(_) => menus::WATHET,
         _ => menus::BLUE,
     })
 }

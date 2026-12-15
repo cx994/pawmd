@@ -1008,6 +1008,12 @@ pub enum BlockKind {
         md: Option<String>,
     },
     Divider,
+    /// 演示分页线 (`<slide-break/>`, Markdown `<!-- paw:slide -->`): separates
+    /// fullscreen presentation slides without affecting regular `---` dividers.
+    SlideBreak,
+    /// 嵌入 HTML (`<html-embed path=…/>`): self-contained local HTML attachment
+    /// with optional CSS selector (`#fig-1c`) for region isolation.
+    HtmlEmbed(HtmlEmbed),
     Image {
         /// Which DocxXML attribute carries the source: `path`, `href` or `src`.
         src_kind: String,
@@ -1119,6 +1125,50 @@ pub struct FileBlock {
 pub enum FileView {
     Card,
     Preview,
+}
+
+/// An embedded self-contained local HTML file (stored under library `.assets/`)
+/// rendered as a static preview by default and interactive on demand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HtmlEmbed {
+    /// Local path under library assets (`.assets/...` on disk, resolved in memory).
+    pub src: String,
+    /// Human-readable file name (e.g. `report.html`).
+    pub name: String,
+    /// Optional CSS selector isolating a chart, table, or container (`None` = whole page).
+    pub selector: Option<String>,
+    /// Optional display label for the selected region.
+    pub label: Option<String>,
+    /// Optional explicit viewport height in px.
+    pub height: Option<f32>,
+}
+
+impl HtmlEmbed {
+    pub const DEFAULT_HEIGHT: f32 = 420.;
+    pub const MIN_HEIGHT: f32 = 160.;
+    pub const MAX_HEIGHT: f32 = 1200.;
+
+    pub fn new(src: impl Into<String>, name: impl Into<String>) -> Self {
+        HtmlEmbed { src: src.into(), name: name.into(), selector: None, label: None, height: None }
+    }
+
+    pub fn display_label(&self) -> String {
+        if let Some(l) = self.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return l.to_string();
+        }
+        if let Some(sel) = self.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("{} ({sel})", self.name);
+        }
+        self.name.clone()
+    }
+
+    /// Title shown in card headers alongside a separate selector badge (avoids repeating the selector).
+    pub fn header_title(&self) -> String {
+        if let Some(l) = self.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return l.to_string();
+        }
+        self.name.clone()
+    }
 }
 
 /// 红 / 橙 / 黄 / 绿 / 蓝 / 紫 / 灰; orange is the default.
@@ -1438,6 +1488,7 @@ impl Document {
                 match &mut b.kind {
                     BlockKind::Image { src, .. } => if let Some(new) = f(src) { *src = new },
                     BlockKind::File(file) if file.src_kind == "path" => if let Some(new) = f(&file.src) { file.src = new },
+                    BlockKind::HtmlEmbed(embed) => if let Some(new) = f(&embed.src) { embed.src = new },
                     BlockKind::Table(t) => for cell in t.rows.iter_mut().flatten() { walk(&mut cell.blocks, f) },
                     _ => {}
                 }
@@ -1464,6 +1515,7 @@ impl Document {
             match &b.kind {
                 BlockKind::Image { src, .. } => out.push(src.clone()),
                 BlockKind::File(f) if f.src_kind == "path" => out.push(f.src.clone()),
+                BlockKind::HtmlEmbed(h) if !h.src.is_empty() => out.push(h.src.clone()),
                 _ => {}
             }
             for r in &b.text.runs {

@@ -326,6 +326,11 @@ impl Writer<'_> {
                 out.push_str("</div></div>");
             }
             BlockKind::Divider => out.push_str("<hr>"),
+            BlockKind::SlideBreak => out.push_str("<hr class=\"slide-break\">"),
+            BlockKind::HtmlEmbed(h) => {
+                // Keep print/PDF export strictly script-free: never inject untrusted HTML/scripts.
+                let _ = write!(out, "<div class=\"raw\"{align}>{}</div>", esc(&h.display_label()));
+            }
             BlockKind::Image { src, width, height, caption, crop, .. } => {
                 let _ = write!(out, "<div class=\"img\"{align}>");
                 match data_uri(src) {

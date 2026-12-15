@@ -430,6 +430,67 @@ fn resolve_images(blocks: &mut [Block], base: &Path) {
     }
 }
 
+/// Safely localize relative `.html`/`.htm` embed attachments that live strictly
+/// inside an imported Markdown file's directory `base` (never traversing out,
+/// following symlinks/reparse points, or exceeding `HTML_EMBED_MAX_BYTES`).
+fn localize_html_embeds_in(assets: &Path, base: &Path, blocks: &mut [Block]) {
+    let Ok(canon_base) = base.fs_canonicalize() else { return };
+    fn walk(assets: &Path, base: &Path, canon_base: &Path, blocks: &mut [Block]) {
+        for b in blocks.iter_mut() {
+            walk(assets, base, canon_base, &mut b.children);
+            if let BlockKind::Table(t) = &mut b.kind {
+                for cell in t.rows.iter_mut().flatten() {
+                    walk(assets, base, canon_base, &mut cell.blocks);
+                }
+            }
+            let BlockKind::HtmlEmbed(h) = &mut b.kind else { continue };
+            let raw = percent_decode(h.src.trim());
+            if raw.is_empty()
+                || raw.contains("://")
+                || raw.starts_with("\\\\")
+                || raw.starts_with("//")
+                || raw.contains(':')
+                || fdl_core::paths::is_absolute_anywhere(&raw)
+                || raw.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                continue;
+            }
+            let rel_path = fdl_core::paths::parts(&raw).fold(base.to_path_buf(), |p, s| p.join(s));
+            if !fdl_core::store::is_html_extension(&rel_path) {
+                continue;
+            }
+            // Reject symlinks/reparse points along every segment inside `base`.
+            let mut cur = base.to_path_buf();
+            let mut safe = true;
+            for seg in fdl_core::paths::parts(&raw) {
+                cur.push(seg);
+                let Ok(meta) = cur.fs_symlink_metadata() else { safe = false; break };
+                if meta.file_type().is_symlink() { safe = false; break }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x0400 != 0 { safe = false; break }
+                }
+            }
+            if !safe { continue }
+            let Ok(canon_file) = cur.fs_canonicalize() else { continue };
+            if !canon_file.starts_with(canon_base) || !canon_file.fs_is_file() || !fdl_core::store::is_html_extension(&canon_file) {
+                continue;
+            }
+            let Ok(bytes) = fdl_core::store::read_bounded(&canon_file, fdl_core::store::HTML_EMBED_MAX_BYTES) else { continue };
+            let name = fdl_core::store::sanitize_html_filename(&h.name);
+            let dir = assets.join("files").join(uuid::Uuid::new_v4().to_string());
+            if fdl_core::vfs::create_dir_all(&dir).is_err() { continue }
+            let dest = dir.join(&name);
+            if fdl_core::vfs::write(&dest, &bytes).is_ok() {
+                h.src = dest.to_string_lossy().to_string();
+                h.name = name;
+            }
+        }
+    }
+    walk(assets, base, &canon_base, blocks);
+}
+
 /// A Markdown / TXT file as a page: titled after the file, its leading
 /// `# 标题` dropped when it repeats the name; its pictures copied into `assets`.
 pub fn markdown_document(path: &Path, assets: &Path) -> std::io::Result<Document> {
@@ -445,6 +506,7 @@ pub fn markdown_document(path: &Path, assets: &Path) -> std::io::Result<Document
     if let Some(dir) = path.parent() {
         resolve_images(&mut blocks, dir);
         crate::markdown::wiki_images(&mut blocks, dir, None);
+        localize_html_embeds_in(assets, dir, &mut blocks);
     }
     crate::editor::image::localize_images_in(assets, &mut blocks);
     if blocks.is_empty() {

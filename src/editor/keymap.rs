@@ -71,6 +71,8 @@ actions!(
         TurnCode,
         TurnQuote,
         InsertDivider,
+        InsertSlideBreak,
+        InsertHtmlEmbed,
         InsertTable,
         AlignLeft,
         AlignCenter,

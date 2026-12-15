@@ -388,7 +388,7 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
 fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(35) {
+    match rng.below(36) {
         0 => {
             c.delete_to_start();
             "delete_to_start".into()
@@ -448,7 +448,7 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             // The slash menu: a block after the caret's (or in place of an empty paragraph).
             let head = c.sel.head.block;
             let empty = c.block(head).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty());
-            let (name, b) = match rng.below(9) {
+            let (name, b) = match rng.below(11) {
                 0 => ("divider", Block::new(BlockKind::Divider, RichText::default())),
                 1 => ("countdown", Block::new(BlockKind::Countdown(Default::default()), RichText::default())),
                 2 => ("board", Block::new(BlockKind::Board(std::sync::Arc::default()), RichText::default())),
@@ -465,6 +465,14 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
                 }
                 6 => ("callout", Block::new(BlockKind::Callout { emoji: "💡".into(), bg: None, border: None, text_color: None, md: None }, RichText::default()).with_children(vec![Block::text("")])),
                 7 => ("quote", Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text("")])),
+                8 => ("slide-break", Block::new(BlockKind::SlideBreak, RichText::default())),
+                9 => {
+                    let mut h = HtmlEmbed::new(".assets/files/f1/report.html", "report.html");
+                    h.selector = rng.chance(60).then(|| rng.pick(&["#fig-1c", "#sec-table", "main > figure:nth-of-type(1)"]).to_string());
+                    h.label = rng.chance(40).then(|| "Chart & <1>".to_string());
+                    h.height = rng.chance(50).then(|| (200 + rng.below(500)) as f32);
+                    ("html-embed", Block::new(BlockKind::HtmlEmbed(h), RichText::default()))
+                }
                 _ => ("sub-page-list", Block::new(BlockKind::SubPageList, RichText::default())),
             };
             if head == TITLE || c.is_code(head) { return format!("slash {name}: not here") }
@@ -730,6 +738,17 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             let keep = if rng.chance(50) { Some(c.sel.head.block) } else { None };
             let n = c.remove_empty_lines_except(keep);
             format!("remove_empty_lines_except({keep:?}) = {n}")
+        }
+        34 => {
+            let hs = visible(c, |b| matches!(b.kind, BlockKind::HtmlEmbed(_)));
+            let Some(&id) = hs.get(rng.below(hs.len().max(1))) else { return "set_html_embed(none)".into() };
+            let Some(BlockKind::HtmlEmbed(mut h)) = c.block(id).map(|b| b.kind.clone()) else { unreachable!() };
+            match rng.below(3) {
+                0 => h.selector = rng.chance(60).then(|| rng.pick(&["#fig-1c", "#sec-table", "article > figure"]).to_string()),
+                1 => h.height = rng.chance(50).then(|| (180 + rng.below(600)) as f32),
+                _ => h.label = rng.chance(50).then(|| "Region & <1>".to_string()),
+            }
+            format!("set_html_embed({id:?}) = {}", c.set_html_embed(id, h))
         }
         _ => {
             // Tab in a table's last cell, or ⌘⏎ to leave a code block: the caret goes to the start.
@@ -1256,9 +1275,15 @@ pub(crate) fn check_blocks(blocks: &[Block], parent: Option<&BlockKind>, ids: &m
         if !b.children.is_empty() && !b.kind.nests() && !b.kind.is_container() {
             return Err(format!("{at}: children under a block that can't hold (or save) them"));
         }
+        if parent.is_some() && matches!(b.kind, BlockKind::SlideBreak) {
+            return Err(format!("{at}: slide break nested below top level"));
+        }
         if let BlockKind::Table(t) = &b.kind {
             check_table(t, &at)?;
             for (_, _, cell) in t.cells() {
+                if cell.blocks.iter().any(|cb| matches!(cb.kind, BlockKind::SlideBreak)) {
+                    return Err(format!("{at}: slide break inside table cell"));
+                }
                 check_blocks(&cell.blocks, None, ids)?;
             }
         }
