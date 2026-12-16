@@ -3,15 +3,446 @@
 //! quick append) through `editor::Core`.
 
 use anyhow::{Result, bail};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::block_ref;
-use crate::editor::core::{Core, EditKind, Pos, Selection};
+use crate::editor::core::{Core, DropPlace, EditKind, Pos, Selection};
 use crate::model::{Block, BlockId, BlockKind, Document, Inline, InlineKind, InlineReminder, RepeatRule, RichText, TodoReminderItem};
 use crate::store::{Entry, Store};
+use crate::tags;
 
 pub const MINUTE_MS: i64 = 60_000;
 pub const HOUR_MS: i64 = 3_600_000;
 pub const DAY_MS: i64 = 86_400_000;
 pub const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// Task classification selector derived from `#tag` text (zero format lock-in).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TaskCategory {
+    #[default]
+    Untagged,
+    /// Canonical lowercase NFC tag key without leading `#` (e.g. `"工作"` or `"工作/产品"`).
+    Tag(String),
+}
+
+impl TaskCategory {
+    pub fn from_raw(raw: &str) -> Self {
+        let k = tags::key(raw.trim().trim_matches(['/', '-']));
+        if k.is_empty() { Self::Untagged } else { Self::Tag(k) }
+    }
+
+    pub fn tag_key(&self) -> Option<&str> {
+        match self {
+            Self::Untagged => None,
+            Self::Tag(k) => Some(k.as_str()),
+        }
+    }
+
+    pub fn stable_key(&self) -> String {
+        match self {
+            Self::Untagged => "untagged".into(),
+            Self::Tag(k) => format!("tag:{k}"),
+        }
+    }
+
+    pub fn matches_tags(&self, effective_tags: &[String]) -> bool {
+        match self {
+            Self::Untagged => effective_tags.is_empty(),
+            Self::Tag(filter) => effective_tags.iter().any(|t| tags::matches(t, filter)),
+        }
+    }
+}
+
+/// Snapshot-scoped identity of a single task block across documents.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct TaskKey {
+    pub top: String,
+    pub doc_id: String,
+    pub block_ref: String,
+}
+
+/// One deduplicated task or reminder block inside a `TaskForest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskNode {
+    pub key: TaskKey,
+    pub doc_title: String,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub text: String,
+    pub is_todo: bool,
+    pub done: bool,
+    pub own_tags: Vec<String>,
+    pub effective_tags: Vec<String>,
+    pub reminders: Vec<InlineReminder>,
+    pub earliest_reminder: Option<InlineReminder>,
+}
+
+/// Cross-document forest reconstructed from flat `TodoReminderItem` records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskForest {
+    pub nodes: Vec<TaskNode>,
+    pub roots: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TaskStatus {
+    #[default]
+    Pending,
+    Done,
+    Today,
+    Upcoming,
+    Overdue,
+    All,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaskQuery<'a> {
+    pub category: Option<&'a TaskCategory>,
+    pub status: TaskStatus,
+    pub now_ms: i64,
+    /// GUI "Today" includes overdue items; CLI separates `today` and `overdue`.
+    pub include_overdue_today: bool,
+    /// When true, exclude non-todo paragraph reminders (used by category views/capsules).
+    pub todos_only: bool,
+}
+
+/// One flattened row produced by `project_tasks` for virtualized list rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRow {
+    pub node: usize,
+    pub depth: usize,
+    pub context_only: bool,
+    pub done_children: usize,
+    pub total_children: usize,
+    pub hidden_matched_descendants: usize,
+}
+
+/// Aggregated statistics for one canonical category key across a `TaskForest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryStat {
+    pub key: String,
+    pub pending: usize,
+    pub overdue: usize,
+    pub today: usize,
+    pub earliest: Option<InlineReminder>,
+}
+
+/// Removed block plus its original structural coordinates for lossless Undo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeletedBlock {
+    pub block: Block,
+    pub parent_pin: Option<String>,
+    pub index: usize,
+}
+
+/// Build a deduplicated task forest from cross-document items, merging multiple
+/// reminders on the same block into a single `TaskNode` and linking parent/child indices.
+pub fn build_forest(items: &[TodoReminderItem]) -> TaskForest {
+    let mut nodes: Vec<TaskNode> = Vec::new();
+    let mut index_by_key: HashMap<TaskKey, usize> = HashMap::new();
+    let mut parent_refs: Vec<Option<String>> = Vec::new();
+
+    for it in items {
+        let key = TaskKey { top: it.top.clone(), doc_id: it.doc_id.clone(), block_ref: it.block_ref.clone() };
+        if let Some(&ix) = index_by_key.get(&key) {
+            let node = &mut nodes[ix];
+            if let Some(r) = it.reminder {
+                if !node.reminders.contains(&r) {
+                    node.reminders.push(r);
+                }
+                if node.earliest_reminder.is_none_or(|cur| r.expire < cur.expire) {
+                    node.earliest_reminder = Some(r);
+                }
+            }
+            continue;
+        }
+        let ix = nodes.len();
+        index_by_key.insert(key.clone(), ix);
+        parent_refs.push(it.context.parent_ref.clone());
+        let reminders = it.reminder.into_iter().collect();
+        nodes.push(TaskNode {
+            key,
+            doc_title: it.doc_title.clone(),
+            parent: None,
+            children: Vec::new(),
+            text: it.text.clone(),
+            is_todo: it.is_todo,
+            done: it.done,
+            own_tags: it.context.own_tags.clone(),
+            effective_tags: it.context.effective_tags.clone(),
+            reminders,
+            earliest_reminder: it.reminder,
+        });
+    }
+
+    let mut roots = Vec::new();
+    for ix in 0..nodes.len() {
+        let parent_ix = parent_refs[ix].as_ref().and_then(|pref| {
+            let pkey = TaskKey {
+                top: nodes[ix].key.top.clone(),
+                doc_id: nodes[ix].key.doc_id.clone(),
+                block_ref: pref.clone(),
+            };
+            index_by_key.get(&pkey).copied().filter(|&p| p != ix)
+        });
+        if let Some(p) = parent_ix {
+            nodes[ix].parent = Some(p);
+            nodes[p].children.push(ix);
+        } else {
+            roots.push(ix);
+        }
+    }
+    TaskForest { nodes, roots }
+}
+
+fn node_matches_query(node: &TaskNode, q: &TaskQuery<'_>, today: i64) -> bool {
+    if q.todos_only && !node.is_todo {
+        return false;
+    }
+    if let Some(cat) = q.category && !cat.matches_tags(&node.effective_tags) {
+        return false;
+    }
+    match q.status {
+        TaskStatus::All => true,
+        TaskStatus::Pending => !node.done,
+        TaskStatus::Done => node.is_todo && node.done,
+        TaskStatus::Overdue => !node.done && node.reminders.iter().any(|r| r.expire < q.now_ms),
+        TaskStatus::Today => {
+            !node.done && node.reminders.iter().any(|r| {
+                let d = local_day(r.expire);
+                if q.include_overdue_today { d <= today } else { d == today }
+            })
+        }
+        TaskStatus::Upcoming => !node.done && node.reminders.iter().any(|r| local_day(r.expire) > today),
+    }
+}
+
+/// Project a `TaskForest` into visible flattened rows matching `query`.
+/// Returns `(rows, matched_count)` where `context_only` ancestors are excluded from `matched_count`.
+pub fn project_tasks(
+    forest: &TaskForest,
+    query: &TaskQuery<'_>,
+    collapsed: &HashSet<TaskKey>,
+) -> (Vec<TaskRow>, usize) {
+    let n = forest.nodes.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let today = local_day(query.now_ms);
+    let mut matched = vec![false; n];
+    let mut include = vec![false; n];
+    let mut matched_count = 0usize;
+
+    for (ix, node) in forest.nodes.iter().enumerate() {
+        if node_matches_query(node, query, today) {
+            matched[ix] = true;
+            matched_count += 1;
+            let mut cur = Some(ix);
+            while let Some(c) = cur {
+                if include[c] {
+                    break;
+                }
+                include[c] = true;
+                cur = forest.nodes[c].parent;
+            }
+        }
+    }
+
+    // Earliest matched reminder inside each included subtree (for root ordering).
+    fn subtree_earliest(
+        ix: usize,
+        forest: &TaskForest,
+        matched: &[bool],
+        include: &[bool],
+        q: &TaskQuery<'_>,
+        today: i64,
+    ) -> i64 {
+        let mut best = i64::MAX;
+        if matched[ix] {
+            for r in &forest.nodes[ix].reminders {
+                let ok = match q.status {
+                    TaskStatus::Today => {
+                        let d = local_day(r.expire);
+                        if q.include_overdue_today { d <= today } else { d == today }
+                    }
+                    TaskStatus::Overdue => r.expire < q.now_ms,
+                    TaskStatus::Upcoming => local_day(r.expire) > today,
+                    _ => true,
+                };
+                if ok {
+                    best = best.min(r.expire);
+                }
+            }
+        }
+        for &ch in &forest.nodes[ix].children {
+            if include[ch] {
+                best = best.min(subtree_earliest(ch, forest, matched, include, q, today));
+            }
+        }
+        best
+    }
+
+    fn count_matched_descendants(ix: usize, forest: &TaskForest, matched: &[bool], include: &[bool]) -> usize {
+        let mut c = 0;
+        for &ch in &forest.nodes[ix].children {
+            if !include[ch] { continue; }
+            if matched[ch] { c += 1; }
+            c += count_matched_descendants(ch, forest, matched, include);
+        }
+        c
+    }
+
+    let mut roots: Vec<(i64, usize)> = forest.roots.iter()
+        .copied()
+        .filter(|&r| include[r])
+        .map(|r| (subtree_earliest(r, forest, &matched, &include, query, today), r))
+        .collect();
+    roots.sort_by(|&(ea, a), &(eb, b)| {
+        ea.cmp(&eb)
+            .then_with(|| forest.nodes[a].doc_title.cmp(&forest.nodes[b].doc_title))
+            .then_with(|| block_ref_order(&forest.nodes[a].key.block_ref).cmp(&block_ref_order(&forest.nodes[b].key.block_ref)))
+    });
+
+    fn emit(
+        ix: usize,
+        depth: usize,
+        forest: &TaskForest,
+        matched: &[bool],
+        include: &[bool],
+        collapsed: &HashSet<TaskKey>,
+        out: &mut Vec<TaskRow>,
+    ) {
+        let node = &forest.nodes[ix];
+        let mut done_children = 0usize;
+        let mut total_children = 0usize;
+        for &ch in &node.children {
+            if forest.nodes[ch].is_todo {
+                total_children += 1;
+                if forest.nodes[ch].done {
+                    done_children += 1;
+                }
+            }
+        }
+        let is_collapsed = collapsed.contains(&node.key);
+        let hidden_matched_descendants = if is_collapsed {
+            count_matched_descendants(ix, forest, matched, include)
+        } else {
+            0
+        };
+        out.push(TaskRow {
+            node: ix,
+            depth,
+            context_only: !matched[ix],
+            done_children,
+            total_children,
+            hidden_matched_descendants,
+        });
+        if !is_collapsed {
+            for &ch in &node.children {
+                if include[ch] {
+                    emit(ch, depth + 1, forest, matched, include, collapsed, out);
+                }
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (_, r) in roots {
+        emit(r, 0, forest, &matched, &include, collapsed, &mut rows);
+    }
+    (rows, matched_count)
+}
+
+/// Summarize pending tasks per canonical category (rolling up descendants into parent
+/// categories without double-counting multi-tagged tasks) plus the untagged pending count.
+pub fn category_catalog(forest: &TaskForest, now_ms: i64) -> (Vec<CategoryStat>, usize) {
+    let today = local_day(now_ms);
+    let mut map: BTreeMap<String, CategoryStat> = BTreeMap::new();
+    let mut untagged_pending = 0usize;
+
+    for node in &forest.nodes {
+        if !node.is_todo || node.done {
+            continue;
+        }
+        let is_overdue = node.reminders.iter().any(|r| r.expire < now_ms);
+        let is_today = node.reminders.iter().any(|r| local_day(r.expire) <= today);
+        if node.effective_tags.is_empty() {
+            untagged_pending += 1;
+            continue;
+        }
+        // Deduplicate ancestors per task so `#work/a #work/b` counts once under `work`.
+        let mut seen_for_node: HashSet<&str> = HashSet::new();
+        for t in &node.effective_tags {
+            for k in tags::ancestors(t).chain([t.as_str()]) {
+                if !seen_for_node.insert(k) { continue; }
+                let stat = map.entry(k.to_string()).or_insert_with(|| CategoryStat {
+                    key: k.to_string(),
+                    pending: 0,
+                    overdue: 0,
+                    today: 0,
+                    earliest: None,
+                });
+                stat.pending += 1;
+                if is_overdue { stat.overdue += 1; }
+                if is_today { stat.today += 1; }
+                if let Some(r) = node.earliest_reminder
+                    && stat.earliest.is_none_or(|cur| r.expire < cur.expire)
+                {
+                    stat.earliest = Some(r);
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<CategoryStat> = map.into_values().collect();
+    list.sort_by(|a, b| b.pending.cmp(&a.pending).then_with(|| a.key.cmp(&b.key)));
+    (list, untagged_pending)
+}
+
+/// Append `#<tag>` to `text` when `category` is `TaskCategory::Tag` and `text` does not
+/// already carry that tag (or a more specific descendant tag). Call AFTER `extract_natural_reminder`.
+pub fn ensure_category_tag(text: &str, category: &TaskCategory) -> String {
+    let trimmed = text.trim();
+    let Some(target) = category.tag_key() else {
+        return trimmed.to_string();
+    };
+    let rt = RichText::plain(trimmed);
+    let already_covered = tags::scan(&rt).into_iter().any(|r| {
+        let shown = rt.text[r].trim_start_matches(tags::HASHES).trim_matches(['/', '-']);
+        tags::matches(&tags::key(shown), target)
+    });
+    if already_covered {
+        trimmed.to_string()
+    } else if trimmed.is_empty() {
+        format!("#{target}")
+    } else {
+        format!("{trimmed} #{target}")
+    }
+}
+
+/// Remove redundant `#active_tag` tokens from a display summary string without mutating source text.
+pub fn strip_redundant_category_tag(text: &str, active_tag: Option<&str>) -> String {
+    let Some(active) = active_tag else {
+        return text.to_string();
+    };
+    let rt = RichText::plain(text);
+    let ranges = tags::scan(&rt);
+    if ranges.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for r in ranges {
+        let shown = text[r.clone()].trim_start_matches(tags::HASHES).trim_matches(['/', '-']);
+        if tags::key(shown) == active {
+            out.push_str(&text[cursor..r.start]);
+            cursor = r.end;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() { text.to_string() } else { cleaned }
+}
 
 /// Collect all cross-document to-dos and reminders from listed library entries.
 pub fn collect(entries: &[Entry]) -> Vec<TodoReminderItem> {
@@ -304,10 +735,7 @@ pub fn snooze_block_reminder(doc: &mut Document, pin: &str, new_notify_ms: i64) 
     Ok((new_ref, rem))
 }
 
-/// Append a new unchecked to-do block with `text` (inline Markdown parsed) and optional `reminder`.
-/// Returns the new block's pinned ref.
-pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineReminder>) -> String {
-    let mut core = Core::new(doc.clone());
+fn build_todo_block(text: &str, reminder: Option<InlineReminder>) -> Block {
     let mut rt = crate::paste::md_inline(text.trim());
     let has_inline_rem = rt.runs.iter().any(|r| r.marks.inline.as_ref().and_then(Inline::reminder).is_some());
     if let Some(rem) = reminder && !has_inline_rem {
@@ -319,7 +747,14 @@ pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineRemind
             ..Default::default()
         });
     }
-    let block = Block::new(BlockKind::Todo { done: false }, rt);
+    Block::new(BlockKind::Todo { done: false }, rt)
+}
+
+/// Append a new unchecked to-do block with `text` (inline Markdown parsed) and optional `reminder`.
+/// Returns the new block's pinned ref.
+pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineReminder>) -> String {
+    let mut core = Core::new(doc.clone());
+    let block = build_todo_block(text, reminder);
     let new_id = block.id;
     core.checkpoint(EditKind::Other);
     // Replace a single trailing empty paragraph if the whole document is blank.
@@ -330,6 +765,94 @@ pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineRemind
     }
     *doc = core.doc;
     block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len()))
+}
+
+/// Append a new unchecked child to-do block under `parent_pin` through `editor::Core`.
+pub fn append_subtask(doc: &mut Document, parent_pin: &str, text: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        bail!("请输入子任务内容");
+    }
+    let Some(parent_id) = block_ref::locate(doc, parent_pin) else {
+        bail!("找不到父任务 {parent_pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    let Some(parent) = core.block(parent_id).cloned() else {
+        bail!("找不到父任务 {parent_pin}");
+    };
+    if !matches!(parent.kind, BlockKind::Todo { .. }) {
+        bail!("块 {parent_pin} 不是待办任务");
+    }
+    let child = build_todo_block(trimmed, reminder);
+    let new_id = child.id;
+    if let Some(last_child) = parent.children.last() {
+        core.insert_blocks_at(vec![child], last_child.id, DropPlace::After);
+    } else {
+        core.insert_blocks_at(vec![child], parent_id, DropPlace::FirstChild);
+    }
+    *doc = core.doc;
+    Ok(block_ref::pin_of(doc, new_id).unwrap_or_else(|| parent_pin.to_string()))
+}
+
+/// Add and/or remove inline `#tag` tokens on a to-do block while preserving
+/// rich formatting, inline links, formulas, reminders and nested children.
+pub fn set_todo_tags(doc: &mut Document, pin: &str, add: &[String], remove: &[String]) -> Result<String> {
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
+    if !matches!(b.kind, BlockKind::Todo { .. }) {
+        bail!("块 {pin} 不是待办任务");
+    }
+    let rm_keys: HashSet<String> = remove.iter().map(|s| tags::key(s.trim())).filter(|k| !k.is_empty()).collect();
+    let add_keys: Vec<String> = add.iter().map(|s| tags::key(s.trim())).filter(|k| !k.is_empty() && !rm_keys.contains(k)).collect();
+
+    core.checkpoint(EditKind::Other);
+    if let Some(t) = core.text_mut(id) {
+        if !rm_keys.is_empty() {
+            let mut ranges: Vec<std::ops::Range<usize>> = tags::scan(t)
+                .into_iter()
+                .filter(|r| {
+                    let shown = t.text[r.clone()].trim_start_matches(tags::HASHES).trim_matches(['/', '-']);
+                    rm_keys.contains(&tags::key(shown))
+                })
+                .collect();
+            ranges.sort_by_key(|a| std::cmp::Reverse(a.start));
+            for r in ranges {
+                let start = if r.start > 0 && t.text.as_bytes()[r.start - 1] == b' ' { r.start - 1 } else { r.start };
+                let end = if start == r.start && r.end < t.text.len() && t.text.as_bytes()[r.end] == b' ' { r.end + 1 } else { r.end };
+                t.replace(start..end, &RichText::default());
+            }
+        }
+        let existing: HashSet<String> = tags::scan(t)
+            .into_iter()
+            .map(|r| tags::key(t.text[r].trim_start_matches(tags::HASHES).trim_matches(['/', '-'])))
+            .collect();
+        let to_insert: Vec<&String> = add_keys.iter().filter(|k| !existing.contains(*k)).collect();
+        if !to_insert.is_empty() {
+            // Insert before trailing inline reminder(s) if any, so reminders stay at the end.
+            let insert_at = first_reminder_offset_rt(t).unwrap_or(t.len());
+            let mut snippet = String::new();
+            let need_lead = insert_at > 0 && !t.text[..insert_at].ends_with(' ');
+            if need_lead { snippet.push(' '); }
+            for (i, k) in to_insert.iter().enumerate() {
+                if i > 0 { snippet.push(' '); }
+                snippet.push('#');
+                snippet.push_str(k);
+            }
+            if insert_at < t.len() && !t.text[insert_at..].starts_with(' ') {
+                snippet.push(' ');
+            }
+            t.replace(insert_at..insert_at, &RichText::plain(snippet));
+        }
+    }
+    *doc = core.doc;
+    Ok(block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string()))
+}
+
+fn first_reminder_offset_rt(rt: &RichText) -> Option<usize> {
+    rt.spans().find_map(|(r, m)| m.inline.as_ref().and_then(Inline::reminder).map(|_| r.start))
 }
 
 /// Load `doc_id` from `store`, toggle to-do `block_ref`, and save atomically.
@@ -448,6 +971,104 @@ pub fn store_restore_block(store: &mut Store, doc_id: &str, block: Block) -> Res
     let new_ref = restore_block(&mut doc, block);
     store.save(doc_id, &doc)?;
     Ok(new_ref)
+}
+
+/// Remove a block by pinned ref (`#3.1~k7f2`), recording its parent ref and sibling
+/// index so Undo can restore nested subtasks back to their original parent and slot.
+pub fn delete_block_with_origin(doc: &mut Document, pin: &str) -> Result<DeletedBlock> {
+    fn take(blocks: &mut Vec<Block>, id: BlockId, parent: Option<BlockId>) -> Option<(Block, Option<BlockId>, usize)> {
+        if let Some(pos) = blocks.iter().position(|b| b.id == id) {
+            return Some((blocks.remove(pos), parent, pos));
+        }
+        for b in blocks.iter_mut() {
+            let pid = b.id;
+            if let Some(found) = take(&mut b.children, id, Some(pid)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    let mut core = Core::new(doc.clone());
+    core.checkpoint(EditKind::Other);
+    let Some((removed, parent_id, index)) = take(&mut core.doc.blocks, id, None) else {
+        bail!("找不到块 {pin}");
+    };
+    if core.doc.blocks.is_empty() {
+        core.doc.blocks.push(Block::text(""));
+    }
+    let parent_pin = parent_id.and_then(|pid| block_ref::pin_of(&core.doc, pid));
+    *doc = core.doc;
+    Ok(DeletedBlock { block: removed, parent_pin, index })
+}
+
+/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot.
+pub fn restore_deleted_block(doc: &mut Document, deleted: DeletedBlock) -> Result<String> {
+    let new_id = deleted.block.id;
+    let mut core = Core::new(doc.clone());
+    if let Some(parent_pin) = deleted.parent_pin.as_deref() {
+        let Some(parent_id) = block_ref::locate(&core.doc, parent_pin) else {
+            bail!("原父任务 {parent_pin} 已不存在，无法原位恢复");
+        };
+        let child_ids: Vec<BlockId> = core.block(parent_id)
+            .map(|p| p.children.iter().map(|c| c.id).collect())
+            .unwrap_or_default();
+        if deleted.index == 0 || child_ids.is_empty() {
+            core.insert_blocks_at(vec![deleted.block], parent_id, DropPlace::FirstChild);
+        } else {
+            let anchor = child_ids[(deleted.index - 1).min(child_ids.len() - 1)];
+            core.insert_blocks_at(vec![deleted.block], anchor, DropPlace::After);
+        }
+    } else {
+        core.checkpoint(EditKind::Other);
+        if matches!(core.doc.blocks.as_slice(), [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) {
+            core.doc.blocks[0] = deleted.block;
+        } else {
+            let at = deleted.index.min(core.doc.blocks.len());
+            core.doc.blocks.insert(at, deleted.block);
+        }
+    }
+    *doc = core.doc;
+    Ok(block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len())))
+}
+
+/// Load `doc_id` from `store`, append a child to-do under `parent_pin`, and save atomically.
+pub fn store_append_subtask(store: &mut Store, doc_id: &str, parent_pin: &str, text: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = append_subtask(&mut doc, parent_pin, text, reminder)?;
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Load `doc_id` from `store`, update inline `#tag`s on `block_ref`, and save atomically.
+pub fn store_set_todo_tags(store: &mut Store, doc_id: &str, block_ref: &str, add: &[String], remove: &[String]) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = set_todo_tags(&mut doc, block_ref, add, remove)?;
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Load `doc_id` from `store`, delete `block_ref` with structural origin, and save atomically.
+pub fn store_delete_block_with_origin(store: &mut Store, doc_id: &str, block_ref: &str) -> Result<DeletedBlock> {
+    let mut doc = store.load(doc_id)?;
+    let removed = delete_block_with_origin(&mut doc, block_ref)?;
+    store.save(doc_id, &doc)?;
+    Ok(removed)
+}
+
+/// Load `doc_id` from `store`, restore a `DeletedBlock` to its original parent/slot, and save atomically.
+pub fn store_restore_deleted_block(store: &mut Store, doc_id: &str, deleted: DeletedBlock) -> Result<String> {
+    let mut doc = store.load(doc_id)?;
+    let new_ref = restore_deleted_block(&mut doc, deleted)?;
+    store.save(doc_id, &doc)?;
+    Ok(new_ref)
+}
+
+/// Sort key for a pinned `block_ref` (`#3.1~k7f2`) so `#3` precedes `#3.1` and `#2` precedes `#10`.
+pub fn block_ref_order(pin: &str) -> Vec<usize> {
+    block_ref::parse(pin).map(|(path, _)| path).unwrap_or_default()
 }
 
 /// Find the block id for a pinned ref in a document (re-exported convenience wrapper).
@@ -666,5 +1287,119 @@ mod tests {
         let remaining = doc.tasks_and_reminders();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].reminder.unwrap().expire, r1.expire);
+    }
+
+    #[test]
+    fn category_inheritance_forest_projection_and_dedup() {
+        let md = "\
+- [ ] 发布 PawMD #工作/产品
+    - [x] 整理更新日志
+    - 后端准备
+        - [ ] 检查安装包 #工作/开发 (@2026-12-16 18:00)
+    - [ ] 联系设计师 #工作/产品 #沟通 (@2026-12-20 09:00)
+- [ ] 买猫粮 #生活
+- [ ] 阅读设计文章
+";
+        let doc = crate::markdown::parse_file(md, "计划", None);
+        let raw_tasks = doc.tasks_and_reminders();
+        assert_eq!(raw_tasks.len(), 6);
+        let items: Vec<TodoReminderItem> = raw_tasks.iter().map(|t| t.to_item("top1".into(), "d1".into(), "计划".into())).collect();
+
+        // Check inheritance & todo-only depth (intervening bullet does not increment task depth).
+        let t_release = &items[0];
+        let t_log = &items[1];
+        let t_pkg = &items[2];
+        let t_design = &items[3];
+        let t_cat = &items[4];
+        let t_read = &items[5];
+        assert_eq!(t_release.context.depth, 0);
+        assert_eq!(t_release.context.effective_tags, vec!["工作/产品"]);
+        assert_eq!(t_log.context.parent_ref.as_deref(), Some(t_release.block_ref.as_str()));
+        assert_eq!(t_log.context.depth, 1);
+        assert_eq!(t_log.context.effective_tags, vec!["工作/产品"]);
+        assert_eq!(t_pkg.context.parent_ref.as_deref(), Some(t_release.block_ref.as_str()));
+        assert_eq!(t_pkg.context.depth, 1);
+        assert_eq!(t_pkg.context.effective_tags, vec!["工作/开发"]);
+        assert_eq!(t_design.context.effective_tags, vec!["工作/产品", "沟通"]);
+        assert_eq!(t_cat.context.effective_tags, vec!["生活"]);
+        assert!(t_read.context.effective_tags.is_empty());
+
+        let forest = build_forest(&items);
+        let now = ts(2026, 12, 16, 10, 0);
+        // Today query: parent has no time, child is due today -> parent included as context_only, matched_count = 1.
+        let (today_rows, today_matched) = project_tasks(
+            &forest,
+            &TaskQuery { category: None, status: TaskStatus::Today, now_ms: now, include_overdue_today: true, todos_only: true },
+            &HashSet::new(),
+        );
+        assert_eq!(today_matched, 1);
+        assert_eq!(today_rows.len(), 2);
+        assert!(today_rows[0].context_only);
+        assert_eq!(today_rows[0].done_children, 1);
+        assert_eq!(today_rows[0].total_children, 3);
+        assert!(!today_rows[1].context_only);
+        assert_eq!(forest.nodes[today_rows[1].node].text, "检查安装包 #工作/开发");
+
+        // Category query `#工作` matches both `#工作/产品` and `#工作/开发` without double-counting.
+        let work_cat = TaskCategory::from_raw("#工作");
+        let (work_rows, work_matched) = project_tasks(
+            &forest,
+            &TaskQuery { category: Some(&work_cat), status: TaskStatus::Pending, now_ms: now, include_overdue_today: true, todos_only: true },
+            &HashSet::new(),
+        );
+        assert_eq!(work_matched, 3); // release + pkg + design (log is done)
+        assert_eq!(work_rows.len(), 3);
+
+        // Catalog rolls up ancestors without double counting `#工作/产品` + `#工作/开发`.
+        let (cats, untagged) = category_catalog(&forest, now);
+        assert_eq!(untagged, 1);
+        let work_stat = cats.iter().find(|c| c.key == "工作").unwrap();
+        assert_eq!(work_stat.pending, 3);
+        assert_eq!(work_stat.today, 1);
+
+        // Ensure natural reminder extraction before category tag append preserves time parsing.
+        let (clean, rem) = extract_natural_reminder("交周报 明天 9:00", now);
+        assert!(rem.is_some());
+        let tagged = ensure_category_tag(&clean, &work_cat);
+        assert_eq!(tagged, "交周报 #工作");
+        assert_eq!(ensure_category_tag("评审 #工作/产品", &work_cat), "评审 #工作/产品");
+        assert_eq!(strip_redundant_category_tag("交周报 #工作 #沟通", Some("工作")), "交周报 #沟通");
+    }
+
+    #[test]
+    fn append_subtask_set_tags_and_lossless_undo() {
+        let mut doc = crate::markdown::parse_file("- [ ] 发布版本 #工作 (@2026-12-16 18:00)\n    - [ ] 子任务 1\n", "计划", None);
+        let parent_ref = doc.tasks_and_reminders()[0].block_ref.clone();
+        let child2_ref = append_subtask(&mut doc, &parent_ref, "子任务 2", None).unwrap();
+        assert!(child2_ref.starts_with("#1.2~"), "{child2_ref}");
+
+        // Markdown round-trip preserves subtask nesting
+        let md = crate::markdown::write_file(&doc, "", None);
+        let back = crate::markdown::parse_file(&md, "计划", None);
+        let tasks = back.tasks_and_reminders();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[2].text, "子任务 2");
+        assert_eq!(tasks[2].context.depth, 1);
+        assert_eq!(tasks[2].context.effective_tags, vec!["工作"]);
+
+        // Delete child 1 and restore in exact original slot under parent.
+        let child1_ref = doc.tasks_and_reminders()[1].block_ref.clone();
+        let deleted = delete_block_with_origin(&mut doc, &child1_ref).unwrap();
+        assert_eq!(deleted.index, 0);
+        assert!(deleted.parent_pin.is_some());
+        assert_eq!(doc.tasks_and_reminders().len(), 2);
+        restore_deleted_block(&mut doc, deleted).unwrap();
+        let restored = doc.tasks_and_reminders();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[1].text, "子任务 1");
+        assert_eq!(restored[2].text, "子任务 2");
+
+        // set_todo_tags adds/removes tags while keeping inline reminder intact.
+        let parent_ref2 = restored[0].block_ref.clone();
+        set_todo_tags(&mut doc, &parent_ref2, &["紧急".into()], &["工作".into()]).unwrap();
+        let updated = doc.tasks_and_reminders();
+        assert_eq!(updated[0].context.own_tags, vec!["紧急"]);
+        assert!(updated[0].reminder.is_some());
+        assert_eq!(updated[1].context.effective_tags, vec!["紧急"]);
     }
 }

@@ -195,16 +195,7 @@ pub fn all_items_with_live(
                 if e.meta.folder.is_some() || !seen_ids.insert(e.id.as_str()) { continue; }
                 if let Some((id, ref title, ref tasks)) = extra && e.id == id {
                     for t in tasks {
-                        out.push(TodoReminderItem {
-                            top: e.top.clone(),
-                            doc_id: e.id.clone(),
-                            doc_title: title.clone(),
-                            block_ref: t.block_ref.clone(),
-                            text: t.text.clone(),
-                            is_todo: t.is_todo,
-                            done: t.done,
-                            reminder: t.reminder,
-                        });
+                        out.push(t.to_item(e.top.clone(), e.id.clone(), title.clone()));
                     }
                 } else {
                     out.extend(e.todo_items());
@@ -245,16 +236,7 @@ fn all_items_live(cx: &mut App) -> Vec<TodoReminderItem> {
                 if e.meta.folder.is_some() || !seen_ids.insert(e.id.as_str()) { continue; }
                 if let Some((title, tasks)) = live.get(&e.id) {
                     for t in tasks {
-                        out.push(TodoReminderItem {
-                            top: e.top.clone(),
-                            doc_id: e.id.clone(),
-                            doc_title: title.clone(),
-                            block_ref: t.block_ref.clone(),
-                            text: t.text.clone(),
-                            is_todo: t.is_todo,
-                            done: t.done,
-                            reminder: t.reminder,
-                        });
+                        out.push(t.to_item(e.top.clone(), e.id.clone(), title.clone()));
                     }
                 } else {
                     out.extend(e.todo_items());
@@ -788,6 +770,152 @@ pub fn snooze_all_alerts(target_ms: i64, cx: &mut App) {
     report_feedback(crate::design::Toast::new(crate::design::ToastTone::Info, msg.clone()), msg, false, cx);
 }
 
+/// Resolve or create the inbox Markdown document used for quick-adding to-dos,
+/// optionally scoped to an explicit `target_doc` or top-level library `target_top`.
+pub fn ensure_inbox_doc_for(target_top: Option<&str>, target_doc: Option<&str>, cx: &mut App) -> anyhow::Result<String> {
+    let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let entries = store.listed_rows();
+    if let Some(doc_id) = target_doc.filter(|s| !s.is_empty()) {
+        if entries.iter().any(|e| e.id == doc_id && e.meta.folder.is_none() && e.meta.kind.is_doc()
+            && target_top.is_none_or(|t| e.top == t))
+        {
+            return Ok(doc_id.to_string());
+        }
+        anyhow::bail!("指定的写入文档已不存在，请重新选择写入目标");
+    }
+    if let Some(top) = target_top.filter(|s| !s.is_empty()) {
+        let inbox_title = crate::settings::tr("待办收件箱", "Inbox");
+        if let Some(found) = entries.iter().find(|e| e.top == top && e.meta.folder.is_none()
+            && (e.title == "待办收件箱" || e.title.eq_ignore_ascii_case("inbox")))
+        {
+            return Ok(found.id.clone());
+        }
+        let doc = fdl_core::model::Document { title: fdl_core::model::RichText::plain(inbox_title), ..Default::default() };
+        let parent = crate::shared_store::top_row(top);
+        let id = store.create_markdown_in(&doc, "", Some(&parent))?;
+        return Ok(id);
+    }
+    ensure_inbox_doc(cx)
+}
+
+/// Quick-add a to-do for an optional category and target document/library.
+/// Extracts natural time BEFORE ensuring `#category` so trailing time expressions keep working.
+pub fn quick_add_category_todo(
+    category: Option<&tasks::TaskCategory>,
+    target_doc: Option<&str>,
+    target_top: Option<&str>,
+    raw_text: &str,
+    parse_time: bool,
+    cx: &mut App,
+) -> anyhow::Result<(String, String)> {
+    let raw_text = raw_text.trim();
+    if raw_text.is_empty() { anyhow::bail!("请输入待办内容"); }
+    let now_ms = crate::time::now_ms() as i64;
+    let (clean, rem) = if parse_time {
+        tasks::extract_natural_reminder(raw_text, now_ms)
+    } else {
+        (raw_text.to_string(), None)
+    };
+    let final_text = match category {
+        Some(cat) => tasks::ensure_category_tag(&clean, cat),
+        None => clean,
+    };
+    let doc_id = ensure_inbox_doc_for(target_top, target_doc, cx)?;
+    let new_ref = append_todo(&doc_id, &final_text, rem, cx)?;
+    Ok((doc_id, new_ref))
+}
+
+/// Append a child subtask under `(doc_id, parent_ref)`, parsing natural time tokens.
+pub fn append_subtask(doc_id: &str, parent_ref: &str, raw_text: &str, cx: &mut App) -> anyhow::Result<String> {
+    let raw_text = raw_text.trim();
+    if raw_text.is_empty() { anyhow::bail!("请输入子任务内容"); }
+    let now_ms = crate::time::now_ms() as i64;
+    let (clean, rem) = tasks::extract_natural_reminder(raw_text, now_ms);
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let new_ref = store.with(Some(doc_id), |s| tasks::store_append_subtask(s, doc_id, parent_ref, &clean, rem))?;
+    sync_after_mutation(doc_id, cx);
+    Ok(new_ref)
+}
+
+/// Update inline `#tag`s on `(doc_id, block_ref)` and migrate reminder state keys to the new fingerprint.
+pub fn set_todo_tags(doc_id: &str, block_ref: &str, add: &[String], remove: &[String], cx: &mut App) -> anyhow::Result<String> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let new_ref = store.with(Some(doc_id), |s| tasks::store_set_todo_tags(s, doc_id, block_ref, add, remove))?;
+    if new_ref != block_ref && cx.has_global::<ReminderService>() {
+        let svc = cx.global_mut::<ReminderService>();
+        let old_item = item_key(doc_id, block_ref);
+        let new_item = item_key(doc_id, &new_ref);
+        if let Some(v) = svc.state.snoozed_until.remove(&old_item) {
+            svc.state.snoozed_until.insert(new_item, v);
+        }
+        let old_prefix = format!("{doc_id}|{block_ref}|");
+        let new_prefix = format!("{doc_id}|{new_ref}|");
+        let ack_move: Vec<(String, i64)> = svc.state.acknowledged.iter()
+            .filter(|(k, _)| k.starts_with(&old_prefix))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (k, v) in ack_move {
+            svc.state.acknowledged.remove(&k);
+            svc.state.acknowledged.insert(k.replacen(&old_prefix, &new_prefix, 1), v);
+        }
+        let nag_move: Vec<(String, (u32, i64))> = svc.state.nags.iter()
+            .filter(|(k, _)| k.starts_with(&old_prefix))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (k, v) in nag_move {
+            svc.state.nags.remove(&k);
+            svc.state.nags.insert(k.replacen(&old_prefix, &new_prefix, 1), v);
+        }
+        save_state(&svc.state);
+    }
+    sync_after_mutation(doc_id, cx);
+    Ok(new_ref)
+}
+
+/// Delete a to-do block with its structural origin so Undo restores subtasks to their original parent.
+pub fn delete_todo_with_origin(doc_id: &str, block_ref: &str, cx: &mut App) -> anyhow::Result<tasks::DeletedBlock> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let removed = store.with(Some(doc_id), |s| tasks::store_delete_block_with_origin(s, doc_id, block_ref))?;
+    let now_ms = crate::time::now_ms() as i64;
+    if cx.has_global::<ReminderService>() {
+        let svc = cx.global_mut::<ReminderService>();
+        let ikey = item_key(doc_id, block_ref);
+        svc.state.snoozed_until.remove(&ikey);
+        let prefix = format!("{doc_id}|{block_ref}|");
+        let matching: Vec<String> = svc.pending.iter().filter(|a| a.key.starts_with(&prefix)).map(|a| a.key.clone()).collect();
+        for k in matching {
+            svc.state.acknowledged.insert(k.clone(), now_ms);
+            svc.state.nags.remove(&k);
+        }
+        svc.pending.retain(|a| !a.key.starts_with(&prefix));
+        save_state(&svc.state);
+    }
+    sync_after_mutation(doc_id, cx);
+    Ok(removed)
+}
+
+/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot.
+pub fn restore_deleted_todo(doc_id: &str, deleted: tasks::DeletedBlock, cx: &mut App) -> anyhow::Result<String> {
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let new_ref = store.with(Some(doc_id), |s| tasks::store_restore_deleted_block(s, doc_id, deleted))?;
+    sync_after_mutation(doc_id, cx);
+    Ok(new_ref)
+}
+
 /// Resolve or create the inbox Markdown document used for quick-adding to-dos.
 pub fn ensure_inbox_doc(cx: &mut App) -> anyhow::Result<String> {
     let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
@@ -845,42 +973,6 @@ fn append_todo(doc_id: &str, text: &str, reminder: Option<InlineReminder>, cx: &
     Ok(new_ref)
 }
 
-/// Delete a to-do block from `(doc_id, block_ref)`, returning the removed `Block` for in-card Undo.
-pub fn delete_todo(doc_id: &str, block_ref: &str, cx: &mut App) -> anyhow::Result<fdl_core::model::Block> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let removed = store.with(Some(doc_id), |s| tasks::store_delete_block(s, doc_id, block_ref))?;
-    let now_ms = crate::time::now_ms() as i64;
-    if cx.has_global::<ReminderService>() {
-        let svc = cx.global_mut::<ReminderService>();
-        let ikey = item_key(doc_id, block_ref);
-        svc.state.snoozed_until.remove(&ikey);
-        let prefix = format!("{doc_id}|{block_ref}|");
-        let matching: Vec<String> = svc.pending.iter().filter(|a| a.key.starts_with(&prefix)).map(|a| a.key.clone()).collect();
-        for k in matching {
-            svc.state.acknowledged.insert(k.clone(), now_ms);
-            svc.state.nags.remove(&k);
-        }
-        svc.pending.retain(|a| !a.key.starts_with(&prefix));
-        save_state(&svc.state);
-    }
-    sync_after_mutation(doc_id, cx);
-    Ok(removed)
-}
-
-/// Restore a previously deleted to-do block back into `doc_id`.
-pub fn restore_todo(doc_id: &str, block: fdl_core::model::Block, cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_restore_block(s, doc_id, block))?;
-    sync_after_mutation(doc_id, cx);
-    Ok(new_ref)
-}
-
 /// Open/activate the main PawMD window and jump straight to `(doc_id, block_ref)`.
 pub fn jump_to_item(doc_id: String, block_ref: String, cx: &mut App) {
     let target = cx.windows().into_iter().find_map(|w| w.downcast::<crate::app::Workspace>());
@@ -932,6 +1024,7 @@ mod tests {
             is_todo: true,
             done,
             reminder: Some(InlineReminder { expire: notify, notify, should_notify: true, whole_day: false, repeat: None }),
+            context: Default::default(),
         }
     }
 

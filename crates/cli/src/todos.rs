@@ -33,7 +33,17 @@ fn item_json(doc_path: &str, it: &TodoReminderItem) -> Value {
         "text": it.text,
         "is_todo": it.is_todo,
         "done": it.done,
+        "depth": it.context.depth,
     });
+    if let Some(pref) = &it.context.parent_ref {
+        v["parent_ref"] = json!(pref);
+    }
+    if !it.context.own_tags.is_empty() {
+        v["tags"] = json!(it.context.own_tags);
+    }
+    if !it.context.effective_tags.is_empty() {
+        v["effective_tags"] = json!(it.context.effective_tags);
+    }
     if let Some(rem) = &it.reminder {
         v["reminder"] = reminder_json(rem);
     }
@@ -68,6 +78,13 @@ impl Session {
             return Err(fail("bad_args", format!("status {status:?}: use pending, done, overdue, today, upcoming, or all")));
         }
         let with_reminder = flag(a, "with_reminder");
+        let untagged = flag(a, "untagged");
+        let tree = flag(a, "tree");
+        let category = if untagged {
+            Some(tasks::TaskCategory::Untagged)
+        } else {
+            arg(a, "category").map(tasks::TaskCategory::from_raw)
+        };
         let limit = num(a, "limit");
         let filter_doc_id = match arg(a, "doc") {
             Some(spec) => {
@@ -86,16 +103,7 @@ impl Session {
             }
             let doc_id = d.id.clone().unwrap_or_else(|| d.key.clone());
             for t in d.doc.tasks_and_reminders() {
-                items.push((d.path.clone(), TodoReminderItem {
-                    top: d.top.clone(),
-                    doc_id: doc_id.clone(),
-                    doc_title: d.title.clone(),
-                    block_ref: t.block_ref,
-                    text: t.text,
-                    is_todo: t.is_todo,
-                    done: t.done,
-                    reminder: t.reminder,
-                }));
+                items.push((d.path.clone(), t.to_item(d.top.clone(), doc_id.clone(), d.title.clone())));
             }
         }
         for e in &self.entries {
@@ -114,6 +122,71 @@ impl Session {
         }
 
         let now_ms = fdl_core::time::now_ms() as i64;
+        if tree {
+            let doc_paths: std::collections::HashMap<String, String> = items.iter()
+                .map(|(p, it)| (it.doc_id.clone(), p.clone()))
+                .collect();
+            let flat: Vec<TodoReminderItem> = items.into_iter().map(|(_, it)| it).collect();
+            let forest = tasks::build_forest(&flat);
+            let st = match status {
+                "all" => tasks::TaskStatus::All,
+                "done" => tasks::TaskStatus::Done,
+                "pending" => tasks::TaskStatus::Pending,
+                "overdue" => tasks::TaskStatus::Overdue,
+                "today" => tasks::TaskStatus::Today,
+                "upcoming" => tasks::TaskStatus::Upcoming,
+                _ => tasks::TaskStatus::Pending,
+            };
+            let (mut rows, matched_total) = tasks::project_tasks(
+                &forest,
+                &tasks::TaskQuery {
+                    category: category.as_ref(),
+                    status: st,
+                    now_ms,
+                    include_overdue_today: false,
+                    todos_only: category.is_some(),
+                },
+                &HashSet::new(),
+            );
+            if let Some(n) = limit {
+                rows.truncate(n);
+            }
+            let json_rows: Vec<Value> = rows.into_iter().map(|r| {
+                let node = &forest.nodes[r.node];
+                let path = doc_paths.get(&node.key.doc_id).cloned().unwrap_or_default();
+                let mut v = json!({
+                    "doc": path,
+                    "doc_id": node.key.doc_id,
+                    "doc_title": node.doc_title,
+                    "ref": node.key.block_ref,
+                    "text": node.text,
+                    "is_todo": node.is_todo,
+                    "done": node.done,
+                    "depth": r.depth,
+                    "context_only": r.context_only,
+                    "done_children": r.done_children,
+                    "total_children": r.total_children,
+                });
+                if let Some(p) = node.parent {
+                    v["parent_ref"] = json!(forest.nodes[p].key.block_ref);
+                }
+                if !node.own_tags.is_empty() { v["tags"] = json!(node.own_tags); }
+                if !node.effective_tags.is_empty() { v["effective_tags"] = json!(node.effective_tags); }
+                if let Some(rem) = &node.earliest_reminder { v["reminder"] = reminder_json(rem); }
+                v
+            }).collect();
+            return Ok(json!({
+                "status": status,
+                "tree": true,
+                "total": matched_total,
+                "items": json_rows,
+            }));
+        }
+
+        if let Some(ref cat) = category {
+            items.retain(|(_, it)| it.is_todo && cat.matches_tags(&it.context.effective_tags));
+        }
+
         let today = tasks::local_day(now_ms);
         let tomorrow_start = tasks::local_day_start(now_ms) + DAY_MS;
         items.retain(|(_, it)| match status {
@@ -127,8 +200,8 @@ impl Session {
         });
 
         items.sort_by(|(pa, a), (pb, b)| {
-            (a.done, a.reminder.map_or(i64::MAX, |r| r.expire), pa.as_str(), a.block_ref.as_str())
-                .cmp(&(b.done, b.reminder.map_or(i64::MAX, |r| r.expire), pb.as_str(), b.block_ref.as_str()))
+            (a.done, a.reminder.map_or(i64::MAX, |r| r.expire), pa.as_str(), tasks::block_ref_order(&a.block_ref))
+                .cmp(&(b.done, b.reminder.map_or(i64::MAX, |r| r.expire), pb.as_str(), tasks::block_ref_order(&b.block_ref)))
         });
 
         let total = items.len();
@@ -147,21 +220,41 @@ impl Session {
         if matches!(self.docs[i].kind, "board" | "table") {
             return Err(fail("bad_kind", format!("{} is a {}: add todos to a document", self.docs[i].path, self.docs[i].kind)));
         }
-        let text = need(a, "text")?.trim().to_string();
+        let mut text = need(a, "text")?.trim().to_string();
         if text.is_empty() {
             return Err(fail("bad_args", "todo text cannot be empty"));
+        }
+        if let Some(cat_raw) = arg(a, "category") {
+            let cat = tasks::TaskCategory::from_raw(cat_raw);
+            text = tasks::ensure_category_tag(&text, &cat);
         }
         let reminder = match arg(a, "due") {
             Some(due) => Some(build_reminder(due, arg(a, "notify_before").or(arg(a, "before")), arg(a, "repeat"), flag(a, "silent"))?),
             None => None,
         };
-        let block_ref = self.edit(i, |core| Ok(tasks::append_todo(&mut core.doc, &text, reminder)))?;
+        let parent_pin = match arg(a, "parent") {
+            Some(at) => {
+                let bid = blocks::resolve(&self.docs[i].doc, at)?;
+                Some(blocks::pin_of(&self.docs[i].doc, bid).ok_or_else(|| fail("bad_ref", format!("no block {at}")))?)
+            }
+            None => None,
+        };
+        let block_ref = if let Some(ref pin) = parent_pin {
+            let p = pin.clone();
+            let t = text.clone();
+            self.edit(i, move |core| tasks::append_subtask(&mut core.doc, &p, &t, reminder).map_err(|e| fail("bad_kind", e.to_string())))?
+        } else {
+            self.edit(i, |core| Ok(tasks::append_todo(&mut core.doc, &text, reminder)))?
+        };
         let mut out = json!({
             "path": self.docs[i].path,
             "ref": block_ref,
             "text": text,
             "done": false,
         });
+        if let Some(pin) = parent_pin {
+            out["parent_ref"] = json!(pin);
+        }
         if let Some(r) = &reminder {
             out["reminder"] = reminder_json(r);
         }

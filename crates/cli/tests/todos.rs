@@ -167,3 +167,31 @@ fn script_api_and_mcp_manage_todos_and_reminders() {
 
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn category_filtering_subtasks_and_tree_projection_via_cli() {
+    let lib = temp_library();
+
+    let parent = json(&lib, &["todo", "add", "Inbox", "Ship release", "--category", "work/release"]);
+    let parent_ref = parent["ref"].as_str().unwrap().to_string();
+    assert!(parent["text"].as_str().unwrap().contains("#work/release"));
+
+    let child = json(&lib, &["todo", "add", "Inbox", "Check installer", "--parent", &parent_ref]);
+    assert_eq!(child["parent_ref"].as_str(), Some(parent_ref.as_str()));
+
+    let work = json(&lib, &["todos", "--category", "work"]);
+    assert_eq!(work["total"], 2);
+    assert_eq!(work["items"][1]["depth"], 1);
+    assert_eq!(work["items"][1]["effective_tags"][0], "work/release");
+
+    let tree = json(&lib, &["todos", "--category", "work", "--tree"]);
+    assert_eq!(tree["tree"], true);
+    assert_eq!(tree["total"], 2);
+    assert_eq!(tree["items"][0]["total_children"], 1);
+    assert_eq!(tree["items"][1]["depth"], 1);
+
+    let untagged = json(&lib, &["todos", "--untagged"]);
+    assert_eq!(untagged["total"], 3);
+
+    let _ = std::fs::remove_dir_all(&lib);
+}

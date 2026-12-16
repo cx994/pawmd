@@ -45,8 +45,23 @@ pub struct StickyDesktopState {
     pub rail_anchor: Option<MonitorAnchor>,
     #[serde(default)]
     pub capsules: Vec<CapsuleRecord>,
+    /// Persisted separately from `capsules` so older builds don't fail deserializing unknown `CapsuleKind` variants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub category_capsules: Vec<CapsuleRecord>,
     #[serde(default)]
     pub migrated_capsules: bool,
+    #[serde(default)]
+    pub note_capsules_folded: bool,
+    #[serde(default)]
+    pub category_capsules_folded: bool,
+    #[serde(default)]
+    pub capsules_hidden: bool,
+    /// Category task lists popped out as independent always-on-desktop cards (supports multiple simultaneously).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_categories: Vec<PinnedCategoryCard>,
+    /// Per-category local visual & write-target preferences keyed by `CategoryScope::pref_key()`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub category_prefs: HashMap<String, CategoryPref>,
 }
 
 impl Default for StickyDesktopState {
@@ -62,7 +77,13 @@ impl Default for StickyDesktopState {
             rail_folded: true,
             rail_anchor: None,
             capsules: Vec::new(),
+            category_capsules: Vec::new(),
             migrated_capsules: false,
+            note_capsules_folded: false,
+            category_capsules_folded: false,
+            capsules_hidden: false,
+            pinned_categories: Vec::new(),
+            category_prefs: HashMap::new(),
         }
     }
 }
@@ -72,12 +93,97 @@ pub const MASTER_CAPSULE_ID: &str = "master";
 
 pub fn note_capsule_id(doc_id: &str) -> CapsuleId { format!("note:{doc_id}") }
 
+/// Filter identity for a category task capsule or popped-out category desktop card.
+/// Defaults to aggregating across all open libraries (`filter_top: None`), while quick-add
+/// writes go to an explicit per-category target document or library inbox (`CategoryPref`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct CategoryScope {
+    pub category: fdl_core::tasks::TaskCategory,
+    /// `None` = aggregate across all libraries (default); `Some(top)` = restrict to one library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_top: Option<String>,
+}
+
+impl CategoryScope {
+    pub fn all(category: fdl_core::tasks::TaskCategory) -> Self {
+        Self { category, filter_top: None }
+    }
+
+    pub fn pref_key(&self) -> String {
+        self.category.stable_key()
+    }
+
+    pub fn pill_title(&self) -> String {
+        match &self.category {
+            fdl_core::tasks::TaskCategory::Untagged => tr("未分类", "Untagged").to_string(),
+            fdl_core::tasks::TaskCategory::Tag(k) => format!("#{k}"),
+        }
+    }
+}
+
+pub fn category_capsule_id(scope: &CategoryScope) -> CapsuleId {
+    let top_part = scope.filter_top.as_deref().unwrap_or("all");
+    format!("cat:{top_part}:{}", scope.category.stable_key())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CategoryPref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_top: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_doc_id: Option<String>,
+}
+
+/// One category task list popped out as an independent resizable floating desktop card.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PinnedCategoryCard {
+    pub id: CapsuleId,
+    pub scope: CategoryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f32; 4]>,
+    #[serde(default = "default_opacity")]
+    pub opacity: u8,
+    #[serde(default = "default_true")]
+    pub on_top: bool,
+    #[serde(rename = "collapsed", default, with = "mode_as_collapsed")]
+    pub mode: StickyDisplayMode,
+    #[serde(default)]
+    pub anchor: Option<MonitorAnchor>,
+}
+
+impl Default for PinnedCategoryCard {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            scope: CategoryScope::default(),
+            bounds: None,
+            opacity: default_opacity(),
+            on_top: true,
+            mode: StickyDisplayMode::PoppedOut,
+            anchor: None,
+        }
+    }
+}
+
+impl PinnedCategoryCard {
+    pub fn set_placement(&mut self, bounds: [f32; 4], anchor: Option<MonitorAnchor>) {
+        self.bounds = Some(bounds);
+        self.anchor = anchor;
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CapsuleKind {
     #[default]
     Master,
     Note { doc_id: String },
+    Category { scope: CategoryScope },
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,7 +236,10 @@ impl Default for CapsuleRecord {
 
 impl CapsuleRecord {
     pub fn doc_id(&self) -> Option<&str> {
-        match &self.kind { CapsuleKind::Master => None, CapsuleKind::Note { doc_id } => Some(doc_id.as_str()) }
+        match &self.kind {
+            CapsuleKind::Note { doc_id } => Some(doc_id.as_str()),
+            CapsuleKind::Master | CapsuleKind::Category { .. } => None,
+        }
     }
 }
 
@@ -245,7 +354,7 @@ impl StickyDesktopState {
             false
         });
         self.capsules.retain(|c| match &c.kind {
-            CapsuleKind::Master => true,
+            CapsuleKind::Master | CapsuleKind::Category { .. } => true,
             CapsuleKind::Note { doc_id } => {
                 if !confirmed_deleted(doc_id) { return true; }
                 if !removed.contains(doc_id) { removed.push(doc_id.clone()); }
@@ -253,6 +362,127 @@ impl StickyDesktopState {
             }
         });
         removed
+    }
+
+    pub fn capsule_visible(&self, c: &CapsuleRecord) -> bool {
+        !self.capsules_hidden
+            && !c.hidden
+            && match &c.kind {
+                CapsuleKind::Master => true,
+                CapsuleKind::Note { .. } => !self.note_capsules_folded,
+                CapsuleKind::Category { .. } => !self.category_capsules_folded,
+            }
+    }
+
+    pub fn category_capsule(&self, scope: &CategoryScope) -> Option<&CapsuleRecord> {
+        let id = category_capsule_id(scope);
+        self.capsules.iter().find(|c| c.id == id)
+    }
+
+    pub fn has_category_capsule(&self, scope: &CategoryScope) -> bool {
+        self.category_capsule(scope).is_some()
+    }
+
+    pub fn category_capsule_counts(&self) -> (usize, usize) {
+        let mut visible = 0;
+        let mut total = 0;
+        for c in &self.capsules {
+            if matches!(c.kind, CapsuleKind::Category { .. }) {
+                total += 1;
+                if !self.category_capsules_folded && !c.hidden { visible += 1; }
+            }
+        }
+        (visible, total)
+    }
+
+    pub fn upsert_category_capsule(
+        &mut self,
+        scope: CategoryScope,
+        dock: CapsuleDock,
+        anchor: Option<MonitorAnchor>,
+        opacity: u8,
+        on_top: bool,
+    ) -> &mut CapsuleRecord {
+        let id = category_capsule_id(&scope);
+        if let Some(pos) = self.capsules.iter().position(|c| c.id == id) {
+            let cap = &mut self.capsules[pos];
+            cap.hidden = false;
+            if anchor.is_some() { cap.anchor = anchor; cap.dock = dock; }
+            return &mut self.capsules[pos];
+        }
+        self.capsules.push(CapsuleRecord {
+            id,
+            kind: CapsuleKind::Category { scope },
+            dock,
+            anchor,
+            opacity: opacity.clamp(55, 100),
+            on_top,
+            hidden: false,
+        });
+        self.capsules.last_mut().unwrap()
+    }
+
+    pub fn get_pinned_category(&self, cid: &str) -> Option<&PinnedCategoryCard> {
+        self.pinned_categories.iter().find(|p| p.id == cid)
+    }
+
+    pub fn get_pinned_category_mut(&mut self, cid: &str) -> Option<&mut PinnedCategoryCard> {
+        self.pinned_categories.iter_mut().find(|p| p.id == cid)
+    }
+
+    pub fn pin_category_card(&mut self, scope: CategoryScope, default_opacity: u8, default_on_top: bool) -> &mut PinnedCategoryCard {
+        let id = category_capsule_id(&scope);
+        if let Some(pos) = self.pinned_categories.iter().position(|p| p.id == id) {
+            return &mut self.pinned_categories[pos];
+        }
+        self.pinned_categories.push(PinnedCategoryCard {
+            id,
+            scope,
+            bounds: None,
+            opacity: default_opacity.clamp(55, 100),
+            on_top: default_on_top,
+            mode: StickyDisplayMode::PoppedOut,
+            anchor: None,
+        });
+        self.pinned_categories.last_mut().unwrap()
+    }
+
+    pub fn unpin_category_card(&mut self, cid: &str) -> bool {
+        let before = self.pinned_categories.len();
+        self.pinned_categories.retain(|p| p.id != cid);
+        self.pinned_categories.len() != before
+    }
+
+    pub fn category_pref(&self, scope: &CategoryScope) -> CategoryPref {
+        self.category_prefs.get(&scope.pref_key()).cloned().unwrap_or_default()
+    }
+
+    /// Separate `Category` capsules into `category_capsules` before writing JSON so older builds
+    /// can still deserialize `capsules` without losing user desktop state.
+    pub fn split_for_disk(&self) -> Self {
+        let mut out = self.clone();
+        let mut base = Vec::with_capacity(out.capsules.len());
+        let mut cats = Vec::new();
+        for c in out.capsules {
+            if matches!(c.kind, CapsuleKind::Category { .. }) {
+                cats.push(c);
+            } else {
+                base.push(c);
+            }
+        }
+        out.capsules = base;
+        out.category_capsules = cats;
+        out
+    }
+
+    /// Merge persisted `category_capsules` back into `capsules` for unified runtime handling.
+    pub fn merge_from_disk(&mut self) {
+        let extra = std::mem::take(&mut self.category_capsules);
+        for c in extra {
+            if !self.capsules.iter().any(|cur| cur.id == c.id) {
+                self.capsules.push(c);
+            }
+        }
     }
 
     pub fn capsule(&self, id: &str) -> Option<&CapsuleRecord> {
@@ -267,8 +497,24 @@ impl StickyDesktopState {
         self.capsules.iter().find(|c| c.doc_id() == Some(doc_id))
     }
 
+    pub fn has_note_capsule(&self, doc_id: &str) -> bool {
+        self.note_capsule(doc_id).is_some()
+    }
+
     pub fn has_visible_note_capsule(&self, doc_id: &str) -> bool {
-        self.note_capsule(doc_id).is_some_and(|c| !c.hidden)
+        !self.note_capsules_folded && self.note_capsule(doc_id).is_some_and(|c| !c.hidden)
+    }
+
+    pub fn note_capsule_counts(&self) -> (usize, usize) {
+        let mut visible = 0;
+        let mut total = 0;
+        for c in &self.capsules {
+            if matches!(c.kind, CapsuleKind::Note { .. }) {
+                total += 1;
+                if !self.note_capsules_folded && !c.hidden { visible += 1; }
+            }
+        }
+        (visible, total)
     }
 
     pub fn ensure_master_capsule(
@@ -347,7 +593,7 @@ impl StickyDesktopState {
             let anchor = master_anchor.as_ref().map(|a| MonitorAnchor {
                 display_uuid: a.display_uuid.clone(),
                 x: a.x,
-                y: base_y + (ix as f32 + 1.) * 52.,
+                y: base_y + (ix as f32 + 1.) * 38.,
             });
             self.upsert_note_capsule(doc_id, dock, anchor, op, top);
         }
@@ -374,6 +620,25 @@ pub fn next_cascade_bounds(existing: &[PinnedSticky], area: Bounds<Pixels>) -> [
     let step = slot as f32;
     let x = (base_x - step * 28.).clamp(ax + 16., (ax + aw - w - 16.).max(ax + 16.));
     let y = (base_y + step * 28.).clamp(ay + 16., (ay + ah - h - 24.).max(ay + 16.));
+    [x.round(), y.round(), w.round(), h.round()]
+}
+
+/// Compute cascaded default bounds `[x, y, w, h]` for a newly popped-out desktop category task card.
+pub fn next_category_card_bounds(existing_count: usize, area: Bounds<Pixels>) -> [f32; 4] {
+    let ax = f32::from(area.origin.x);
+    let ay = f32::from(area.origin.y);
+    let aw = f32::from(area.size.width);
+    let ah = f32::from(area.size.height);
+
+    let w = 324f32.min((aw - 40.).max(MIN_CARD_W));
+    let h = 380f32.min((ah - 60.).max(MIN_CARD_H));
+
+    let base_x = (ax + aw - w - 180.).max(ax + 24.);
+    let base_y = ay + 72.;
+    let slot = existing_count % 8;
+    let step = slot as f32;
+    let x = (base_x - step * 32.).clamp(ax + 16., (ax + aw - w - 16.).max(ax + 16.));
+    let y = (base_y + step * 32.).clamp(ay + 16., (ay + ah - h - 24.).max(ay + 16.));
     [x.round(), y.round(), w.round(), h.round()]
 }
 
@@ -411,6 +676,7 @@ pub fn load_state() -> StickyDesktopState {
         .ok()
         .and_then(|b| serde_json::from_slice::<StickyDesktopState>(&b).ok())
         .unwrap_or_default();
+    state.merge_from_disk();
     let prefs = crate::settings::prefs();
     if state.default_docs.is_empty() && state.default_doc_id.is_empty() {
         let legacy = prefs.sticky_note_doc;
@@ -432,7 +698,8 @@ pub fn save_state(state: &StickyDesktopState) {
     if let Some(dir) = path.parent() {
         let _ = fdl_core::vfs::create_dir_all(dir);
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+    let disk = state.split_for_disk();
+    if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
         let _ = fdl_core::vfs::write(&path, bytes);
     }
 }
@@ -1214,5 +1481,43 @@ mod tests {
         assert_eq!(removed, vec!["n1".to_string()]);
         assert_eq!(back.capsules.len(), 1);
         assert_eq!(back.capsules[0].id, MASTER_CAPSULE_ID);
+    }
+
+    #[test]
+    fn category_capsule_split_merge_reconcile_and_multi_cards() {
+        let mut st = StickyDesktopState::default();
+        st.ensure_master_capsule(CapsuleDock::Right, 94, true, None);
+        let work = CategoryScope::all(fdl_core::tasks::TaskCategory::from_raw("工作"));
+        let life = CategoryScope::all(fdl_core::tasks::TaskCategory::from_raw("生活"));
+        st.upsert_category_capsule(work.clone(), CapsuleDock::Right, None, 90, true);
+        st.upsert_category_capsule(life.clone(), CapsuleDock::Right, None, 85, true);
+        st.pin_category_card(work.clone(), 92, true);
+        st.pin_category_card(life.clone(), 88, false);
+        assert_eq!(st.pinned_categories.len(), 2);
+        assert_eq!(st.category_capsule_counts(), (2, 2));
+
+        // Disk split keeps `capsules` free of `Category` variants for older builds.
+        let disk = st.split_for_disk();
+        assert_eq!(disk.capsules.len(), 1);
+        assert_eq!(disk.category_capsules.len(), 2);
+
+        let json = serde_json::to_string(&disk).unwrap();
+        let mut back: StickyDesktopState = serde_json::from_str(&json).unwrap();
+        back.merge_from_disk();
+        assert_eq!(back.capsules.len(), 3);
+        assert!(back.has_category_capsule(&work));
+        assert!(back.has_category_capsule(&life));
+
+        // Reconcile never drops category capsules even if all documents are marked deleted.
+        let removed = back.reconcile(true, |_| true);
+        assert!(removed.is_empty());
+        assert_eq!(back.category_capsule_counts(), (2, 2));
+        assert_eq!(back.pinned_categories.len(), 2);
+
+        // Folding notes does not fold category capsules and vice versa.
+        back.note_capsules_folded = true;
+        assert!(back.capsule_visible(back.category_capsule(&work).unwrap()));
+        back.category_capsules_folded = true;
+        assert!(!back.capsule_visible(back.category_capsule(&work).unwrap()));
     }
 }

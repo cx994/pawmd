@@ -406,6 +406,24 @@ impl InlineReminder {
     }
 }
 
+/// Parent hierarchy and block-level category tags derived from a task's position in its document.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TaskContext {
+    /// Pinned block ref of the nearest ancestor `BlockKind::Todo`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_ref: Option<String>,
+    /// Count of ancestor `BlockKind::Todo` blocks (`0` for root tasks).
+    #[serde(default)]
+    pub depth: usize,
+    /// Canonical `#tag` keys written directly on this block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_tags: Vec<String>,
+    /// Effective category keys (`own_tags` if non-empty, else inherited from nearest ancestor to-do).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_tags: Vec<String>,
+}
+
 /// A to-do block or any block carrying an inline reminder, extracted from a single document.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DocTask {
@@ -417,6 +435,25 @@ pub struct DocTask {
     pub done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<InlineReminder>,
+    #[serde(default)]
+    pub context: TaskContext,
+}
+
+impl DocTask {
+    /// Lift a document-scoped task record into a cross-document item, preserving `context`.
+    pub fn to_item(&self, top: String, doc_id: String, doc_title: String) -> TodoReminderItem {
+        TodoReminderItem {
+            top,
+            doc_id,
+            doc_title,
+            block_ref: self.block_ref.clone(),
+            text: self.text.clone(),
+            is_todo: self.is_todo,
+            done: self.done,
+            reminder: self.reminder,
+            context: self.context.clone(),
+        }
+    }
 }
 
 /// Cross-document aggregated todo / reminder entry.
@@ -431,6 +468,8 @@ pub struct TodoReminderItem {
     pub done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<InlineReminder>,
+    #[serde(default)]
+    pub context: TaskContext,
 }
 
 /// @文档 a mention (`<cite type="doc" doc-id file-type>`).
@@ -1429,10 +1468,16 @@ impl Document {
     }
 
     /// Every to-do block and every block carrying an inline reminder, with its
-    /// pinned block ref (`#3.1~k7f2`), plain text summary and checked state.
+    /// pinned block ref (`#3.1~k7f2`), plain text summary, checked state, and
+    /// derived parent/category context.
     pub fn tasks_and_reminders(&self) -> Vec<DocTask> {
         let mut out = vec![];
+        // Ancestor stack of enclosing `BlockKind::Todo` blocks: (block path, pinned ref, effective tags).
+        let mut stack: Vec<(Vec<usize>, String, Vec<String>)> = vec![];
         for it in crate::block_ref::items(self) {
+            while stack.last().is_some_and(|(p, _, _)| it.path.len() <= p.len() || !it.path.starts_with(p)) {
+                stack.pop();
+            }
             let (is_todo, done) = match it.block.kind {
                 BlockKind::Todo { done } => (true, done),
                 _ => (false, false),
@@ -1443,13 +1488,34 @@ impl Document {
                 .collect();
             if !is_todo && rs.is_empty() { continue; }
             let block_ref = crate::block_ref::pin(&it);
+            let mut own_tags = Vec::new();
+            for range in crate::tags::scan(&it.block.text) {
+                let shown = it.block.text.text[range].trim_start_matches(crate::tags::HASHES).trim_matches(['/', '-']);
+                let k = crate::tags::key(shown);
+                if !k.is_empty() && !own_tags.contains(&k) {
+                    own_tags.push(k);
+                }
+            }
+            let parent_ref = stack.last().map(|(_, r, _)| r.clone());
+            let depth = stack.len();
+            let effective_tags = if !own_tags.is_empty() {
+                own_tags.clone()
+            } else if is_todo {
+                stack.last().map(|(_, _, t)| t.clone()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let context = TaskContext { parent_ref, depth, own_tags, effective_tags: effective_tags.clone() };
             let text = task_summary_text(it.block, is_todo);
             if rs.is_empty() {
-                out.push(DocTask { block_ref, text, is_todo, done, reminder: None });
+                out.push(DocTask { block_ref: block_ref.clone(), text, is_todo, done, reminder: None, context });
             } else {
                 for r in rs {
-                    out.push(DocTask { block_ref: block_ref.clone(), text: text.clone(), is_todo, done, reminder: Some(r) });
+                    out.push(DocTask { block_ref: block_ref.clone(), text: text.clone(), is_todo, done, reminder: Some(r), context: context.clone() });
                 }
+            }
+            if is_todo {
+                stack.push((it.path, block_ref, effective_tags));
             }
         }
         out

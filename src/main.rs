@@ -27,6 +27,7 @@ mod tags_view;
 mod capsule_scheduler;
 mod sticky_store;
 mod sticky_card;
+mod category_card;
 mod sticky_content;
 mod capsule_preview;
 mod sticky_note;

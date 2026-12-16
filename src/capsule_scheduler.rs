@@ -2,26 +2,27 @@ pub use crate::sticky_store::CapsuleDock as DockSide;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-pub const HOVER_OPEN_MS: u64 = 95;
-pub const LEAVE_GRACE_MS: u64 = 175;
+pub const HOVER_OPEN_MS: u64 = 120;
+pub const LEAVE_GRACE_MS: u64 = 180;
 pub const ENTER_MS: u64 = 150;
 pub const RETRACT_MS: u64 = 115;
 pub const RETRACT_FALLBACK_MS: u64 = RETRACT_MS + 90;
 pub const PEEK_MS: u64 = 90;
 
-pub const EDGE_SNAP_PX: f32 = 24.;
-pub const EDGE_TAB_W: f32 = 8.;
-pub const EDGE_TAB_PEEK_W: f32 = 11.;
-pub const EDGE_TAB_H: f32 = 44.;
-pub const EDGE_WIN_W: f32 = 14.;
-pub const EDGE_WIN_H: f32 = 52.;
+pub const EDGE_SNAP_PX: f32 = 120.;
+pub const EDGE_TAB_W: f32 = 10.;
+pub const EDGE_TAB_PEEK_W: f32 = 13.;
+pub const EDGE_TAB_H: f32 = 36.;
+pub const EDGE_WIN_W: f32 = 16.;
+pub const EDGE_WIN_H: f32 = 40.;
 pub const EDGE_STACK_GAP: f32 = 0.;
 
-pub const FLOAT_PILL_W: f32 = 148.;
+pub const FLOAT_PILL_W: f32 = 136.;
 pub const FLOAT_PILL_H: f32 = 28.;
 pub const FLOAT_SHADOW_PAD: f32 = 6.;
 pub const FLOAT_WIN_W: f32 = FLOAT_PILL_W + FLOAT_SHADOW_PAD * 2.;
 pub const FLOAT_WIN_H: f32 = FLOAT_PILL_H + FLOAT_SHADOW_PAD * 2.;
+pub const FLOAT_STACK_STRIDE: f32 = FLOAT_PILL_H + 6.;
 
 pub const PREVIEW_CARD_W: f32 = 336.;
 pub const PREVIEW_CARD_H: f32 = 384.;
@@ -30,7 +31,11 @@ pub const PREVIEW_WIN_W: f32 = PREVIEW_CARD_W + PREVIEW_OUTER_PAD * 2.;
 pub const PREVIEW_WIN_H: f32 = PREVIEW_CARD_H + PREVIEW_OUTER_PAD * 2.;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Target { Master, Note(Arc<str>) }
+pub enum Target {
+    Master,
+    Note(Arc<str>),
+    Category(Arc<crate::sticky_store::CategoryScope>),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CapsuleTarget {
@@ -42,12 +47,33 @@ pub struct CapsuleTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewSide { Left, Right, Below, Above }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    /// Normal open state (hover or click): closes smoothly when pointer leaves both pill & preview,
+    /// on blur, on Esc, or on clicking the pill / ×.
+    Transient,
+    /// Explicitly pinned via 📌: stays open across pointer leave and blur until unpinned or closed.
+    Pinned,
+}
+
+impl PreviewMode {
+    pub fn is_pinned(self) -> bool { self == Self::Pinned }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Passive pointer-leave timeout: interruptible if pointer re-enters pill or preview mid-retract.
+    Leave,
+    /// Explicit dismissal (×, Esc, click-to-close, click-outside/blur): never bounces back open on lingering hover.
+    Explicit,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PreviewPhase {
     #[default] Closed,
     Pending { item: CapsuleTarget, ticket: u64 },
-    Showing { item: CapsuleTarget, held: bool },
-    Closing { item: CapsuleTarget, ticket: u64 },
+    Showing { item: CapsuleTarget, mode: PreviewMode },
+    Closing { item: CapsuleTarget, ticket: u64, reason: CloseReason },
 }
 
 impl PreviewPhase {
@@ -59,7 +85,10 @@ impl PreviewPhase {
     }
     pub fn target(&self) -> Option<&Target> { self.item().map(|i| &i.target) }
     pub fn capsule_id(&self) -> Option<&str> { self.item().map(|i| i.capsule_id.as_ref()) }
-    pub fn is_held(&self) -> bool { matches!(self, Self::Showing { held: true, .. }) }
+    pub fn mode(&self) -> Option<PreviewMode> {
+        match self { Self::Showing { mode, .. } => Some(*mode), _ => None }
+    }
+    pub fn is_held(&self) -> bool { self.mode() == Some(PreviewMode::Pinned) }
 }
 
 #[derive(Default)]
@@ -85,12 +114,14 @@ pub enum Event {
     PreviewEnter { instance: u64 },
     PreviewLeave { instance: u64 },
     PreviewBlurred { instance: u64 },
+    /// OS cursor watchdog report when the physical cursor is outside both pill and preview windows.
+    PointerOutside { clicked_outside: bool },
     TimerFired { ticket: u64 },
     RetractFinished { ticket: u64 },
     HoldChanged(bool),
     EditingChanged(bool),
     MenuOpenChanged(bool),
-    OpenExplicit { item: CapsuleTarget, held: bool },
+    OpenExplicit { item: CapsuleTarget, pinned: bool },
     ToggleExplicit { item: CapsuleTarget },
     EscapePressed,
     DragStarted,
@@ -102,7 +133,7 @@ pub enum Event {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
-    ShowOrRetarget { item: CapsuleTarget, held: bool, animate_in: bool },
+    ShowOrRetarget { item: CapsuleTarget, mode: PreviewMode, animate_in: bool },
     BeginRetract { ticket: u64 },
     HidePreviewNow,
     ArmTimer { ticket: u64, delay_ms: u64 },
@@ -126,7 +157,7 @@ impl CapsuleScheduler {
         out.push(Effect::ArmTimer { ticket: self.ticket, delay_ms });
         self.ticket
     }
-    fn show(&mut self, item: CapsuleTarget, held: bool, out: &mut Effects) {
+    fn show(&mut self, item: CapsuleTarget, mode: PreviewMode, out: &mut Effects) {
         self.cancel(out);
         let prev_id = self.preview.capsule_id().map(Arc::<str>::from);
         let was_visible = matches!(self.preview, PreviewPhase::Showing { .. });
@@ -137,16 +168,22 @@ impl CapsuleScheduler {
             self.menu_open = false;
         }
         let next_id = item.capsule_id.clone();
-        self.preview = PreviewPhase::Showing { item: item.clone(), held };
-        out.push(Effect::ShowOrRetarget { item, held, animate_in });
+        self.preview = PreviewPhase::Showing { item: item.clone(), mode };
+        out.push(Effect::ShowOrRetarget { item, mode, animate_in });
         if let Some(old) = prev_id && old != next_id { out.push(Effect::InvalidatePill(old)); }
         out.push(Effect::InvalidatePill(next_id));
     }
-    fn begin_retract(&mut self, out: &mut Effects) {
+    fn begin_retract(&mut self, reason: CloseReason, out: &mut Effects) {
         self.cancel(out);
         let item = match &self.preview {
             PreviewPhase::Showing { item, .. } => item.clone(),
-            PreviewPhase::Closing { .. } => return,
+            PreviewPhase::Closing { item, ticket, reason: cur } => {
+                // Upgrade passive leave close to Explicit if user clicked × / Esc / outside mid-retract.
+                if *cur == CloseReason::Leave && reason == CloseReason::Explicit {
+                    self.preview = PreviewPhase::Closing { item: item.clone(), ticket: *ticket, reason };
+                }
+                return;
+            }
             PreviewPhase::Pending { .. } | PreviewPhase::Closed => { self.close_now(out); return; }
         };
         let id = item.capsule_id.clone();
@@ -154,7 +191,7 @@ impl CapsuleScheduler {
         self.editing = false;
         self.menu_open = false;
         let ticket = self.arm(Timer::RetractFallback, RETRACT_FALLBACK_MS, out);
-        self.preview = PreviewPhase::Closing { item, ticket };
+        self.preview = PreviewPhase::Closing { item, ticket, reason };
         out.push(Effect::BeginRetract { ticket });
         out.push(Effect::InvalidatePill(id));
     }
@@ -185,17 +222,19 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
     match event {
         Event::PillEnter { item } if !s.dragging => {
             s.pill_over = Some(item.clone());
-            s.cancel(&mut out);
             if !s.locked() {
                 match &s.preview {
                     PreviewPhase::Showing { item: current, .. } if current.capsule_id != item.capsule_id => {
-                        s.show(item, false, &mut out);
+                        s.show(item, PreviewMode::Transient, &mut out);
                     }
-                    PreviewPhase::Showing { .. } => {}
-                    PreviewPhase::Closing { .. } => {
-                        s.show(item, false, &mut out);
+                    PreviewPhase::Showing { .. } => { s.cancel(&mut out); }
+                    // Explicit dismissal (× / Esc / click-to-close) must NOT bounce back open on lingering hover.
+                    PreviewPhase::Closing { reason: CloseReason::Explicit, .. } => {}
+                    PreviewPhase::Closing { reason: CloseReason::Leave, .. } => {
+                        s.show(item, PreviewMode::Transient, &mut out);
                     }
                     _ => {
+                        s.cancel(&mut out);
                         let ticket = s.arm(Timer::Open, HOVER_OPEN_MS, &mut out);
                         s.preview = PreviewPhase::Pending { item, ticket };
                     }
@@ -214,9 +253,10 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
                     s.preview_over = true;
                     s.cancel(&mut out);
                 }
-                PreviewPhase::Closing { item, .. } => {
+                // Only passive leave-retracts can reverse on mouse re-entry; Explicit closes always finish.
+                PreviewPhase::Closing { item, reason: CloseReason::Leave, .. } => {
                     s.preview_over = true;
-                    s.show(item, false, &mut out);
+                    s.show(item, PreviewMode::Transient, &mut out);
                 }
                 _ => {}
             }
@@ -229,9 +269,21 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
             s.preview_over = false;
             s.editing = false;
             s.menu_open = false;
-            if !s.locked() {
-                if s.pill_over.is_none() { s.begin_retract(&mut out); }
-                else { s.maybe_leave(&mut out); }
+            if !s.preview.is_held() {
+                s.begin_retract(CloseReason::Explicit, &mut out);
+            }
+        }
+        Event::PointerOutside { clicked_outside } => {
+            s.pill_over = None;
+            s.preview_over = false;
+            if !s.preview.is_held() {
+                if clicked_outside {
+                    s.editing = false;
+                    s.menu_open = false;
+                    s.begin_retract(CloseReason::Explicit, &mut out);
+                } else if !s.editing && !s.menu_open && matches!(s.preview, PreviewPhase::Showing { .. }) && s.timer.is_none() {
+                    s.arm(Timer::Leave, LEAVE_GRACE_MS, &mut out);
+                }
             }
         }
         Event::TimerFired { ticket } if s.timer.as_ref().is_some_and(|(current, _)| *current == ticket) => {
@@ -242,12 +294,12 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
                         && t == ticket
                         && s.pill_over.as_ref() == Some(&item)
                     {
-                        s.show(item, false, &mut out);
+                        s.show(item, PreviewMode::Transient, &mut out);
                     }
                 }
                 Timer::Leave if !s.dragging && !s.locked() => {
                     if s.pill_over.is_none() && !s.preview_over {
-                        s.begin_retract(&mut out);
+                        s.begin_retract(CloseReason::Leave, &mut out);
                     }
                 }
                 Timer::RetractFallback => {
@@ -263,11 +315,11 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
                 s.close_now(&mut out);
             }
         }
-        Event::HoldChanged(held) => {
-            if let PreviewPhase::Showing { held: current, .. } = &mut s.preview {
-                *current = held;
+        Event::HoldChanged(pinned) => {
+            if let PreviewPhase::Showing { mode, .. } = &mut s.preview {
+                *mode = if pinned { PreviewMode::Pinned } else { PreviewMode::Transient };
                 out.push(Effect::InvalidatePreview);
-                if held { s.cancel(&mut out); } else { s.maybe_leave(&mut out); }
+                if pinned { s.cancel(&mut out); } else { s.maybe_leave(&mut out); }
             }
         }
         Event::EditingChanged(editing) => {
@@ -283,16 +335,21 @@ pub fn reduce(s: &mut CapsuleScheduler, event: Event) -> Effects {
                 s.maybe_leave(&mut out);
             }
         }
-        Event::OpenExplicit { item, held } if !s.dragging => s.show(item, held, &mut out),
+        Event::OpenExplicit { item, pinned } if !s.dragging => {
+            let mode = if pinned { PreviewMode::Pinned } else { PreviewMode::Transient };
+            s.show(item, mode, &mut out);
+        }
         Event::ToggleExplicit { item } if !s.dragging => {
             match &s.preview {
-                PreviewPhase::Showing { item: cur, held } if cur.capsule_id == item.capsule_id && *held => {
-                    s.begin_retract(&mut out);
+                PreviewPhase::Showing { item: cur, .. } if cur.capsule_id == item.capsule_id => {
+                    s.begin_retract(CloseReason::Explicit, &mut out);
                 }
-                _ => s.show(item, true, &mut out),
+                PreviewPhase::Closing { item: cur, reason: CloseReason::Explicit, .. }
+                    if cur.capsule_id == item.capsule_id => {}
+                _ => s.show(item, PreviewMode::Transient, &mut out),
             }
         }
-        Event::EscapePressed => s.begin_retract(&mut out),
+        Event::EscapePressed => s.begin_retract(CloseReason::Explicit, &mut out),
         Event::DragStarted => { s.dragging = true; s.pill_over = None; s.close_now(&mut out); }
         Event::DragEnded => { s.dragging = false; }
         Event::CapsuleRemoved { capsule_id } => {
@@ -350,8 +407,6 @@ pub fn pill_rect(area: WorkArea, dock: DockSide, anchor_x: f32, anchor_y: f32) -
     RectF { x, y: anchor_y, w, h }.clamped(area)
 }
 
-/// Place the fixed-size preview HWND flush against the pill HWND (0px raw desktop gap,
-/// 0px HWND overlap) so crossing into the preview never triggers OS gap-drop races.
 pub fn preview_rect(area: WorkArea, pill: RectF, dock: DockSide) -> (RectF, PreviewSide) {
     let w = PREVIEW_WIN_W.min(area.width.max(1.));
     let h = PREVIEW_WIN_H.min(area.height.max(1.));
@@ -381,26 +436,32 @@ pub fn preview_rect(area: WorkArea, pill: RectF, dock: DockSide) -> (RectF, Prev
     }
 }
 
-pub fn snap_after_drag(area: WorkArea, current: RectF) -> (DockSide, f32, f32) {
-    let left = current.x.abs();
-    let right = (area.width - (current.x + current.w)).abs();
+/// Settle a capsule after dragging while strictly preserving the unified global form:
+/// - In `Float` mode, stays `Float` everywhere (never silently morphs into an edge strip).
+/// - In `Left` / `Right` edge mode, stays an edge strip (switching to the opposite edge only if
+///   deliberately dragged within `EDGE_SNAP_PX` of that opposite edge).
+pub fn settle_drag(area: WorkArea, current: RectF, mode: DockSide) -> (DockSide, f32, f32) {
     let clamped = current.clamped(area);
     let center_y = clamped.y + clamped.h / 2.;
-    if left <= EDGE_SNAP_PX && left <= right {
-        let y = (center_y - EDGE_WIN_H / 2.).clamp(0., (area.height - EDGE_WIN_H).max(0.));
-        (DockSide::Left, 0., y)
-    } else if right <= EDGE_SNAP_PX {
-        let y = (center_y - EDGE_WIN_H / 2.).clamp(0., (area.height - EDGE_WIN_H).max(0.));
-        (DockSide::Right, (area.width - EDGE_WIN_W).max(0.), y)
-    } else {
-        let x = (clamped.x + clamped.w / 2. - FLOAT_WIN_W / 2.).clamp(0., (area.width - FLOAT_WIN_W).max(0.));
-        let y = (center_y - FLOAT_WIN_H / 2.).clamp(0., (area.height - FLOAT_WIN_H).max(0.));
-        (DockSide::Float, x, y)
+    match mode {
+        DockSide::Float => {
+            let x = (clamped.x + clamped.w / 2. - FLOAT_WIN_W / 2.).clamp(0., (area.width - FLOAT_WIN_W).max(0.));
+            let y = (center_y - FLOAT_WIN_H / 2.).clamp(0., (area.height - FLOAT_WIN_H).max(0.));
+            (DockSide::Float, x, y)
+        }
+        DockSide::Left | DockSide::Right => {
+            let y = (center_y - EDGE_WIN_H / 2.).clamp(0., (area.height - EDGE_WIN_H).max(0.));
+            let next_dock = match mode {
+                DockSide::Right if clamped.x <= EDGE_SNAP_PX => DockSide::Left,
+                DockSide::Left if area.width - (clamped.x + clamped.w) <= EDGE_SNAP_PX => DockSide::Right,
+                other => other,
+            };
+            let x = if next_dock == DockSide::Left { 0. } else { (area.width - EDGE_WIN_W).max(0.) };
+            (next_dock, x, y)
+        }
     }
 }
 
-/// Resolve vertical overlaps among edge-docked capsules on the same monitor & side.
-/// Preserves relative order and keeps every tab clamped within `area.height`.
 pub fn pack_edge_capsules(area: WorkArea, items: &mut [(String, f32)], tab_h: f32, gap: f32) {
     if items.is_empty() { return; }
     let max_y = (area.height - tab_h).max(0.);
@@ -409,12 +470,10 @@ pub fn pack_edge_capsules(area: WorkArea, items: &mut [(String, f32)], tab_h: f3
     for (_, y) in items.iter_mut() {
         *y = if y.is_finite() { y.clamp(0., max_y) } else { 0. };
     }
-    // Forward push down
     for i in 1..items.len() {
         let min_y = items[i - 1].1 + stride;
         if items[i].1 < min_y { items[i].1 = min_y; }
     }
-    // Clamp bottom and push back up if overflowed
     if let Some(last) = items.last_mut() && last.1 > max_y {
         last.1 = max_y;
         for i in (0..items.len() - 1).rev() {
@@ -427,7 +486,6 @@ pub fn pack_edge_capsules(area: WorkArea, items: &mut [(String, f32)], tab_h: f3
     }
 }
 
-/// Compute easing curves for GPU-smooth enter / retract animations (no zero-slope sluggish start).
 pub fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1. - t.clamp(0., 1.);
     1. - inv * inv * inv
@@ -490,61 +548,81 @@ mod tests {
         c.showing("master");
 
         let fx = c.enter(n.clone());
-        assert!(fx.iter().any(|e| matches!(e, Effect::ShowOrRetarget { item, held: false, animate_in: false } if item == &n)));
+        assert!(fx.iter().any(|e| matches!(e, Effect::ShowOrRetarget { item, mode: PreviewMode::Transient, animate_in: false } if item == &n)));
         c.leave(&m);
         c.advance(500);
         c.showing("note:a");
     }
 
     #[test]
-    fn retract_is_interruptible_mid_flight_without_hiding_window() {
+    fn passive_leave_retract_is_interruptible_but_explicit_close_never_bounces_back() {
         let mut c = Clock::default();
         let m = cap("master", 1);
         c.enter(m.clone());
         c.advance(HOVER_OPEN_MS);
         c.leave(&m);
         c.advance(LEAVE_GRACE_MS);
-        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { .. }));
+        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { reason: CloseReason::Leave, .. }));
 
-        // Pointer re-enters preview 40ms into retract -> reverses cleanly without HidePreviewNow
+        // Passive leave retract reverses cleanly on re-entry
         c.advance(40);
         let fx = c.send(Event::PreviewEnter { instance: 0 });
         assert!(!fx.contains(&Effect::HidePreviewNow));
-        assert!(fx.iter().any(|e| matches!(e, Effect::ShowOrRetarget { animate_in: true, .. })));
         c.showing("master");
 
-        // Leave again and let retract finish cleanly
-        c.send(Event::PreviewLeave { instance: 0 });
-        c.advance(LEAVE_GRACE_MS);
-        let ticket = match c.scheduler.preview { PreviewPhase::Closing { ticket, .. } => ticket, _ => panic!("expected Closing") };
+        // Explicit close (× / Esc) NEVER bounces back open when cursor lingers over preview or pill!
+        c.send(Event::EscapePressed);
+        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { reason: CloseReason::Explicit, .. }));
+        c.send(Event::PreviewEnter { instance: 0 });
+        c.enter(m.clone());
+        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { reason: CloseReason::Explicit, .. }));
+        let ticket = match c.scheduler.preview { PreviewPhase::Closing { ticket, .. } => ticket, _ => panic!() };
         let fx = c.send(Event::RetractFinished { ticket });
         assert!(fx.contains(&Effect::HidePreviewNow));
         assert_eq!(c.scheduler.preview, PreviewPhase::Closed);
     }
 
     #[test]
-    fn retract_fallback_timer_closes_if_animation_callback_never_arrives() {
+    fn watchdog_pointer_outside_always_recovers_missed_mouseleave_and_click_outside() {
         let mut c = Clock::default();
         let m = cap("master", 1);
-        c.enter(m.clone());
+        c.send(Event::ToggleExplicit { item: m.clone() });
+        c.send(Event::PreviewEnter { instance: 0 });
+        c.send(Event::EditingChanged(true));
+        // Clicking outside clears editing and closes immediately
+        c.send(Event::PointerOutside { clicked_outside: true });
+        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { reason: CloseReason::Explicit, .. }));
+        c.advance(RETRACT_FALLBACK_MS);
+        assert_eq!(c.scheduler.preview, PreviewPhase::Closed);
+
+        // Moving outside without WM_MOUSELEAVE still closes cleanly after grace
+        c.enter(m);
         c.advance(HOVER_OPEN_MS);
-        c.leave(&m);
+        c.send(Event::PointerOutside { clicked_outside: false });
         c.advance(LEAVE_GRACE_MS);
-        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { .. }));
+        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { reason: CloseReason::Leave, .. }));
         c.advance(RETRACT_FALLBACK_MS);
         assert_eq!(c.scheduler.preview, PreviewPhase::Closed);
     }
 
     #[test]
-    fn toggle_explicit_pins_and_unpins_with_retract() {
+    fn blur_then_click_on_pill_finishes_closing_and_pinned_survives_outside() {
         let mut c = Clock::default();
         let m = cap("master", 1);
+        let n = cap("note:a", 2);
+
         c.send(Event::ToggleExplicit { item: m.clone() });
-        assert!(c.scheduler.preview.is_held());
         c.send(Event::PreviewBlurred { instance: 0 });
-        assert!(c.scheduler.preview.is_held());
-        c.send(Event::ToggleExplicit { item: m });
-        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { .. }));
+        c.send(Event::ToggleExplicit { item: m.clone() });
+        assert!(matches!(c.scheduler.preview, PreviewPhase::Closing { reason: CloseReason::Explicit, .. }));
+        c.advance(RETRACT_FALLBACK_MS);
+        assert_eq!(c.scheduler.preview, PreviewPhase::Closed);
+
+        c.send(Event::OpenExplicit { item: m.clone(), pinned: true });
+        c.send(Event::PointerOutside { clicked_outside: true });
+        c.showing("master");
+        c.send(Event::ToggleExplicit { item: n });
+        c.showing("note:a");
     }
 
     #[test]
@@ -569,12 +647,12 @@ mod tests {
 
     #[test]
     fn pack_edge_capsules_prevents_overlap_and_clamps_to_screen() {
-        let area = WorkArea { width: 1440., height: 220. };
+        let area = WorkArea { width: 1440., height: 180. };
         let mut items = vec![
-            ("c1".into(), 180.),
-            ("c2".into(), 185.),
-            ("c3".into(), 190.),
-            ("c4".into(), 195.),
+            ("c1".into(), 140.),
+            ("c2".into(), 145.),
+            ("c3".into(), 150.),
+            ("c4".into(), 155.),
         ];
         pack_edge_capsules(area, &mut items, EDGE_WIN_H, EDGE_STACK_GAP);
         for w in items.windows(2) {
@@ -585,13 +663,16 @@ mod tests {
     }
 
     #[test]
-    fn snap_after_drag_snaps_to_edges_or_centers_float_pill() {
+    fn settle_drag_keeps_unified_form_and_only_flips_edge_near_opposite_bezel() {
         let area = WorkArea { width: 1440., height: 900. };
-        let (dock, x, _) = snap_after_drag(area, RectF { x: 10., y: 200., w: FLOAT_WIN_W, h: FLOAT_WIN_H });
-        assert_eq!((dock, x), (DockSide::Left, 0.));
-        let (dock, x, _) = snap_after_drag(area, RectF { x: 1440. - FLOAT_WIN_W - 12., y: 200., w: FLOAT_WIN_W, h: FLOAT_WIN_H });
+        // Dragging an edge capsule 200px inward stays Right (never morphs into Float!)
+        let (dock, x, _) = settle_drag(area, RectF { x: 1200., y: 200., w: EDGE_WIN_W, h: EDGE_WIN_H }, DockSide::Right);
         assert_eq!((dock, x), (DockSide::Right, 1440. - EDGE_WIN_W));
-        let (dock, _, _) = snap_after_drag(area, RectF { x: 400., y: 200., w: EDGE_WIN_W, h: EDGE_WIN_H });
+        // Deliberately dragging to the opposite left edge flips to Left
+        let (dock, x, _) = settle_drag(area, RectF { x: 40., y: 200., w: EDGE_WIN_W, h: EDGE_WIN_H }, DockSide::Right);
+        assert_eq!((dock, x), (DockSide::Left, 0.));
+        // Dragging a Float pill near the screen edge stays Float (never morphs into an edge strip!)
+        let (dock, _, _) = settle_drag(area, RectF { x: 4., y: 200., w: FLOAT_WIN_W, h: FLOAT_WIN_H }, DockSide::Float);
         assert_eq!(dock, DockSide::Float);
     }
 }

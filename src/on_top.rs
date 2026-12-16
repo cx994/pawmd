@@ -219,14 +219,22 @@ pub fn cursor_native_pos() -> Option<(i32, i32)> {
 }
 
 pub fn window_native_origin(window: &Window) -> Option<(i32, i32)> {
+    window_native_rect(window).map(|(l, t, _, _)| (l, t))
+}
+
+pub fn window_native_rect(window: &Window) -> Option<(i32, i32, i32, i32)> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
         let raw = crate::printing::parent_of(window);
         if raw == 0 { return None; }
+        let hwnd = HWND(raw as _);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return None;
+        }
         let mut r = RECT::default();
-        unsafe { GetWindowRect(HWND(raw as _), &mut r) }.ok().map(|()| (r.left, r.top))
+        unsafe { GetWindowRect(hwnd, &mut r) }.ok().map(|()| (r.left, r.top, r.right, r.bottom))
     }
     #[cfg(not(target_os = "windows"))]
     { let _ = window; None }

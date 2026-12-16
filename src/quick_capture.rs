@@ -50,6 +50,7 @@ pub struct QuickCaptureView {
     mode: CaptureMode,
     input: Entity<TextField>,
     suppress_time_for: Option<String>,
+    category: Option<tasks::TaskCategory>,
     target: Option<(String, String)>,
     default_label: String,
     prev_hwnd: usize,
@@ -249,12 +250,30 @@ impl QuickCaptureView {
             mode,
             input,
             suppress_time_for: None,
+            category: None,
             target: None,
             default_label,
             prev_hwnd,
             closing: false,
             _subs: vec![s1, s2],
         }
+    }
+
+    fn cycle_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let catalog = crate::sticky_content::category_catalog(cx);
+        let keys: Vec<String> = catalog.0.iter().take(8).map(|c| c.key.clone()).collect();
+        if keys.is_empty() {
+            self.category = None;
+        } else {
+            let next = self.category.as_ref()
+                .and_then(|c| c.tag_key())
+                .and_then(|k| keys.iter().position(|x| x == k))
+                .map_or(0, |i| i + 1);
+            self.category = keys.get(next).map(|k| tasks::TaskCategory::Tag(k.clone()));
+        }
+        let focus = self.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
     }
 
     fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -313,6 +332,11 @@ impl QuickCaptureView {
         if raw.is_empty() { return; }
         let mode = self.mode;
         let target = self.target.as_ref().map(|(id, _)| id.clone());
+        let category = self.category.clone();
+        let cat_pref = category.as_ref().map(|c| {
+            let scope = crate::sticky_store::CategoryScope::all(c.clone());
+            crate::sticky_store::with_state(cx, |s| s.category_pref(&scope))
+        });
         let parse_time = self.suppress_time_for.as_deref() != Some(raw.as_str());
         let now_ms = crate::time::now_ms() as i64;
         let parsed_label = if mode == CaptureMode::Todo && parse_time {
@@ -324,7 +348,14 @@ impl QuickCaptureView {
         let handle = window.window_handle().downcast::<QuickCaptureView>();
         cx.defer(move |cx| {
             let result = match mode {
-                CaptureMode::Todo => reminder_service::quick_add_todo_opts(&raw, parse_time, cx).map(|_| {
+                CaptureMode::Todo => reminder_service::quick_add_category_todo(
+                    category.as_ref(),
+                    cat_pref.as_ref().and_then(|p| p.target_doc_id.as_deref()),
+                    cat_pref.as_ref().and_then(|p| p.target_top.as_deref()),
+                    &raw,
+                    parse_time,
+                    cx,
+                ).map(|_| {
                     match parsed_label {
                         Some(t) => crate::localized_format!("已记待办 · {t}", "Saved · {t}"),
                         None => tr("已记入待办", "Saved to todos").to_string(),
@@ -449,20 +480,38 @@ impl Render for QuickCaptureView {
             None
         };
 
+        let target_chip = match self.mode {
+            CaptureMode::Note => {
+                let label = self.target.as_ref().map_or(&self.default_label, |(_, title)| title);
+                let caption: String = if label.chars().count() > 15 { label.chars().take(14).chain(['…']).collect() } else { label.to_string() };
+                Some(Button::outline("qc-target").sized(ButtonSize::Sm).icon("sticky-note").label(caption)
+                    .tip(&format!("{label} · {}\n{}", tr("切换最近便签", "Switch recent sticky"), tr("新建独立便签", "New separate sticky")),
+                        Some(if cfg!(target_os = "macos") { "⌘ + Enter" } else { "Ctrl + Enter" }))
+                    .on_click(cx.listener(|v, _, window, cx| v.cycle_target(window, cx))).into_any_element())
+            }
+            CaptureMode::Todo => {
+                let has_cats = !crate::sticky_content::category_catalog(cx).0.is_empty() || self.category.is_some();
+                has_cats.then(|| {
+                    let label = self.category.as_ref()
+                        .and_then(|c| c.tag_key())
+                        .map(|k| format!("#{k}"))
+                        .unwrap_or_else(|| tr("分类", "Category").to_string());
+                    Button::outline("qc-category").sized(ButtonSize::Sm).icon("ft-number").label(label)
+                        .selected(self.category.is_some())
+                        .tip(tr("点击切换任务分类（也支持直接输入 #分类）", "Cycle task category (or type #tag)"), None)
+                        .on_click(cx.listener(|v, _, window, cx| v.cycle_category(window, cx)))
+                        .into_any_element()
+                })
+            }
+        };
+
         let bar = render_capture_shell(
             "qc-bar",
             self.mode,
             self.input.clone().into_any_element(),
             has_text,
             time_chip,
-            (self.mode == CaptureMode::Note).then(|| {
-                let label = self.target.as_ref().map_or(&self.default_label, |(_, title)| title);
-                let caption: String = if label.chars().count() > 15 { label.chars().take(14).chain(['…']).collect() } else { label.to_string() };
-                Button::outline("qc-target").sized(ButtonSize::Sm).icon("sticky-note").label(caption)
-                    .tip(&format!("{label} · {}\n{}", tr("切换最近便签", "Switch recent sticky"), tr("新建独立便签", "New separate sticky")),
-                        Some(if cfg!(target_os = "macos") { "⌘ + Enter" } else { "Ctrl + Enter" }))
-                    .on_click(cx.listener(|v, _, window, cx| v.cycle_target(window, cx))).into_any_element()
-            }),
+            target_chip,
             cx.listener(|v, _, window, cx| v.toggle_mode(window, cx)),
             cx.listener(|v, _, window, cx| {
                 let cur = v.input.read(cx).text.trim().to_string();

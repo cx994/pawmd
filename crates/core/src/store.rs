@@ -400,16 +400,7 @@ impl Entry {
     /// Cross-document todo/reminder items extracted from this entry.
     pub fn todo_items(&self) -> Vec<crate::model::TodoReminderItem> {
         let title = crate::model::display_title(&self.title);
-        self.tasks.iter().map(|t| crate::model::TodoReminderItem {
-            top: self.top.clone(),
-            doc_id: self.id.clone(),
-            doc_title: title.clone(),
-            block_ref: t.block_ref.clone(),
-            text: t.text.clone(),
-            is_todo: t.is_todo,
-            done: t.done,
-            reminder: t.reminder,
-        }).collect()
+        self.tasks.iter().map(|t| t.to_item(self.top.clone(), self.id.clone(), title.clone())).collect()
     }
 }
 
@@ -560,7 +551,7 @@ struct Parsed { title: String, icon: Option<String>, body: std::sync::Arc<str>, 
 /// are this machine's mtimes, so it lives in the cache folder, not in the
 /// (possibly synced) library. Bump `PARSED_CACHE` when what `list` takes from
 /// a file changes; a release discards it anyway.
-const PARSED_CACHE: u32 = 10;
+const PARSED_CACHE: u32 = 11;
 
 #[derive(Serialize, Deserialize)]
 struct ParsedCache { version: String, docs: HashMap<PathBuf, CachedDoc> }

@@ -194,6 +194,7 @@ impl Render for StickyCardView {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| { v.resize = None; }))
             .child(div().h(px(40.)).flex_none().flex().items_center().px(px(6.)).gap(px(4.)).border_b_1().border_color(color::border())
+                .on_mouse_down(MouseButton::Right, cx.listener(|v, _, _, cx| { v.menu = !v.menu; cx.notify(); cx.stop_propagation(); }))
                 .child(drag_title)
                 .children(source.map(|path| div().max_w(px(100.)).overflow_hidden().child(crate::design::Badge::chip(path, 2))))
                 .child(Button::ghost("card-more").sized(ButtonSize::Xs).icon("ellipsis").on_click(cx.listener(|v, _, _, cx| { v.menu = !v.menu; cx.notify(); })))

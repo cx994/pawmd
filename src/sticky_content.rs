@@ -56,7 +56,7 @@ fn flatten_slice(pins: &FxHashMap<BlockId, String>, blocks: &[Block], depth: usi
                 if !b.text.text.trim().is_empty() {
                     out.push(CardRow { depth, pin, kind: CardRowKind::Paragraph, text: b.text.clone() });
                 }
-                if depth < 3 && !b.children.is_empty() {
+                if depth < 16 && !b.children.is_empty() {
                     flatten_slice(pins, &b.children, depth + 1, out);
                 }
             }
@@ -64,7 +64,7 @@ fn flatten_slice(pins: &FxHashMap<BlockId, String>, blocks: &[Block], depth: usi
                 if !b.text.text.trim().is_empty() {
                     out.push(CardRow { depth, pin, kind: CardRowKind::Heading(*level), text: b.text.clone() });
                 }
-                if depth < 3 && !b.children.is_empty() {
+                if depth < 16 && !b.children.is_empty() {
                     flatten_slice(pins, &b.children, depth, out);
                 }
             }
@@ -72,7 +72,7 @@ fn flatten_slice(pins: &FxHashMap<BlockId, String>, blocks: &[Block], depth: usi
                 if !b.text.text.trim().is_empty() || !b.children.is_empty() {
                     out.push(CardRow { depth, pin, kind: CardRowKind::Bullet, text: b.text.clone() });
                 }
-                if depth < 3 && !b.children.is_empty() {
+                if depth < 16 && !b.children.is_empty() {
                     flatten_slice(pins, &b.children, depth + 1, out);
                 }
             }
@@ -82,7 +82,7 @@ fn flatten_slice(pins: &FxHashMap<BlockId, String>, blocks: &[Block], depth: usi
                 if !b.text.text.trim().is_empty() || !b.children.is_empty() {
                     out.push(CardRow { depth, pin, kind: CardRowKind::Ordered(marker), text: b.text.clone() });
                 }
-                if depth < 3 && !b.children.is_empty() {
+                if depth < 16 && !b.children.is_empty() {
                     flatten_slice(pins, &b.children, depth + 1, out);
                 }
             }
@@ -98,7 +98,7 @@ fn flatten_slice(pins: &FxHashMap<BlockId, String>, blocks: &[Block], depth: usi
                         text: b.text.clone(),
                     });
                 }
-                if depth < 3 && !b.children.is_empty() {
+                if depth < 16 && !b.children.is_empty() {
                     flatten_slice(pins, &b.children, depth + 1, out);
                 }
             }
@@ -338,6 +338,15 @@ impl CachedCard {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Host { Desktop, Preview, PreviewDefault }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CategorySummary {
+    pub pending: usize,
+    pub completed: usize,
+    pub overdue: usize,
+    pub today: usize,
+    pub earliest: Option<InlineReminder>,
+}
+
 #[derive(Default)]
 pub struct MasterSnapshot {
     pub pending: Vec<TodoReminderItem>,
@@ -349,6 +358,9 @@ pub struct StickyContentCache {
     cards: HashMap<String, Rc<CachedCard>>,
     drafts: HashMap<(Target, Host), String>,
     master: Rc<MasterSnapshot>,
+    forest: Rc<fdl_core::tasks::TaskForest>,
+    catalog: Rc<(Vec<fdl_core::tasks::CategoryStat>, usize)>,
+    forest_rev: u64,
     tasks: HashMap<String, Vec<TodoReminderItem>>,
     revision: u64,
 }
@@ -366,6 +378,11 @@ impl StickyContentCache {
         use crate::todos_view::{TodoFilter, filter_items};
         let all = self.tasks.values().flatten().cloned().collect::<Vec<_>>();
         let now = crate::time::now_ms() as i64;
+        let built_forest = fdl_core::tasks::build_forest(&all);
+        let built_catalog = fdl_core::tasks::category_catalog(&built_forest, now);
+        self.forest = Rc::new(built_forest);
+        self.catalog = Rc::new(built_catalog);
+        self.forest_rev = self.forest_rev.wrapping_add(1);
         self.master = Rc::new(MasterSnapshot {
             pending: filter_items(&all, TodoFilter::All, now),
             completed: filter_items(&all, TodoFilter::Done, now),
@@ -395,6 +412,41 @@ pub fn evict(id: &str, cx: &mut App) {
 
 pub fn master(cx: &App) -> Rc<MasterSnapshot> {
     cx.try_global::<StickyContentCache>().map(|c| c.master.clone()).unwrap_or_default()
+}
+
+pub fn forest(cx: &App) -> (Rc<fdl_core::tasks::TaskForest>, u64) {
+    cx.try_global::<StickyContentCache>()
+        .map(|c| (c.forest.clone(), c.forest_rev))
+        .unwrap_or_else(|| (Rc::default(), 0))
+}
+
+pub fn category_catalog(cx: &App) -> Rc<(Vec<fdl_core::tasks::CategoryStat>, usize)> {
+    cx.try_global::<StickyContentCache>().map(|c| c.catalog.clone()).unwrap_or_default()
+}
+
+/// Fast summary for one `CategoryScope` computed directly over the cached `TaskForest` (zero disk I/O).
+pub fn category_summary(scope: &sticky_store::CategoryScope, now_ms: i64, cx: &App) -> CategorySummary {
+    let (f, _) = forest(cx);
+    let today = fdl_core::tasks::local_day(now_ms);
+    let mut sum = CategorySummary::default();
+    for node in &f.nodes {
+        if !node.is_todo { continue; }
+        if scope.filter_top.as_deref().is_some_and(|top| node.key.top != top) { continue; }
+        if !scope.category.matches_tags(&node.effective_tags) { continue; }
+        if node.done {
+            sum.completed += 1;
+            continue;
+        }
+        sum.pending += 1;
+        if node.reminders.iter().any(|r| r.expire < now_ms) { sum.overdue += 1; }
+        if node.reminders.iter().any(|r| fdl_core::tasks::local_day(r.expire) <= today) { sum.today += 1; }
+        if let Some(r) = node.earliest_reminder
+            && sum.earliest.is_none_or(|cur| r.expire < cur.expire)
+        {
+            sum.earliest = Some(r);
+        }
+    }
+    sum
 }
 
 pub fn prewarm(ids: Vec<String>, cx: &mut App) {
@@ -568,14 +620,23 @@ impl StickyInput {
     }
 }
 
-enum UndoAction { Toggle { block_ref: String, done: bool }, Restore(Block) }
+enum UndoAction {
+    Toggle { block_ref: String, done: bool, prev_rem: Option<InlineReminder>, advanced: bool },
+    Restore(fdl_core::tasks::DeletedBlock),
+}
 struct BoundUndo { doc_id: String, action: UndoAction, label: &'static str }
 
 impl BoundUndo {
     fn run(self, cx: &mut App) -> anyhow::Result<()> {
         match self.action {
-            UndoAction::Toggle { block_ref, done } => reminder_service::toggle_todo(&self.doc_id, &block_ref, done, cx).map(|_| ()),
-            UndoAction::Restore(block) => reminder_service::restore_todo(&self.doc_id, block, cx).map(|_| ()),
+            UndoAction::Toggle { block_ref, done, prev_rem, advanced } => {
+                if advanced {
+                    reminder_service::set_item_reminder(&self.doc_id, &block_ref, prev_rem, cx).map(|_| ())
+                } else {
+                    reminder_service::toggle_todo(&self.doc_id, &block_ref, done, cx).map(|_| ())
+                }
+            }
+            UndoAction::Restore(deleted) => reminder_service::restore_deleted_todo(&self.doc_id, deleted, cx).map(|_| ()),
         }
     }
 }
@@ -586,6 +647,8 @@ pub struct StickyNoteBody {
     scroll: ListState,
     seen: u64,
     todo_mode: bool,
+    /// When set to `(parent_pin, parent_label)`, submitting appends a child subtask under `parent_pin`.
+    subtask_parent: Option<(String, String)>,
     undo: Option<BoundUndo>,
     undo_timer: Option<Task<()>>,
     error: Option<String>,
@@ -602,37 +665,55 @@ impl StickyNoteBody {
         cx.subscribe(&input, |v, _, _: &Submit, cx| v.submit(cx)).detach();
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
         Self { doc_id, input, scroll: ListState::new(0, ListAlignment::Top, px(96.)), seen: 0,
-            todo_mode: false, undo: None, undo_timer: None, error: None }
+            todo_mode: false, subtask_parent: None, undo: None, undo_timer: None, error: None }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).field.read(cx).text.clone();
         if raw.trim().is_empty() { return; }
         let id = self.doc_id.clone();
+        let sub_parent = self.subtask_parent.as_ref().map(|(pin, _)| pin.clone());
         let todo = self.todo_mode && !raw.trim_start().starts_with("- [") && !raw.trim_start().starts_with("* [");
         let this = cx.weak_entity();
         cx.defer(move |cx| {
-            let result = if todo { reminder_service::append_todo_to_doc(&id, raw.trim(), cx).map(|_| ()) }
-                else { sticky_store::append_line_to_doc(&id, &raw, cx) };
+            let result = if let Some(parent_pin) = sub_parent {
+                reminder_service::append_subtask(&id, &parent_pin, raw.trim(), cx).map(|_| ())
+            } else if todo {
+                reminder_service::append_todo_to_doc(&id, raw.trim(), cx).map(|_| ())
+            } else {
+                sticky_store::append_line_to_doc(&id, &raw, cx)
+            };
             if let Some(this) = this.upgrade() {
                 this.update(cx, |v, cx| {
                     v.error = result.err().map(|e| crate::settings::diagnostic(&e.to_string()));
-                    if v.error.is_none() { v.input.update(cx, |input, cx| input.succeeded(&raw, cx)); v.scroll.scroll_to_end(); }
+                    if v.error.is_none() {
+                        let was_sub = v.subtask_parent.is_some();
+                        v.input.update(cx, |input, cx| input.succeeded(&raw, cx));
+                        if !was_sub { v.scroll.scroll_to_end(); }
+                    }
                     cx.notify();
                 });
             }
         });
     }
 
-    fn mutate_row(&mut self, previous: Option<bool>, doc_id: String, block_ref: String, cx: &mut Context<Self>) {
+    fn mutate_row(&mut self, previous: Option<(bool, Option<InlineReminder>)>, doc_id: String, block_ref: String, cx: &mut Context<Self>) {
         if block_ref.is_empty() { return; }
         let this = cx.weak_entity();
         cx.defer(move |cx| {
             let result = match previous {
-                Some(done) => reminder_service::toggle_todo(&doc_id, &block_ref, !done, cx).map(|r| {
-                    (if r.done { tr("已勾完", "Done") } else { tr("已取消", "Unchecked") }, UndoAction::Toggle { block_ref: r.new_ref, done })
+                Some((done, prev_rem)) => reminder_service::toggle_todo(&doc_id, &block_ref, !done, cx).map(|r| {
+                    let advanced = r.advanced_reminder.is_some();
+                    let label = if advanced {
+                        tr("已推进下期", "Advanced")
+                    } else if r.done {
+                        tr("已勾完", "Done")
+                    } else {
+                        tr("已取消", "Unchecked")
+                    };
+                    (label, UndoAction::Toggle { block_ref: r.new_ref, done, prev_rem, advanced })
                 }),
-                None => reminder_service::delete_todo(&doc_id, &block_ref, cx)
+                None => reminder_service::delete_todo_with_origin(&doc_id, &block_ref, cx)
                     .map(|b| (tr("已删除", "Deleted"), UndoAction::Restore(b))),
             };
             if let Some(this) = this.upgrade() {
@@ -759,6 +840,23 @@ impl StickyNoteBody {
                 let (txt, hl) = spans[usize::from(dark)].clone();
                 let d_chk = doc_id_row.clone();
                 let p_chk = row.pin.clone();
+                let p_sub = row.pin.clone();
+                let sub_label: String = txt.chars().take(18).collect();
+                let add_sub_btn = (!p_sub.is_empty() && can_append).then(|| {
+                    Button::ghost(("sc-add-sub", ix))
+                        .sized(ButtonSize::Xs)
+                        .icon("plus")
+                        .opacity(0.)
+                        .group_hover(group_name.clone(), |s| s.opacity(1.))
+                        .tip(tr("添加子任务", "Add subtask"), None)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.subtask_parent = Some((p_sub.clone(), sub_label.clone()));
+                            let fh = v.input.read(cx).field.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                            cx.notify();
+                        }))
+                });
                 let time_chip = (!done).then_some(reminder).flatten().map(|r| {
                     let (lbl, overdue) = crate::sticky_note::compact_time_label(r.expire, r.whole_day, now_ms);
                     if overdue {
@@ -801,7 +899,7 @@ impl StickyNoteBody {
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
                         cx.stop_propagation();
-                        v.mutate_row(Some(done), d_chk.clone(), p_chk.clone(), cx);
+                        v.mutate_row(Some((done, reminder)), d_chk.clone(), p_chk.clone(), cx);
                     }))
                             .child(Checkbox::new(done)),
                     )
@@ -816,6 +914,7 @@ impl StickyNoteBody {
                             .child(StyledText::new(if txt.is_empty() { tr("（空）", "(Empty)").to_string() } else { txt }).with_highlights(hl)),
                     )
                     .children(time_chip)
+                    .children(add_sub_btn)
                     .children(del_btn)
                     .into_any_element()
             }
@@ -964,11 +1063,23 @@ impl Render for StickyNoteBody {
             .children(self.undo.as_ref().map(|u| div().px(px(10.)).flex().items_center().gap(px(5.)).text_size(px(12.))
                 .child(u.label).child(Button::secondary("body-undo").sized(ButtonSize::Xs).label(tr("撤销", "Undo"))
                     .on_click(cx.listener(|v, _, _, cx| v.run_undo(cx))))))
+            .children(self.subtask_parent.as_ref().map(|(_, lbl)| {
+                div().px(px(10.)).pt(px(4.)).flex().items_center().justify_between().gap(px(6.))
+                    .text_size(px(11.)).text_color(color::primary())
+                    .child(div().truncate().child(format!("↳ {}：{lbl}", tr("子任务", "Subtask"))))
+                    .child(Button::ghost("sticky-sub-cancel").sized(ButtonSize::Xs).icon("x")
+                        .tip(tr("取消子任务模式", "Cancel subtask mode"), None)
+                        .on_click(cx.listener(|v, _, _, cx| { v.subtask_parent = None; cx.notify(); })))
+            }))
             .when(data.can_append, |d| d.child(div().p(px(8.)).flex_none().child(
                 Field::new("sticky-body-input").sized(FieldSize::Sm).focused(focus)
-                    .child(Button::ghost("sticky-body-todo-mode").sized(ButtonSize::Xs).selected(self.todo_mode).icon("check")
+                    .child(Button::ghost("sticky-body-todo-mode").sized(ButtonSize::Xs).selected(self.todo_mode || self.subtask_parent.is_some()).icon("check")
                         .tip(tr("记待办", "Add a to-do"), None)
-                        .on_click(cx.listener(|v, _, _, cx| { v.todo_mode = !v.todo_mode; cx.notify(); })))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if v.subtask_parent.is_some() { v.subtask_parent = None; }
+                            else { v.todo_mode = !v.todo_mode; }
+                            cx.notify();
+                        })))
                     .child(div().flex_1().min_w_0().child(field))
                     .child(Button::ghost("sticky-body-submit").sized(ButtonSize::Xs).label("↵")
                         .on_click(cx.listener(|v, _, _, cx| v.submit(cx))))

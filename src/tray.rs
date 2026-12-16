@@ -36,6 +36,8 @@ mod os {
     const CMD_OPEN: usize = 1001;
     const CMD_OVERVIEW: usize = 1008;
     const CMD_STICKY: usize = 1002;
+    const CMD_FOLD_NOTES: usize = 1009;
+    const CMD_TOGGLE_DOCK: usize = 1010;
     const CMD_DESKTOP_STICKIES: usize = 1007;
     const CMD_CAPTURE: usize = 1006;
     const CMD_QUICK_NOTE: usize = 1003;
@@ -43,7 +45,7 @@ mod os {
     const CMD_QUIT: usize = 1005;
 
     #[derive(Clone, Copy, Debug)]
-    enum Action { OpenMain, OpenOverview, ToggleSticky, ToggleDesktopStickies, QuickCapture, QuickNote, ToggleDnd, Quit }
+    enum Action { OpenMain, OpenOverview, ToggleSticky, ToggleFoldNotes, ToggleDockMode, ToggleDesktopStickies, QuickCapture, QuickNote, ToggleDnd, Quit }
 
     #[derive(Default)]
     struct Queue {
@@ -134,7 +136,9 @@ mod os {
             let _ = unsafe { AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr())) };
         };
         add(CMD_OPEN, MF_STRING, if zh { "打开 PawMD 主窗口" } else { "Open PawMD" });
-        add(CMD_STICKY, MF_STRING, if zh { "显示 / 隐藏贴边胶囊" } else { "Show / Hide Edge Capsule" });
+        add(CMD_STICKY, MF_STRING, if zh { "显示 / 隐藏桌面胶囊 (Alt+Shift+S)" } else { "Show / Hide Capsules (Alt+Shift+S)" });
+        add(CMD_FOLD_NOTES, MF_STRING, if zh { "折叠 / 展开便签胶囊" } else { "Fold / Unfold Note Capsules" });
+        add(CMD_TOGGLE_DOCK, MF_STRING, if zh { "切换贴边 / 悬浮模式" } else { "Switch Edge / Float Mode" });
         add(CMD_OVERVIEW, MF_STRING, crate::settings::tr("打开总览", "Open overview"));
         add(CMD_DESKTOP_STICKIES, MF_STRING, if zh { "显示 / 隐藏桌面便签" } else { "Show / Hide Desktop Stickies" });
         add(CMD_CAPTURE, MF_STRING, if zh { "全局速记框 (Alt+Q)" } else { "Quick Capture (Alt+Q)" });
@@ -170,6 +174,8 @@ mod os {
                         CMD_OPEN => q.push(Action::OpenMain),
                         CMD_OVERVIEW => q.push(Action::OpenOverview),
                         CMD_STICKY => q.push(Action::ToggleSticky),
+                        CMD_FOLD_NOTES => q.push(Action::ToggleFoldNotes),
+                        CMD_TOGGLE_DOCK => q.push(Action::ToggleDockMode),
                         CMD_DESKTOP_STICKIES => q.push(Action::ToggleDesktopStickies),
                         CMD_CAPTURE => q.push(Action::QuickCapture),
                         CMD_QUICK_NOTE => q.push(Action::QuickNote),
@@ -255,6 +261,12 @@ mod os {
                         Action::OpenOverview => crate::sticky_note::open_overview(false, cx),
                         Action::ToggleSticky => {
                             crate::sticky_note::toggle(cx);
+                        }
+                        Action::ToggleFoldNotes => {
+                            crate::sticky_note::toggle_note_capsules_folded(cx);
+                        }
+                        Action::ToggleDockMode => {
+                            crate::sticky_note::toggle_edge_float_mode(cx);
                         }
                         Action::ToggleDesktopStickies => {
                             crate::sticky_note::toggle_desktop_stickies_visible(cx);

@@ -57,19 +57,21 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
     let (note_green, _) = sticky_accent("demo-docked", dark);
     let (note_purple, _) = sticky_accent("demo-hidden", dark);
     let mini = row()
-        .child(item("贴边微胶囊 · 今日到期（8×44）", edge_micro_tab("g-mini-amber", DockSide::Right, status_tone_color(StatusTone::Today, true), None, peek, 94)
+        .child(item("贴边微胶囊 · 今日到期（10×36）", edge_micro_tab("g-mini-amber", DockSide::Right, status_tone_color(StatusTone::Today, false), None, peek, 100)
             .on_click(tap(cx, |g, _, _| g.flip(("rail-peek", 0))))))
-        .child(item("贴边微胶囊 · 逾期警示（8×44）", edge_micro_tab("g-mini-red", DockSide::Right, status_tone_color(StatusTone::Urgent, true), None, peek, 94)
+        .child(item("贴边微胶囊 · 逾期警示（10×36）", edge_micro_tab("g-mini-red", DockSide::Right, status_tone_color(StatusTone::Urgent, false), None, peek, 100)
             .on_click(tap(cx, |g, _, _| g.flip(("rail-peek", 0))))))
-        .child(item("贴边微胶囊 · 独立便签 A（悬停探出 11×44）", edge_micro_tab("g-mini-note-a", DockSide::Right, note_green, Some(status_tone_color(StatusTone::Today, true)), 1., 94)
+        .child(item("贴边微胶囊 · 独立便签 A（探出 13×36）", edge_micro_tab("g-mini-note-a", DockSide::Right, note_green, Some(status_tone_color(StatusTone::Today, false)), 1., 100)
             .on_click(says(cx, "打开便签 A 胶囊"))))
-        .child(item("贴边微胶囊 · 独立便签 B（左贴边）", edge_micro_tab("g-mini-note-b", DockSide::Left, note_purple, None, peek, 94)
+        .child(item("贴边微胶囊 · 独立便签 B（左贴边）", edge_micro_tab("g-mini-note-b", DockSide::Left, note_purple, None, peek, 100)
             .on_click(says(cx, "打开便签 B 胶囊"))));
     let pills = row()
-        .child(item("悬浮胶囊 · 总览（148×28）", floating_pill("g-float-master", status_tone_color(StatusTone::Today, false), false, "17:30 合并补丁".into(), 8, None, false, 100)
+        .child(item("悬浮胶囊 · 总览（136×28）", floating_pill("g-float-master", status_tone_color(StatusTone::Today, false), false, "17:30 合并补丁".into(), 8, None, false, 100)
             .on_click(says(cx, "打开总览预览"))))
         .child(item("悬浮胶囊 · 独立便签（激活态）", floating_pill("g-float-note", note_green, true, "周会纪要与行动项".into(), 3, Some(status_tone_color(StatusTone::Today, false)), true, 100)
             .on_click(says(cx, "切换便签预览"))))
+        .child(item("悬浮胶囊 · 分类待办（双竖线）", crate::sticky_note::floating_pill_marked("g-float-cat", note_purple, crate::sticky_note::CapsuleMark::Category, "#工作".into(), 5, Some(status_tone_color(StatusTone::Urgent, false)), false, 100)
+            .on_click(says(cx, "打开分类待办预览"))))
         .child(item("悬浮胶囊 · 半透明（80%）", floating_pill("g-float-alpha", note_purple, true, "灵感速记".into(), 0, None, false, 80)
             .on_click(says(cx, "打开半透明胶囊"))));
 
@@ -84,6 +86,7 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
             is_todo: true,
             done: false,
             reminder: Some(InlineReminder { expire: now_ms - 12 * MINUTE_MS, notify: now_ms - 12 * MINUTE_MS, should_notify: true, whole_day: false, repeat: None }),
+            context: Default::default(),
         },
         effective_notify_ms: now_ms - 12 * MINUTE_MS,
         nag_count: 2,
@@ -114,6 +117,7 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         is_todo: true,
         done: todo_done,
         reminder: Some(InlineReminder { expire: now_ms + 45 * MINUTE_MS, notify: now_ms + 45 * MINUTE_MS, should_notify: true, whole_day: false, repeat: None }),
+        context: Default::default(),
     };
     let todo_preview = Card::new("g-todo-card").w(px(520.)).overflow_hidden().child(render_todo_row(
         901,
@@ -155,8 +159,8 @@ pub fn sticky(g: &mut Gallery, _w: &mut Window, cx: &mut Cx) -> Div {
         .flex_col()
         .gap(px(32.))
         .child(group("底部速记框（Alt+Q，可输入并切换待办 / 便签）", div().py(px(12.)).child(capture_bar)))
-        .child(group("贴边多胶囊 · 极窄微胶囊（8×44，点击切换 11×44 探出态）", mini))
-        .child(group("悬浮多胶囊 · 紧凑单行胶囊（148×28，支持多条独立胶囊）", pills))
+        .child(group("贴边多胶囊 · 统一材质微胶囊（10×36，4px 堆叠间距，点击切换 13×36 探出态）", mini))
+        .child(group("悬浮多胶囊 · 紧凑单行胶囊（136×28，6px 堆叠间距）", pills))
         .child(group("强提醒弹窗行（Tab 可达推迟与定位）", div().child(alert_preview)))
         .child(group("待办聚合行（焦点/悬停显现操作）", div().child(todo_preview)))
         .child(group("便签夹内的收录开关", div().w(px(224.)).child(crate::design::Popover::new("g-sticky-menu").menu()

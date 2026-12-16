@@ -41,7 +41,7 @@ pub struct Args {
     flags: Vec<String>,
 }
 
-const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "todos", "seq-auto", "no-seq-auto", "relative", "all", "regex", "with-reminder", "clear", "silent", "tree"];
+const FLAGS: &[&str] = &["force", "json", "dry-run", "section", "no-heading", "recursive", "done", "undone", "markdown", "start", "end", "help", "version", "replace", "full", "any", "create-fields", "two-way", "single", "stats", "open", "trash", "todos", "seq-auto", "no-seq-auto", "relative", "all", "regex", "with-reminder", "clear", "silent", "tree", "untagged"];
 
 pub fn parse(raw: Vec<String>) -> R<Args> {
     let a = parse_as(raw.clone(), false)?;
@@ -297,6 +297,9 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         ("todos", _) => {
             put(&mut v, "status", a.get("status"));
             put(&mut v, "doc", a.get("doc").or(a.pos.first().map(String::as_str)));
+            put(&mut v, "category", a.get("category").or(a.get("cat")));
+            if a.has("untagged") { v["untagged"] = json!(true); }
+            if a.has("tree") { v["tree"] = json!(true); }
             if a.has("with-reminder") { v["with_reminder"] = json!(true); }
             put(&mut v, "limit", num("limit"));
             "todos"
@@ -307,6 +310,8 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             put(&mut v, "due", a.get("due").or(a.get("time")));
             put(&mut v, "repeat", a.get("repeat"));
             put(&mut v, "notify_before", a.get("notify-before").or(a.get("before")));
+            put(&mut v, "category", a.get("category").or(a.get("cat")));
+            put(&mut v, "parent", a.get("parent"));
             if a.has("silent") { v["silent"] = json!(true); }
             "todo_add"
         }
