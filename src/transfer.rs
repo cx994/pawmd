@@ -1,4 +1,4 @@
-//! 导入 / 导出: 下载为 → PDF / Markdown (with the 导出 Markdown 设置
+//! 导入 / 导出: 下载 → PDF / Markdown / 可移植文档包 (with the 导出 Markdown 设置
 //! dialog), 打印, and 导入为文档 (the app menu): local Markdown
 //! or DocxXML files picked straight away. The Word / PDF settings and
 //! 打印选项 only choose what happens to comments, so they are left out.
@@ -11,19 +11,19 @@ use crate::printing::{self, Job};
 use crate::design::{Button, Dialog, scrim};
 use crate::ui::ToastKind;
 use gpui::*;
+use gpui::prelude::FluentBuilder;
 use std::path::{Path, PathBuf};
 
-/// The open 导出 Markdown 设置 dialog: the page, and 所有内容 picked.
-pub struct ExportMd {
-    pub id: String,
-    pub all: bool,
+pub enum ExportDialog {
+    Markdown { id: String, all: bool },
+    Portable { id: String, has_html: bool },
 }
 
 const MARKDOWN_EXTS: [&str; 4] = ["md", "markdown", "mark", "txt"];
 
 /// What the header's 导入 menu picks.
 #[derive(Clone, Copy)]
-pub(crate) enum ImportKind { Markdown, Folder, SiYuan, DocxXml, Csv }
+pub(crate) enum ImportKind { Markdown, Folder, SiYuan, DocxXml, Csv, Portable }
 
 /// What a 导入 row does: a kind of file to pick, or the 从其他应用导入… panel.
 #[derive(Clone, Copy)]
@@ -39,6 +39,7 @@ pub(crate) fn import_list() -> Vec<(&'static str, &'static str, &'static str, Op
         ("import-folder", "folder", tr("导入文件夹…", "Import Folder…"), Some(tr("复制一份进来，原文件夹保持原样", "Copies it in; the original stays put")), ImportPick::Kind(ImportKind::Folder)),
         ("import-apps", "import", tr("从其他应用导入…", "Import from Another App…"), None, ImportPick::Apps),
         ("import-xml", "doc", tr("导入 DocxXML…", "Import DocxXML…"), None, ImportPick::Kind(ImportKind::DocxXml)),
+        ("import-portable", "braces", tr("打开可移植文档包…", "Open Portable Note…"), Some(tr("将 .pawmd.html 导入为可编辑副本", "Import .pawmd.html as an editable copy")), ImportPick::Kind(ImportKind::Portable)),
         ("import-csv", "table-import", tr("从 CSV 新建数据库…", "New Database from CSV…"), None, ImportPick::Kind(ImportKind::Csv)),
     ]
 }
@@ -264,6 +265,7 @@ pub(crate) fn import_file(store: &mut crate::store::Store, p: &Path, parent: Opt
         _ if crate::local_files::is_markdown_path(p) => import_markdown(store, p, None, parent),
         e if MARKDOWN_EXTS.contains(&e) => markdown_document(p, &crate::store::Store::assets_in(store.top_dir())).map_err(anyhow::Error::from).and_then(|doc| store.create_from_in(&doc, parent)),
         "xml" => store.import_into(p, parent),
+        "html" => fdl_core::portable::import(store, p, parent),
         "csv" | "tsv" => import_csv(store, p, parent),
         _ => Err(anyhow::anyhow!("文件格式不支持")),
     }?;
@@ -339,7 +341,7 @@ fn save_path(name: &str, cx: &mut App) -> impl std::future::Future<Output = Opti
 /// scripted answer.
 fn open_paths(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + use<> {
     let picked = crate::devtools::take_pick();
-    let extensions = Some(MARKDOWN_EXTS.iter().chain(&["xml", "csv", "tsv"]).map(|e| SharedString::from(*e)).collect());
+    let extensions = Some(MARKDOWN_EXTS.iter().chain(&["xml", "csv", "tsv", "html"]).map(|e| SharedString::from(*e)).collect());
     let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(crate::settings::text("导入").into()), extensions }));
     async move {
         match prompt {
@@ -530,15 +532,61 @@ impl Workspace {
     /// 下载为 → Markdown: the 导出 Markdown 设置 first.
     pub fn open_export_md(&mut self, id: &str, cx: &mut Context<Self>) {
         self.close_menus();
-        self.export_md = Some(ExportMd { id: id.to_string(), all: false });
+        self.export_dialog = Some(ExportDialog::Markdown { id: id.to_string(), all: false });
         cx.notify();
+    }
+
+    pub fn open_export_portable(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.close_menus();
+        let Some(doc) = self.doc_of(id, cx) else { return };
+        let mut has_html = false;
+        doc.for_each_block(|b| has_html |= matches!(b.kind, BlockKind::HtmlEmbed(_)));
+        self.export_dialog = Some(ExportDialog::Portable { id: id.to_string(), has_html });
+        cx.notify();
+    }
+
+    fn export_portable(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::settings::tr;
+        let Some(doc) = self.doc_of(id, cx) else { return };
+        let root = self.store.top_of(id).and_then(|k| self.store.top_path(&k)).unwrap_or_else(crate::store::Store::active_dir);
+        let pick = save_path(&format!("{}.pawmd.html", file_name(&doc)), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(mut path) = pick.await else { return };
+            if !fdl_core::portable::is_package(&path) {
+                let mut name = path.into_os_string();
+                name.push(".pawmd.html");
+                path = name.into();
+                if path.fs_exists() {
+                    let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Error, tr("已有同名文档包，请换一个文件名", "A package with this name already exists"), cx));
+                    return;
+                }
+            }
+            let _ = this.update(cx, |w, cx| w.show_toast_kind(ToastKind::Info, tr("正在准备文档和静态预览…", "Preparing note and snapshots…"), cx));
+            let result: anyhow::Result<()> = async {
+                let mut export = cx.background_executor().spawn(async move { fdl_core::portable::Export::collect(doc, &root) }).await?;
+                for i in 0..export.captures.len() {
+                    let png = crate::html_webview::portable_preview(&export.captures[i], cx).await?;
+                    export.add_preview(png)?;
+                }
+                cx.background_executor().spawn(async move { export.save(&path) }).await
+            }.await;
+            let _ = this.update(cx, |w, cx| match result {
+                Ok(()) => w.show_toast_kind(ToastKind::Success, tr("文档包已导出，可用浏览器离线打开", "Portable note exported. Open it offline in a browser."), cx),
+                Err(e) => w.show_toast_with(crate::design::Toast::new(ToastKind::Error, tr("文档包导出失败", "Could not export portable note"))
+                    .description(crate::settings::diagnostic(&e.to_string())), cx),
+            });
+        }).detach();
     }
 
     /// 导出: the .md where the user picks; 所有内容 copies local images into
     /// `<name>.assets` beside it.
-    fn export_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ExportMd { id, all }) = self.export_md.take() else { return };
+    fn finish_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.export_dialog.take() else { return };
         cx.notify();
+        let (id, all) = match dialog {
+            ExportDialog::Portable { id, .. } => return self.export_portable(&id, window, cx),
+            ExportDialog::Markdown { id, all } => (id, all),
+        };
         let Some(doc) = self.doc_of(&id, cx) else { return };
         let subs = self.sub_page_titles(&id);
         let path = save_path(&format!("{}.md", file_name(&doc)), cx);
@@ -717,6 +765,7 @@ impl Workspace {
             // A workspace or notebook folder, or a `.sy.zip`.
             ImportKind::SiYuan => (true, &["zip"]),
             ImportKind::DocxXml => (false, &["xml"]),
+            ImportKind::Portable => (false, &["html"]),
             ImportKind::Csv => (false, &["csv", "tsv"]),
         };
         let options = PathPromptOptions {
@@ -1086,8 +1135,12 @@ impl Workspace {
 
     /// 导出 Markdown 设置 as a `Dialog`: its title, the options, the buttons
     /// on the right.
-    pub(crate) fn render_export_md(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let all = self.export_md.as_ref()?.all;
+    pub(crate) fn render_export_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::settings::tr;
+        let (all, portable, has_html) = match self.export_dialog.as_ref()? {
+            ExportDialog::Markdown { all, .. } => (*all, false, false),
+            ExportDialog::Portable { has_html, .. } => (false, true, *has_html),
+        };
         let option = |id: &'static str, on: bool, label: &'static str, value: bool| {
             div()
                 .id(id)
@@ -1097,8 +1150,8 @@ impl Workspace {
                 .child(radio(on))
                 .child(div().ml(px(8.)).child(label))
                 .on_click(cx.listener(move |w, _, _, cx| {
-                    if let Some(e) = w.export_md.as_mut() {
-                        e.all = value;
+                    if let Some(ExportDialog::Markdown { all, .. }) = w.export_dialog.as_mut() {
+                        *all = value;
                         cx.notify();
                     }
                 }))
@@ -1106,17 +1159,21 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         let ws2 = ws.clone();
         let dialog = Dialog::new("export-md")
-            .keys(&self.dialog_focus, move |_, cx| { let _ = ws.update(cx, |w, cx| { w.export_md = None; cx.notify(); }); },
-                Some(move |window: &mut Window, cx: &mut App| { let _ = ws2.update(cx, |w, cx| w.export_markdown(window, cx)); }))
+            .keys(&self.dialog_focus, move |_, cx| { let _ = ws.update(cx, |w, cx| { w.export_dialog = None; cx.notify(); }); },
+                Some(move |window: &mut Window, cx: &mut App| { let _ = ws2.update(cx, |w, cx| w.finish_export(window, cx)); }))
             .relative()
             .w(px(720.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .title(crate::settings::text("导出 Markdown 设置"))
+            .title(if portable { tr("导出可移植文档包", "Export Portable Note") } else { crate::settings::text("导出 Markdown 设置") })
             .closable(cx.listener(|w, _, _, cx| {
-                w.export_md = None;
+                w.export_dialog = None;
                 cx.notify();
             }))
-            .child(
+            .when(portable, |d| d.child(div().flex().flex_col().gap(px(10.))
+                .child(tr("保存为单个 .pawmd.html 文件。双击可离线阅读，用 PawMD 打开可编辑副本。", "Save a single .pawmd.html file. Double-click to read offline or open in PawMD to edit a copy."))
+                .when(has_html, |d| d.child(tr("文档包会包含完整 HTML 原件，即使只显示了选区。分享前请检查未展示的内容。脚本授权不会随包转移。", "The package includes the entire HTML source, even for a selected region. Review hidden content before sharing. Script permissions stay on this device.")))
+                .when(has_html && !crate::html_webview::runtime().available(), |d| d.child(crate::html_webview::runtime_notice(0, crate::html_webview::runtime())))))
+            .when(!portable, |d| d.child(
                 div()
                     .flex()
                     .items_center()
@@ -1128,23 +1185,23 @@ impl Workspace {
                             .child(option("export-md-text", !all, crate::settings::text("仅文本（不含图片和附件）"), false))
                             .child(option("export-md-all", all, crate::settings::text("所有内容"), true)),
                     ),
-            )
+            ))
             .footer(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.))
                     .child(Button::outline("export-md-cancel").label(crate::settings::text("取消")).min_w(px(80.)).on_click(cx.listener(|w, _, _, cx| {
-                        w.export_md = None;
+                        w.export_dialog = None;
                         cx.notify();
                     })))
-                    .child(Button::primary("export-md-ok").label(crate::settings::text("导出")).min_w(px(80.)).on_click(cx.listener(|w, _, window, cx| w.export_markdown(window, cx)))),
+                    .child(Button::primary("export-md-ok").when(portable, |b| b.autofocus()).label(crate::settings::text("导出")).min_w(px(80.)).on_click(cx.listener(|w, _, window, cx| w.finish_export(window, cx)))),
             );
         Some(mask(
             "export-md-mask",
             dialog,
             |w, cx| {
-                w.export_md = None;
+                w.export_dialog = None;
                 cx.notify();
             },
             cx,
@@ -1176,8 +1233,8 @@ impl Workspace {
         let id = self.store.create_from(&doc).unwrap();
         self.entries.set(self.store.list());
         self.open(&id, window, cx);
-        self.export_md = Some(ExportMd { id, all: true });
-        self.export_markdown(window, cx);
+        self.export_dialog = Some(ExportDialog::Markdown { id, all: true });
+        self.finish_export(window, cx);
         eprintln!("export-safety: HTML rejected outside file; Markdown export dispatched");
     }
 }

@@ -13,11 +13,21 @@ use std::path::Path;
 /// a web page cannot read a `file:` URL.
 pub fn blocks_to_html(blocks: &[Block], library_dir: &Path) -> String {
     let mut out = String::new();
-    write_blocks(blocks, library_dir, &mut out);
+    write_blocks(blocks, Media::Library(library_dir), &mut out);
     out
 }
 
-fn write_blocks(list: &[Block], dir: &Path, out: &mut String) {
+// The offline viewer resolves pictures and HTML snapshots solely from the package.
+#[derive(Clone, Copy)]
+enum Media<'a> { Library(&'a Path), Package(&'a dyn Fn(&Block) -> usize) }
+
+pub(crate) fn portable_blocks(blocks: &[Block], index: &dyn Fn(&Block) -> usize) -> String {
+    let mut out = String::new();
+    write_blocks(blocks, Media::Package(index), &mut out);
+    out
+}
+
+fn write_blocks(list: &[Block], dir: Media<'_>, out: &mut String) {
     let mut i = 0;
     while i < list.len() {
         // Consecutive items of one kind of list share one `<ul>` / `<ol>`.
@@ -61,7 +71,7 @@ fn align(b: &Block) -> &'static str {
     }
 }
 
-fn block(b: &Block, dir: &Path, out: &mut String) {
+fn block(b: &Block, dir: Media<'_>, out: &mut String) {
     match &b.kind {
         BlockKind::Text => { let _ = write!(out, "<p{}>{}</p>", align(b), inline(&b.text)); }
         BlockKind::Heading { level, .. } => {
@@ -88,18 +98,30 @@ fn block(b: &Block, dir: &Path, out: &mut String) {
         }
         BlockKind::Divider => out.push_str("<hr>"),
         BlockKind::SlideBreak => out.push_str("<hr data-paw-slide=\"1\">"),
-        BlockKind::HtmlEmbed(h) => { let _ = write!(out, "<p>{}</p>", esc(&h.display_label())); }
+        BlockKind::HtmlEmbed(h) => {
+            let label = esc(&h.display_label());
+            if let Media::Package(index) = dir {
+                let _ = write!(out, "<figure><img data-media=\"{}\" alt=\"{label}\"><figcaption>{label}</figcaption></figure>", index(b));
+            } else { let _ = write!(out, "<p>{label}</p>"); }
+        }
         BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => return write_blocks(std::slice::from_ref(b), dir, out),
         BlockKind::Image { src, width, caption, .. } => {
-            let Some(url) = image_url(src, dir) else { return };
+            let source = match dir {
+                Media::Package(index) => format!("data-media=\"{}\"", index(b)),
+                Media::Library(dir) => {
+                    let Some(url) = image_url(src, dir) else { return };
+                    format!("src=\"{}\"", esc(&url))
+                }
+            };
             let w = width.map(|w| format!(" width=\"{}\"", w.round())).unwrap_or_default();
             let alt = caption.as_deref().filter(|c| !c.is_empty()).map(|c| format!(" alt=\"{}\"", esc(c))).unwrap_or_default();
-            let _ = write!(out, "<p{}><img src=\"{}\"{w}{alt}></p>", align(b), esc(&url));
+            let _ = write!(out, "<p{}><img {source}{w}{alt}></p>", align(b));
         }
         BlockKind::Table(t) => table(t, dir, out),
         BlockKind::Grid | BlockKind::Column { .. } => write_blocks(&b.children, dir, out),
         BlockKind::File(f) => { let _ = write!(out, "<p>{}</p>", esc(&f.name)); }
         BlockKind::DataTable(t) => {
+            let Media::Library(dir) = dir else { return };
             let grid = crate::table::block_grid(dir, t);
             if grid.is_empty() { return }
             out.push_str("<table border=\"1\" style=\"border-collapse:collapse\">");
@@ -130,7 +152,7 @@ fn block(b: &Block, dir: &Path, out: &mut String) {
     }
 }
 
-fn table(t: &Table, dir: &Path, out: &mut String) {
+fn table(t: &Table, dir: Media<'_>, out: &mut String) {
     out.push_str("<table border=\"1\" style=\"border-collapse:collapse\">");
     if let Some(c) = t.caption.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         let _ = write!(out, "<caption>{}</caption>", esc(c));

@@ -572,8 +572,8 @@ pub struct Workspace {
     /// Where a drag from the Finder would land in the sidebar.
     pub sidebar_drop: Option<crate::sidebar_drop::SidebarDropAt>,
     pub move_dlg: Option<crate::tree::MoveDialog>,
-    /// 导出 Markdown 设置.
-    pub export_md: Option<crate::transfer::ExportMd>,
+    /// Markdown export settings or portable note confirmation.
+    pub export_dialog: Option<crate::transfer::ExportDialog>,
     /// 从其他应用导入… while open.
     pub import_apps: Option<crate::transfer::ImportApps>,
     /// 编辑 / 阅读 dropdown, and the mode button's last-frame bounds.
@@ -944,7 +944,7 @@ impl Workspace {
             here_from: None,
             sidebar_drop: None,
             move_dlg: None,
-            export_md: None,
+            export_dialog: None,
             import_apps: None,
             focus: cx.focus_handle(),
             save_task: None,
@@ -2542,7 +2542,7 @@ impl Render for Workspace {
             return div().size_full().child(pres.view.clone()).into_any_element();
         }
         // Hide any active editor HTML WebView2 whenever a Workspace-level overlay/dialog/page takes over.
-        if (self.view != View::Doc || self.doc_menu || self.search_open || self.confirm.is_some() || self.doc_info.is_some() || self.export_md.is_some() || self.import_apps.is_some() || self.move_dlg.is_some())
+        if (self.view != View::Doc || self.doc_menu || self.search_open || self.confirm.is_some() || self.doc_info.is_some() || self.export_dialog.is_some() || self.import_apps.is_some() || self.move_dlg.is_some())
             && let Some(ed) = self.editor.clone()
             && ed.read(cx).has_active_html_embed()
         {
@@ -2624,7 +2624,7 @@ impl Render for Workspace {
             }
         }).absolute().inset_0();
         // a dialog holds the keyboard while open (Esc and ↩ go to it, not to the editor behind)
-        self.dialog_focus.sync(self.export_md.is_some() || self.doc_info.is_some() || self.import_apps.is_some(), window, cx);
+        self.dialog_focus.sync(self.export_dialog.is_some() || self.doc_info.is_some() || self.import_apps.is_some(), window, cx);
         let confirm = self.render_confirm(window, cx);
         let trash_menu = self.render_trash_menu(cx);
         let page_menus = self.render_page_menus(window, cx);
@@ -2671,7 +2671,7 @@ impl Render for Workspace {
             View::Settings => self.render_settings(window, cx),
         };
         let move_dlg = self.render_move_dialog(cx);
-        let export_md = self.render_export_md(cx);
+        let export_dialog = self.render_export_dialog(cx);
         let import_apps = self.render_import_apps(cx);
         // Only the note stands out: a white plane flush with the window's top,
         // right and bottom edges. The sidebar sits sunken on the window
@@ -2889,10 +2889,10 @@ impl Render for Workspace {
                 }
                 if w.record_shortcut(ev, cx) { return; }
                 // Esc cancels a confirmation dialog.
-                if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_md.is_some() || w.import_apps.is_some()) {
+                if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_dialog.is_some() || w.import_apps.is_some()) {
                     w.confirm = None;
                     w.after_save = None;
-                    w.export_md = None;
+                    w.export_dialog = None;
                     w.import_apps = None;
                     cx.stop_propagation();
                     cx.notify();
@@ -2953,7 +2953,7 @@ impl Render for Workspace {
             .children(font_menu)
             .children(confirm)
             .children(move_dlg)
-            .children(export_md)
+            .children(export_dialog)
             .children(import_apps)
             .children(search)
             .children(resize_overlay)

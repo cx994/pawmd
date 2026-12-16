@@ -26,10 +26,10 @@ pub fn opens_here(p: &std::path::Path) -> bool {
     p.file_name().and_then(|n| n.to_str()).and_then(fdl_core::shown::kind_of_name).is_some_and(|(kind, markdown)| kind.is_doc() && markdown)
 }
 
-/// Markdown files to open: the system open panel, or a scripted answer.
+/// Open a Markdown file in place or import a portable note.
 fn pick(cx: &mut App) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + use<> {
     let picked = crate::devtools::take_pick();
-    let extensions = Some(MARKDOWN_EXTS.iter().map(|e| SharedString::from(*e)).collect());
+    let extensions = Some(MARKDOWN_EXTS.iter().chain(&["html"]).map(|e| SharedString::from(*e)).collect());
     let prompt = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(tr("打开", "Open").into()), extensions }));
     async move {
         match prompt {
@@ -48,7 +48,7 @@ fn without_sidebar(opener: Option<crate::quick_note::Opener>, closed: bool) -> O
 impl Workspace {
     fn local_opener(&self, window: &Window) -> Option<crate::quick_note::Opener> { without_sidebar(self.opener(window), crate::settings::prefs().local_sidebar_closed) }
 
-    /// 打开文件…: pick Markdown files and open them in place.
+    /// 打开文件…: Markdown stays in place and .pawmd.html opens as a copy.
     pub fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.row_menu = None;
         let paths = pick(cx);
@@ -242,7 +242,7 @@ impl Incoming {
     fn push_args(&self, args: Vec<String>) {
         let (links, paths): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| is_link(a) || a.starts_with("file://"));
         self.push_urls(links);
-        self.0.borrow_mut().0.extend(paths.into_iter().map(PathBuf::from).filter(|p| (is_markdown_path(p) && p.fs_is_file()) || p.fs_is_dir()));
+        self.0.borrow_mut().0.extend(paths.into_iter().map(PathBuf::from).filter(|p| ((is_markdown_path(p) || fdl_core::portable::is_package(p)) && p.fs_is_file()) || p.fs_is_dir()));
     }
 
     /// What a copy running opens instead (`single_instance`): the files, by full paths (its
@@ -259,7 +259,7 @@ impl Incoming {
         let (links, files): (Vec<String>, Vec<String>) = urls.into_iter().partition(|u| is_link(u));
         let paths = files.iter().filter_map(|u| u.strip_prefix("file://")).map(|p| PathBuf::from(crate::markdown::percent_decode(p.trim_end_matches('/'))));
         let mut q = self.0.borrow_mut();
-        q.0.extend(paths.filter(|p| is_markdown_path(p) || p.fs_is_dir()));
+        q.0.extend(paths.filter(|p| is_markdown_path(p) || fdl_core::portable::is_package(p) || p.fs_is_dir()));
         q.1.extend(links);
         drop(q);
         arrived();

@@ -494,6 +494,7 @@ impl Workspace {
                 top - PAD,
                 {
                     let pdf = id.clone();
+                    let package = id.clone();
                     Popover::new("dm-download-menu")
                         .menu()
                         .submenu()
@@ -502,6 +503,7 @@ impl Workspace {
                         .child(recorder())
                         .when(crate::printing::SUPPORTED, |d| d.child(sub_item("dm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
                         .child(sub_item("dm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&id, cx))))
+                        .child(sub_item("dm-portable", crate::settings::tr("可移植文档包", "Portable Note")).on_click(cx.listener(move |w, _, _, cx| w.open_export_portable(&package, cx))))
                         .into_any_element()
                 },
             )),
@@ -572,6 +574,11 @@ impl Workspace {
         }
         make.push(row("ds-export-md", "export", crate::settings::tr("导出 Markdown", "Export Markdown").into(), false)
             .on_click(cx.listener(move |w, _, _, cx| { w.close_doc_menu(cx); w.open_export_md(&md_id, cx); })).into_any_element());
+        if !board_file {
+            let package = id.to_string();
+            make.push(row("ds-export-portable", "export", crate::settings::tr("导出可移植文档包", "Export Portable Note").into(), false)
+                .on_click(cx.listener(move |w, _, _, cx| w.open_export_portable(&package, cx))).into_any_element());
+        }
         // iOS: the document's file to the share sheet (AirDrop, Messages, another app).
         if cfg!(target_os = "ios") && let Some(path) = self.store.file_path(id) {
             make.push(row("ds-share", "share", crate::settings::tr("分享…", "Share…").into(), false)

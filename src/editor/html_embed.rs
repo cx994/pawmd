@@ -79,6 +79,7 @@ pub(super) struct RegionPickerModal {
     pub chain_idx: usize,
     pub candidates: Vec<HtmlCandidate>,
     pub view: Option<PickerView>,
+    pub visual_requested: bool,
     pub box_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub error: Option<String>,
     _subs: Vec<Subscription>,
@@ -266,11 +267,12 @@ impl R<'_> {
             _ => false,
         };
 
+        let runtime = html_webview::runtime();
         // Resolve or queue static preview PNG when not in active interactive mode.
         let preview_state: Option<PreviewStatus> = if self.ghost {
             None
         } else if let (Some(p), Some(info), None) = (&path, &cached, &prepare_err) {
-            if html_webview::SUPPORTED {
+            if runtime.available() {
                 let key = html_webview::cache_key(
                     p,
                     &info.sha256,
@@ -285,7 +287,7 @@ impl R<'_> {
                 match existing {
                     Some(st) => Some(st),
                     None => {
-                        if let Some(png) = html_webview::existing_preview(&key) {
+                        if let Some(png) = html_webview::existing_preview(&key, p, info, h.selector.as_deref(), scripts_allowed) {
                             let st = PreviewStatus::Ready(png);
                             let mut map = ed.html_embed.previews.borrow_mut();
                             if map.len() >= MAX_PREVIEW_ENTRIES { map.clear(); }
@@ -386,7 +388,7 @@ impl R<'_> {
                     }),
             )
             .when(!self.ghost, |d| {
-                let can_interact = path.is_some() && cached.is_some() && prepare_err.is_none() && html_webview::SUPPORTED;
+                let can_interact = path.is_some() && cached.is_some() && prepare_err.is_none() && runtime.available();
                 let path_for_script = path.clone();
                 let sha_for_script = sha256.clone();
                 let name_for_script = h.name.clone();
@@ -396,7 +398,7 @@ impl R<'_> {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .when(has_scripts && path_for_script.is_some() && sha_for_script.is_some(), |row| {
+                        .when(can_interact && has_scripts && path_for_script.is_some() && sha_for_script.is_some(), |row| {
                             let p = path_for_script.unwrap();
                             let sha = sha_for_script.unwrap().to_string();
                             if scripts_allowed {
@@ -533,18 +535,7 @@ impl R<'_> {
                         e.activate_html_embed(id, window, cx);
                     }))
                     .into_any_element(),
-                Some(PreviewStatus::Error(err)) => div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .px(px(16.))
-                    .text_size(px(12.5))
-                    .text_color(Theme::danger())
-                    .child(err)
-                    .into_any_element(),
+                Some(PreviewStatus::Error(err)) => html_webview::static_view(id.0, path.as_deref().unwrap(), cached.as_ref().unwrap(), h.selector.as_deref(), Some(err)),
                 Some(PreviewStatus::Pending) => div()
                     .size_full()
                     .flex()
@@ -554,6 +545,8 @@ impl R<'_> {
                     .text_color(Theme::text_caption())
                     .child(crate::settings::tr("正在生成静态预览…", "Rendering static preview…"))
                     .into_any_element(),
+                None if !self.ghost && let (Some(p), Some(info)) = (&path, &cached) =>
+                    html_webview::static_view(id.0, p, info, h.selector.as_deref(), None),
                 None => div()
                     .size_full()
                     .flex()
@@ -862,8 +855,8 @@ impl Editor {
     }
 
     pub(super) fn activate_html_embed(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
-        if !html_webview::SUPPORTED {
-            self.toast(crate::settings::tr("当前平台暂不支持原位网页交互", "In-place HTML interaction is not supported on this platform"), cx);
+        if !html_webview::runtime().available() {
+            self.toast(html_webview::runtime().message(), cx);
             return;
         }
         // Always tear down any existing interactive WebView2 first (at most one live per window).
@@ -1194,13 +1187,14 @@ impl Editor {
             chain_idx: 0,
             candidates,
             view: None,
+            visual_requested: html_webview::runtime().available(),
             box_bounds: box_bounds.clone(),
             error: None,
             _subs: subs,
         });
         cx.notify();
 
-        if html_webview::SUPPORTED {
+        if html_webview::runtime().available() {
             let parent_hwnd = crate::printing::parent_of(window);
             let initial_sel = embed.selector.clone();
             let bytes = info.bytes;
@@ -1388,6 +1382,7 @@ impl Editor {
                             .closable(cx.listener(|e, _, window, cx| {
                                 e.close_html_modals(window, cx);
                             }))
+                            .when(!html_webview::runtime().available(), |d| d.child(html_webview::runtime_notice(0, html_webview::runtime())))
                             .child(
                                 div()
                                     .flex()
@@ -1581,8 +1576,12 @@ impl Editor {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
+                                                    .flex_col()
+                                                    .when(!html_webview::runtime().available(), |d| d.child(html_webview::runtime_notice(p.block_id.0, html_webview::runtime())))
                                                     .child(div().text_size(px(12.5)).text_color(Theme::text_caption()).child(
-                                                        if html_webview::SUPPORTED {
+                                                        if !p.visual_requested && html_webview::runtime().available() {
+                                                            crate::settings::tr("请重新打开选区以启用点选", "Reopen Region to enable the visual picker")
+                                                        } else if p.visual_requested && p.error.is_none() {
                                                             crate::settings::tr("正在加载可视化点选视图…", "Loading visual picker…")
                                                         } else {
                                                             crate::settings::tr("请从右侧候选列表或下方选择器输入框选择区域", "Pick from the candidate list or enter a CSS selector below")

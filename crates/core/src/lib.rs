@@ -23,6 +23,7 @@ pub mod find;
 mod format_fuzz_tests;
 pub mod guides;
 pub mod html_embed;
+pub mod portable;
 pub mod lang;
 pub mod markdown;
 pub mod model;

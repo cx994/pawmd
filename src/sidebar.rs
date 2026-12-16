@@ -942,6 +942,7 @@ impl Workspace {
         };
         let (dup, mv, path, pin, dl, ren, del) = (doc.clone(), m.id.clone(), doc.clone(), doc.clone(), doc.clone(), m.id.clone(), m.id.clone());
         let pdf = doc.clone();
+        let package = doc.clone();
         let new_window = doc.clone();
         let sub_doc = m.id.clone();
         let conv = doc.clone();
@@ -1078,7 +1079,8 @@ impl Workspace {
                             .w(px(crate::design::menu_w::SM))
                             .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
                             .when(crate::printing::SUPPORTED, |d| d.child(crate::docmenu::sub_item("rm-pdf", "PDF").on_click(cx.listener(move |w, _, window, cx| w.export_pdf(&pdf, window, cx)))))
-                            .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&dl, cx)))),
+                            .child(crate::docmenu::sub_item("rm-md", "Markdown").on_click(cx.listener(move |w, _, _, cx| w.open_export_md(&dl, cx))))
+                            .child(crate::docmenu::sub_item("rm-portable", crate::settings::tr("可移植文档包", "Portable Note")).on_click(cx.listener(move |w, _, _, cx| w.open_export_portable(&package, cx)))),
                     ),
                 )
                 .with_priority(2)

@@ -23,7 +23,7 @@
   <img src="docs/images/readme-write.webp" width="100%" alt="PawMD 原生 Markdown 与富文本编辑界面">
 </p>
 
-**PawMD** 将笔记以普通 `.md` / `.xml` 文件直接保存在本地文件夹中（默认 `~/Documents/PawMD Notes`），无 Electron、无 WebView；同时支持把任意便签或文档贴到桌面上，并将笔记里的待办变成可靠的定时强提醒。
+**PawMD** 使用原生编辑器，将笔记直接保存在本地文件夹（默认 `~/Documents/PawMD Notes`）的 `.md` 或 `.xml` 文件中。支持桌面便签和定时提醒。
 
 ## 核心能力
 
@@ -46,6 +46,14 @@
     <td align="center"><sub>贴边胶囊、定时提醒与 <code>Alt+Q</code> 全局速记</sub></td>
   </tr>
 </table>
+
+## 换电脑查看和编辑笔记
+
+在文档或侧栏笔记的「…」菜单中选择「下载 → 可移植文档包」。将生成的单个 `.pawmd.html` 文件复制到另一台电脑。双击可用浏览器离线阅读，也可以在 PawMD 中点「打开文件」或「导入 → 打开可移植文档包」，创建可编辑的副本。修改副本后需要重新导出才能更新文档包。
+
+文档包包含当前笔记、库内图片和封面、**完整 HTML 附件**及各选区的静态预览。选区只限制展示范围，分享前请检查原件中的其他内容。长网页的静态预览仅展示一个视口。外部数据库、普通文件附件和库外图片需要先从笔记中移除或换成库内图片。
+
+Windows 首次生成预览或在文档里交互时需要 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/)。缺少组件时，可点击「下载 WebView2 安装程序」，自行运行后点「重新检测」。没有运行时仍可阅读和放映包内的静态预览。原件的脚本权限不会随包转移。
 
 ## 快速开始
 

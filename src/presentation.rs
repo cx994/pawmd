@@ -176,7 +176,7 @@ impl PresentationView {
     }
 
     fn activate_html(&mut self, id: BlockId, embed: HtmlEmbed, window: &mut Window, cx: &mut Context<Self>) {
-        if !html_webview::SUPPORTED {
+        if !html_webview::runtime().available() {
             return;
         }
         self.close_webviews(window, cx);
@@ -506,7 +506,7 @@ impl PresentationView {
         let is_active = self.active_html.as_ref().is_some_and(|a| a.block_id == id);
 
         let preview_state = if let (Some(p), Some(info), None) = (&path, &cached, &sel_err)
-            && html_webview::SUPPORTED
+            && html_webview::runtime().available()
             && !is_active
         {
             let key = html_webview::cache_key(
@@ -523,7 +523,7 @@ impl PresentationView {
             match existing {
                 Some(st) => Some(st),
                 None => {
-                    if let Some(png) = html_webview::existing_preview(&key) {
+                    if let Some(png) = html_webview::existing_preview(&key, p, info, h.selector.as_deref(), scripts_allowed) {
                         let st = SlidePreview::Ready(png);
                         let mut map = self.previews.borrow_mut();
                         if map.len() >= MAX_SLIDE_PREVIEWS { map.clear(); }
@@ -567,7 +567,7 @@ impl PresentationView {
         let recorder = canvas(move |bounds, _, _| { boxes.borrow_mut().insert(id, bounds); }, |_, _, _, _| {})
             .absolute()
             .inset_0();
-        let can_interact = path.is_some() && cached.is_some() && sel_err.is_none() && html_webview::SUPPORTED;
+        let can_interact = path.is_some() && cached.is_some() && sel_err.is_none() && html_webview::runtime().available();
         let embed_clone = h.clone();
         let embed_clone2 = h.clone();
         let p_for_js = path.clone();
@@ -610,7 +610,7 @@ impl PresentationView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .when(has_scripts && p_for_js.is_some() && sha_for_js.is_some(), |r| {
+                    .when(can_interact && has_scripts && p_for_js.is_some() && sha_for_js.is_some(), |r| {
                         let p = p_for_js.unwrap();
                         let sha = sha_for_js.unwrap().to_string();
                         if scripts_allowed {
@@ -676,12 +676,9 @@ impl PresentationView {
                         v.activate_html(id, embed_clone2.clone(), window, cx);
                     }))
                     .into_any_element(),
-                Some(SlidePreview::Error(err)) => div().size_full().flex().items_center().justify_center().text_color(Theme::danger()).text_size(px(13.)).child(err).into_any_element(),
+                Some(SlidePreview::Error(err)) => html_webview::static_view(id.0, path.as_deref().unwrap(), cached.as_ref().unwrap(), h.selector.as_deref(), Some(err)),
                 Some(SlidePreview::Pending) => div().size_full().flex().items_center().justify_center().text_color(color::muted_foreground()).text_size(px(13.)).child(crate::settings::tr("正在渲染静态预览…", "Rendering static preview…")).into_any_element(),
-                None => div().size_full().flex().flex_col().items_center().justify_center().gap(px(6.)).text_color(color::muted_foreground()).text_size(px(14.))
-                    .child(h.display_label())
-                    .child(crate::settings::tr("当前平台以只读摘要展示 HTML 嵌入", "HTML embed summary fallback on this platform"))
-                    .into_any_element(),
+                None => html_webview::static_view(id.0, path.as_deref().unwrap(), cached.as_ref().unwrap(), h.selector.as_deref(), None),
             }
         };
 

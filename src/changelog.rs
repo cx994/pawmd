@@ -16,6 +16,10 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.10", &[
+        ("自动检测 Windows Edge WebView2 运行时：缺少组件时在文档、选区工具与全屏演示中明确提示并提供安装入口与「重新检测」，未安装时仍可查看与放映已保存的静态预览", "Automatically detects Microsoft Edge WebView2 Runtime on Windows, showing an install link and Check again action when missing while still displaying and presenting saved static snapshots."),
+        ("新增可移植文档包（.pawmd.html）：通过「下载 → 可移植文档包」将笔记正文、库内图片、完整 HTML 附件与静态预览打包为单文件，双击可用浏览器离线查看，在 PawMD 中打开即可导入为可编辑副本", "Added Portable Note (.pawmd.html) via Download → Portable Note, bundling the note, library images, complete HTML attachments, and static snapshots into one file that opens offline in any browser or imports as an editable copy in PawMD."),
+    ]),
     ("0.2.9", &[
         ("支持通过 /html 嵌入自包含本地 HTML 页面（≤ 16 MiB），可按整页、粘贴源码或点选局部元素嵌入，并可复用同一份文件展示多个图表", "Embed self-contained local HTML pages (up to 16 MiB) via /html from files, pasted source, or picked page regions, reusing one file across multiple figures."),
         ("嵌入块默认以静态预览展示，Windows 下通过 WebView2 按需激活原位交互；默认禁用脚本，允许脚本需按文件内容哈希显式授权并限制网络与本地访问", "HTML embeds render as cached static previews with on-demand in-place WebView2 interaction on Windows; scripts stay disabled by default and require content-hash confirmation with network and local access blocked."),

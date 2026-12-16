@@ -7,12 +7,83 @@ use fdl_core::html_embed::{PrepareOptions, prepare_html};
 use fdl_core::html_embed::{PrepareError, check_selector, inspect_html, sha256_hex};
 use fdl_core::vfs::PathExt as _;
 use gpui::*;
+use gpui::prelude::FluentBuilder;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
-pub const SUPPORTED: bool = cfg!(target_os = "windows");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Ready,
+    Unsupported,
+    #[cfg(windows)]
+    Missing,
+    #[cfg(windows)]
+    CheckFailed,
+}
+
+impl Runtime {
+    pub fn available(self) -> bool { self == Self::Ready }
+    pub fn message(self) -> &'static str {
+        use crate::settings::tr;
+        match self {
+            Self::Ready => "",
+            #[cfg(windows)]
+            Self::Missing => tr("缺少 Microsoft Edge WebView2 运行时", "Microsoft Edge WebView2 Runtime is missing"),
+            #[cfg(windows)]
+            Self::CheckFailed => tr("无法检测 WebView2，请检查运行时或系统策略", "WebView2 check failed. Check the runtime or system policy."),
+            Self::Unsupported => tr("当前平台仅支持静态预览", "Only static previews are supported on this platform"),
+        }
+    }
+}
+
+// Query the same loader as CreateCoreWebView2EnvironmentWithOptions, once on first HTML use.
+// A fresh check after setup does not require restarting PawMD.
+thread_local! { static RUNTIME: std::cell::Cell<Option<Runtime>> = const { std::cell::Cell::new(None) }; }
+
+pub fn runtime() -> Runtime {
+    RUNTIME.with(|state| state.get().unwrap_or_else(|| {
+        let status = probe();
+        state.set(Some(status));
+        status
+    }))
+}
+
+#[cfg(not(windows))]
+fn probe() -> Runtime { Runtime::Unsupported }
+
+#[cfg(windows)]
+fn probe() -> Runtime {
+    use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+    use windows::core::{PCWSTR, PWSTR};
+    let mut version = PWSTR::null();
+    let result = unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
+    let version = if version.is_null() { String::new() } else { webview2_com::take_pwstr(version) };
+    match result {
+        Ok(()) if !version.trim().is_empty() => Runtime::Ready,
+        Ok(()) => Runtime::Missing,
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => Runtime::Missing,
+        Err(_) => Runtime::CheckFailed,
+    }
+}
+
+pub fn runtime_notice(id: u64, status: Runtime) -> AnyElement {
+    use crate::design::{Button, ButtonSize, color};
+    use crate::settings::tr;
+    div().flex().items_center().justify_center().flex_wrap().gap(px(6.)).px(px(8.)).py(px(4.))
+        .text_size(px(12.)).text_color(color::muted_foreground()).child(status.message())
+        .when(status != Runtime::Unsupported, |row| row
+            .child(Button::outline(("webview-install", id)).sized(ButtonSize::Xs)
+                .label(tr("下载 WebView2 安装程序", "Get WebView2 installer"))
+                .on_click(|_, _, cx| cx.open_url("https://go.microsoft.com/fwlink/p/?LinkId=2124703")))
+            .child(Button::ghost(("webview-recheck", id)).sized(ButtonSize::Xs)
+                .label(tr("重新检测", "Check again")).on_click(|_, _, cx| {
+                    RUNTIME.with(|s| s.set(None));
+                    cx.refresh_windows();
+                })))
+        .into_any_element()
+}
 
 const FILE_CACHE_MAX_ENTRIES: usize = 16;
 const FILE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -261,9 +332,48 @@ pub fn cached_preview_path(key: &str) -> PathBuf {
     crate::store::Store::assets_dir().join("thumbs").join("html-embed").join(format!("{key}.png"))
 }
 
-pub fn existing_preview(key: &str) -> Option<PathBuf> {
+pub fn existing_preview(key: &str, path: &Path, info: &CachedHtmlInspect, selector: Option<&str>, scripts_allowed: bool) -> Option<PathBuf> {
+    // An imported script-rendered chart can be blank if rendered without permission here.
+    if !scripts_allowed && let Some(png) = fdl_core::portable::existing_snapshot(path, &info.sha256, selector) {
+        return Some(png);
+    }
     let p = cached_preview_path(key);
     p.is_file().then_some(p)
+}
+
+/// Keep the imported preview separate from the WebView cache, even on a different DPI or a new device.
+pub fn static_view(id: u64, path: &Path, info: &CachedHtmlInspect, selector: Option<&str>, error: Option<String>) -> AnyElement {
+    use crate::design::color;
+    use crate::settings::tr;
+    let png = fdl_core::portable::existing_snapshot(path, &info.sha256, selector);
+    let status = runtime();
+    div().size_full().flex().flex_col().justify_center().items_center().gap(px(4.))
+        .text_size(px(12.)).text_color(color::muted_foreground())
+        .when_some(error, |d, e| d.child(e))
+        .when(!status.available(), |d| d.child(runtime_notice(id, status)))
+        .map(|d| if let Some(png) = png {
+            d.child(div().relative().w_full().flex_1().min_h_0().overflow_hidden()
+                .child(img(png).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)))
+                .child(tr("文档包中的静态预览", "Static preview from the package"))
+        } else {
+            d.child(tr("没有可用的静态预览，HTML 原件已保留", "No static preview available. The original HTML is preserved."))
+        }).into_any_element()
+}
+
+pub async fn portable_preview(job: &fdl_core::portable::Capture, cx: &mut AsyncApp) -> anyhow::Result<Vec<u8>> {
+    let status = runtime();
+    let trusted = is_script_trusted(&job.path, &job.fingerprint);
+    if (!status.available() || !trusted)
+        && let Some(png) = fdl_core::portable::existing_snapshot(&job.path, &job.fingerprint, job.selector.as_deref()) {
+        return crate::store::read_bounded(&png, 32 * 1024 * 1024);
+    }
+    #[cfg(windows)]
+    if status.available() {
+        return win::capture(job.bytes.clone(), job.selector.clone(), 1280, 800, trusted, true, cx).await
+            .map_err(anyhow::Error::msg);
+    }
+    let _ = cx;
+    anyhow::bail!("{} · {}", status.message(), crate::settings::tr("没有可打包的静态预览", "No saved preview to package"))
 }
 
 /// Element node in the ancestor chain returned by the visual region picker.
@@ -292,7 +402,17 @@ pub async fn render_preview(
 ) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
-        win::render_preview(html_bytes, selector, width, height, allow_scripts, presentation_fit, out_path, cx).await
+        let png = win::capture(html_bytes, selector, width, height, allow_scripts, presentation_fit, cx).await?;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = out_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, png).map_err(|e| format!("Write preview failed: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &out_path) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(format!("Save preview failed: {e}"));
+        }
+        Ok(out_path)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -598,7 +718,7 @@ mod win {
             opts.set_additional_browser_arguments("--no-proxy-server --host-resolver-rules=\"MAP * ~NOTFOUND\"".into());
         }
         let env_opts: ICoreWebView2EnvironmentOptions = opts.into();
-        let missing = || crate::settings::tr("需要 Microsoft Edge WebView2 运行时", "Microsoft Edge WebView2 Runtime is required").to_string();
+        let failed = |e: windows::core::Error| format!("WebView2: {e}");
         let mut delays = [250, 500, 1000].into_iter();
         let env = loop {
             let env_slot: Slot<WinResult<ICoreWebView2Environment>> = Rc::default();
@@ -614,14 +734,15 @@ mod win {
                     })),
                 )
             };
-            made.map_err(|_| missing())?;
+            made.map_err(failed)?;
             match wait(&env_slot, Some(LOAD_TIMEOUT), cx).await {
                 Some(Ok(env)) => break env,
                 Some(Err(e)) if e.code() == windows::Win32::Foundation::ERROR_BUSY.to_hresult() => {
-                    let Some(ms) = delays.next() else { return Err(missing()) };
+                    let Some(ms) = delays.next() else { return Err(failed(e)) };
                     cx.background_executor().timer(Duration::from_millis(ms)).await;
                 }
-                _ => return Err(missing()),
+                Some(Err(e)) => return Err(failed(e)),
+                None => return Err(crate::settings::tr("WebView2 启动超时", "WebView2 startup timed out").into()),
             }
         };
 
@@ -887,16 +1008,15 @@ mod win {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn render_preview(
+    pub async fn capture(
         html_bytes: Arc<[u8]>,
         selector: Option<String>,
         width: u32,
         height: u32,
         allow_scripts: bool,
         presentation_fit: bool,
-        out_path: PathBuf,
         cx: &mut AsyncApp,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Vec<u8>, String> {
         let raw_html = String::from_utf8_lossy(&html_bytes).into_owned();
         let (shell_url, routes) = build_sandboxed_routes(&raw_html, selector.as_deref(), allow_scripts, presentation_fit)?;
         let w = width.clamp(240, 1600) as i32;
@@ -908,7 +1028,7 @@ mod win {
         let _preview_guard = acquire_local(&PREVIEW_BUSY, cx).await;
         let host = create_offscreen_host(phys_w, phys_h)?;
 
-        let res = render_preview_in(host, &shell_url, routes, phys_w, phys_h, preview_scale, allow_scripts, &out_path, cx).await;
+        let res = render_preview_in(host, &shell_url, routes, phys_w, phys_h, preview_scale, allow_scripts, cx).await;
         unsafe {
             let _ = DestroyWindow(host);
         }
@@ -924,9 +1044,8 @@ mod win {
         h: i32,
         scale: f64,
         allow_scripts: bool,
-        out_path: &Path,
         cx: &mut AsyncApp,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Vec<u8>, String> {
         let (env, controller) = create_embed_controller(host, cx).await?;
         let res = async {
             let web = unsafe {
@@ -987,13 +1106,7 @@ mod win {
             if png_bytes.is_empty() {
                 return Err("Captured empty preview".into());
             }
-            if let Some(parent) = out_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = out_path.with_extension("png.tmp");
-            std::fs::write(&tmp, &png_bytes).map_err(|e| format!("Write preview failed: {e}"))?;
-            let _ = std::fs::rename(&tmp, out_path);
-            Ok(out_path.to_path_buf())
+            Ok(png_bytes)
         }
         .await;
 

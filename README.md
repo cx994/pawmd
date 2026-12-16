@@ -23,7 +23,7 @@
   <img src="docs/images/readme-write.webp" width="100%" alt="PawMD native Markdown and rich-text editor">
 </p>
 
-**PawMD** stores your notes as plain `.md` and `.xml` files in real local folders (`~/Documents/PawMD Notes`) with zero Electron or WebView overhead—while letting you float any note on your desktop and turn checkboxes into reliable timed reminders.
+**PawMD** uses a native editor and stores your notes as plain `.md` and `.xml` files in local folders (`~/Documents/PawMD Notes`). You can float notes on the desktop and turn checkboxes into timed reminders.
 
 ## Highlights
 
@@ -46,6 +46,14 @@
     <td align="center"><sub>Edge capsule, timed reminders &amp; <code>Alt+Q</code> capture</sub></td>
   </tr>
 </table>
+
+## Take a note to another computer
+
+Choose **Download → Portable Note** in the note or sidebar menu. Copy the single `.pawmd.html` file to another computer. Double-click it to read offline in a browser, or use **Open File** or **Import → Open Portable Note** in PawMD to create an editable copy. Export again to share your edits.
+
+The package contains the current note, library images and cover, **complete HTML attachments**, and a snapshot of each selection. Check the entire source before sharing a selected region. A snapshot shows one viewport of a long page. Files, external databases and pictures outside the library need to be removed or replaced with library images first.
+
+Windows uses the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) to generate new snapshots and enable embedded interaction. If it is missing, click **Get WebView2 installer**, run the installer and click **Check again**. Reading and presenting saved snapshots works without the runtime. Script permissions stay on the original device.
 
 ## Quick Start
 

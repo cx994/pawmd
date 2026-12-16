@@ -1089,7 +1089,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
-fn is_reparse_or_symlink(path: &Path) -> bool {
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
     let Ok(meta) = path.fs_symlink_metadata() else { return true };
     if meta.file_type().is_symlink() {
         return true;
