@@ -2330,7 +2330,14 @@ impl Editor {
     /// Files dropped or pasted, at `target`: pictures become image blocks, anything else an attachment after them.
     pub(super) fn insert_files(&mut self, paths: &[PathBuf], target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
         if crate::research_mode() { return }
-        let (pics, others): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| {
+        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.fs_is_dir());
+        let target = if dirs.is_empty() {
+            target
+        } else {
+            self.insert_folder_links(&dirs, target, window, cx).map(|id| (id, DropPlace::After)).or(target)
+        };
+        if files.is_empty() { return }
+        let (pics, others): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|p| {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
             FORMATS.contains(&ext.as_str())
         });

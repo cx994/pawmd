@@ -2605,6 +2605,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "收起" => "Collapse",
         "选择语言" => "Choose language",
         "视频或文件" => "Video or file",
+        "文件夹" => "Folder",
         "清除格式" => "Clear formatting",
         "转换为" => "Turn into",
         "向上插入" => "Insert above",

@@ -944,14 +944,41 @@ pub fn found_source(src: &str, path: impl Fn(&str) -> PathBuf) -> PathBuf {
     }
 }
 
+pub fn to_file_url(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.chars().any(char::is_control) || (!path.fs_is_absolute() && !crate::paths::is_absolute_anywhere(&raw)) { return None }
+    let norm = raw.replace('\\', "/");
+    let norm = if let Some(unc) = norm.strip_prefix("//?/UNC/") { format!("//{unc}") } else { norm.strip_prefix("//?/").unwrap_or(&norm).to_string() };
+    let is_root = norm == "/" || (norm.len() == 3 && norm.as_bytes()[0].is_ascii_alphabetic() && &norm[1..] == ":/");
+    let trimmed = if is_root { norm.as_str() } else { norm.trim_end_matches('/') };
+    if trimmed.is_empty() { return None }
+    let mut enc = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        match c {
+            '%' | ' ' | '(' | ')' | '<' | '>' | '[' | ']' | '"' | '#' | '?' => for b in c.to_string().bytes() { enc.push_str(&format!("%{b:02X}")); },
+            _ => enc.push(c),
+        }
+    }
+    Some(if enc.starts_with("//") { format!("file:{enc}") } else if enc.starts_with('/') { format!("file://{enc}") } else { format!("file:///{enc}") })
+}
+
 /// A `file://` source as the file it names: percent-decoded (Windows' `/C:/…` as `C:/…`),
 /// its query off when only that names a file (`found_source`).
 pub fn file_url(src: &str) -> Option<PathBuf> {
-    let rest = src.strip_prefix("file://")?;
+    if !src.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) || src.chars().any(char::is_control) { return None }
+    let rest = &src[7..];
+    let rest = if rest.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) { &rest[9..] } else { rest };
+    if rest.is_empty() { return None }
     Some(found_source(rest, |s| {
         let d = percent_decode(s);
-        let drive = cfg!(windows) && d.starts_with('/') && d.as_bytes().get(2) == Some(&b':');
-        PathBuf::from(if drive { &d[1..] } else { &d[..] })
+        let drive = cfg!(windows) && d.starts_with('/') && d.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) && d.as_bytes().get(2) == Some(&b':');
+        if drive {
+            PathBuf::from(&d[1..])
+        } else if cfg!(windows) && !d.starts_with('/') && d.as_bytes().get(1) != Some(&b':') && d.contains('/') {
+            PathBuf::from(format!("\\\\{}", d.replace('/', "\\")))
+        } else {
+            PathBuf::from(&d)
+        }
     }))
 }
 
@@ -3590,5 +3617,46 @@ mod tests {
         assert_eq!(wiki_vault(&t.join("lib/x.md"), Some(&lib), &mounts), lib);
         assert_eq!(wiki_vault(&t.join("loose/x.md"), Some(&lib), &mounts), t.join("loose"));
         let _ = crate::vfs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn folder_file_urls_round_trip_markdown_and_docxml() {
+        assert_eq!(to_file_url(Path::new("relative/folder")), None);
+        assert_eq!(to_file_url(Path::new("D:\\原始数据\\2026 (批次 #1)\\")).as_deref(), Some("file:///D:/原始数据/2026%20%28批次%20%231%29"));
+        assert_eq!(to_file_url(Path::new("\\\\?\\D:\\RawData\\exp 01")).as_deref(), Some("file:///D:/RawData/exp%2001"));
+        assert_eq!(to_file_url(Path::new("/Volumes/Raw Data/exp (1)")).as_deref(), Some("file:///Volumes/Raw%20Data/exp%20%281%29"));
+        assert_eq!(to_file_url(Path::new("\\\\nas\\lab\\run 01")).as_deref(), Some("file://nas/lab/run%2001"));
+        #[cfg(windows)]
+        {
+            assert_eq!(file_url("file:///D:/原始数据/2026%20%28批次%20%231%29"), Some(PathBuf::from("D:/原始数据/2026 (批次 #1)")));
+            assert_eq!(file_url("FILE:///C:/Data/exp%2001"), Some(PathBuf::from("C:/Data/exp 01")));
+            assert_eq!(file_url("file://nas/lab/run%2001"), Some(PathBuf::from("\\\\nas\\lab\\run 01")));
+        }
+        let url = to_file_url(Path::new("D:\\原始数据\\2026 (批次 #1)")).unwrap();
+        let mut t = RichText::default();
+        t.push("原始数据：", Marks::default());
+        t.push("D:\\原始数据\\2026 (批次 #1)", Marks { link: Some(url.clone()), ..Default::default() });
+        let doc = Document { title: RichText::plain("实验记录"), icon: None, cover: None, blocks: vec![Block::new(BlockKind::Text, t)] };
+        assert!(losses(&doc).is_empty());
+        let md = write_file(&doc, "", None);
+        assert!(md.contains("[D:\\\\原始数据\\\\2026 (批次 #1)](file:///D:/原始数据/2026%20%28批次%20%231%29)"), "{md}");
+        let from_md = parse_file(&md, "实验记录", None);
+        assert_eq!(from_md.blocks[0].text.text, "原始数据：D:\\原始数据\\2026 (批次 #1)");
+        assert_eq!(from_md.blocks[0].text.spans().find_map(|(_, m)| m.link.clone()), Some(url.clone()));
+        let xml = crate::docxml::serialize(&doc);
+        let from_xml = crate::docxml::parse(&xml).unwrap();
+        assert_eq!(from_xml.blocks[0].text.spans().find_map(|(_, m)| m.link.clone()), Some(url.clone()));
+
+        let root = crate::vfs::temp_dir().join(format!("fdl-folder-url-move-{}", uuid::Uuid::new_v4()));
+        let mut store = crate::store::Store::open_at(root.clone()).unwrap();
+        let xml_id = store.create_from(&doc).unwrap();
+        let md_id = store.create_markdown(&Document { title: RichText::plain("实验笔记"), ..doc.clone() }, "").unwrap();
+        let sub = store.create_folder("归档", None).unwrap();
+        store.set_parent(&xml_id, Some(&sub)).unwrap();
+        store.set_parent(&md_id, Some(&sub)).unwrap();
+        store.rename(&sub, "2026归档").unwrap();
+        assert_eq!(store.load(&xml_id).unwrap().links(), vec![url.clone()]);
+        assert_eq!(store.load(&md_id).unwrap().links(), vec![url]);
+        let _ = crate::vfs::remove_dir_all(&root);
     }
 }

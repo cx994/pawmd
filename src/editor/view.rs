@@ -2,6 +2,7 @@
 //! platform input handler (typing / IME). Rendering lives in `render.rs` and
 //! the floating panels in `overlays.rs`.
 
+use fdl_core::vfs::PathExt as _;
 use super::core::{self, Core, Pos, Selection, TITLE};
 use super::keymap as k;
 use super::menus::{self, SlashKind};
@@ -1256,6 +1257,7 @@ impl Editor {
             }
             SlashKind::Image => self.pick_image(window, cx),
             SlashKind::File => self.pick_files(window, cx),
+            SlashKind::Folder => return self.pick_folder(window, cx),
             SlashKind::Link => {
                 let h = self.core.sel.head;
                 self.open_link_panel(h.block, h.offset..h.offset, false, window, cx);
@@ -2423,10 +2425,13 @@ impl Editor {
         } else if let Some(b) = internal {
             self.core.paste_blocks(clean(b));
         } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty() && !f.iter().all(|p| super::image::is_local_image_file(p))) {
-            // Files besides pictures (a PDF copied in the Finder; any file pasted on the web):
-            // in as a drop puts them, the pictures first and the rest as attachments after them.
-            let (files, target) = (files.to_vec(), self.caret_drop());
+            let files = files.to_vec();
             self.slash = None;
+            if files.iter().all(|p| p.fs_is_dir()) {
+                self.insert_folder_links(&files, None, window, cx);
+                return;
+            }
+            let target = self.caret_drop();
             return self.insert_files(&files, target, window, cx);
         } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
             let b = clean(b);
@@ -2470,6 +2475,11 @@ impl Editor {
                     blocks.push(Block::text(""));
                     self.core.paste_blocks(blocks);
                 }
+            } else if let Some(dirs) = text.as_deref().filter(|_| rich_target).and_then(|s| {
+                s.lines().map(str::trim).filter(|line| !line.is_empty())
+                    .map(super::link::local_folder_path).collect::<Option<Vec<_>>>()
+            }).filter(|paths| !paths.is_empty()) {
+                self.core.paste_blocks(Self::folder_blocks(&dirs));
             } else if let Some(s) = text.filter(|s| !s.is_empty()) {
                 self.core.paste_markdown_opts(&s, strip_empty);
             }

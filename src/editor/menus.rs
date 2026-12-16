@@ -24,6 +24,7 @@ pub enum SlashKind {
     Countdown,
     Button,
     File,
+    Folder,
     Reminder,
     Board,
     DataTable,
@@ -154,6 +155,13 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
         group: 1,
         keywords: &["视频", "文件", "附件", "shipinhuowenjian", "sphwj", "shipin", "wenjian", "fujian", "file", "video", "attachment"],
     },
+    SlashItem {
+        kind: SlashKind::Folder,
+        label: "文件夹",
+        icon: "folder-input", color: WATHET,
+        group: 1,
+        keywords: &["文件夹", "目录", "路径", "wenjianjia", "wjj", "mulu", "ml", "lujing", "lj", "folder", "directory", "dir", "path"],
+    },
     SlashItem { kind: SlashKind::Table, label: "表格", icon: "table", color: TEAL, group: 1, keywords: &["table", "biaoge", "bg"] },
     SlashItem {
         kind: SlashKind::Grid,
@@ -245,7 +253,7 @@ pub fn basic_tip(kind: SlashKind) -> (Option<&'static str>, Option<&'static str>
 const PINYIN: &[(char, &str)] = &[
     ('一', "yi"), ('三', "san"), ('二', "er"), ('五', "wu"), ('亮', "liang"), ('代', "dai"), ('件', "jian"),
     ('任', "ren"), ('倒', "dao"), ('入', "ru"), ('公', "gong"), ('分', "fen"), ('列', "lie"), ('务', "wu"), ('四', "si"),
-    ('图', "tu"), ('块', "kuai"), ('嵌', "qian"), ('序', "xu"), ('库', "ku"), ('式', "shi"), ('引', "yin"), ('或', "huo"),
+    ('图', "tu"), ('块', "kuai"), ('夹', "jia"), ('嵌', "qian"), ('序', "xu"), ('库', "ku"), ('式', "shi"), ('引', "yin"), ('或', "huo"),
     ('按', "an"), ('据', "ju"), ('接', "jie"), ('提', "ti"), ('数', "shu"), ('文', "wen"), ('无', "wu"),
     ('日', "ri"), ('时', "shi"), ('有', "you"), ('期', "qi"), ('本', "ben"), ('板', "ban"), ('标', "biao"),
     ('栏', "lan"), ('格', "ge"), ('演', "yan"), ('片', "pian"), ('用', "yong"), ('画', "hua"), ('码', "ma"), ('示', "shi"), ('级', "ji"),
@@ -429,7 +437,7 @@ mod tests {
             assert!(pinyin(it.label).is_some(), "{} has a character PINYIN lacks", it.label);
         }
         assert_eq!(pinyin("表格").as_deref(), Some("biaoge"));
-        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库")] {
+        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wenjianj", "文件夹"), ("wjj", "文件夹"), ("folder", "文件夹")] {
             let r = filter_slash(q);
             assert!(r.iter().any(|i| SLASH_ITEMS[*i].label == want), "{q} should find {want}");
         }
@@ -442,8 +450,8 @@ mod tests {
         assert_eq!(SLASH_ITEMS[r[0]].label, "表格");
         let r = filter_slash("cy");
         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
-        // 子页面列表 left the menu with folders (pages no longer hold pages); 嵌入 HTML and 演示分页线 joined 常用.
-        assert_eq!(r.len(), 12);
+        // 子页面列表 left the menu with folders (pages no longer hold pages); 文件夹, 嵌入 HTML and 演示分页线 joined 常用.
+        assert_eq!(r.len(), 13);
         assert!(filter_slash("zzz").is_empty());
         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
         let r = filter_slash("list");
