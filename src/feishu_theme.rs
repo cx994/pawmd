@@ -84,9 +84,9 @@ pub mod ud {
 }
 
 pub use crate::theme::{ui_family, DOC_UI_FONT};
-#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
+#[cfg(target_vendor = "apple")]
 pub const MONO_FONT: &str = "Menlo";
-#[cfg(any(target_os = "linux", target_family = "wasm"))]
+#[cfg(not(target_vendor = "apple"))]
 pub const MONO_FONT: &str = crate::theme::MONO_FONT;
 
 pub struct Theme;

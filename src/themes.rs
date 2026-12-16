@@ -70,9 +70,6 @@ pub struct Prop {
 /// The system families generic CSS names resolve to (the platform's own, not
 /// the reader's 界面字体: the note's default must not follow the chrome's).
 pub const SYSTEM: &str = crate::theme::SYSTEM_FONT;
-#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
-pub const SYSTEM_MONO: &str = ".AppleSystemUIFontMonospaced";
-#[cfg(any(target_os = "linux", target_family = "wasm"))]
 pub const SYSTEM_MONO: &str = crate::theme::MONO_FONT;
 
 pub static PROPS: LazyLock<Vec<Prop>> = LazyLock::new(|| {
@@ -333,9 +330,8 @@ impl Theme {
     pub fn customized(&self) -> bool { self.edited }
 }
 
-pub const BUNDLED: [(&str, &str); 6] = [
+pub const BUNDLED: [(&str, &str); 5] = [
     ("craft", include_str!("../assets/themes/craft.css")),
-    ("feishu", include_str!("../assets/themes/feishu.css")),
     ("notion", include_str!("../assets/themes/notion.css")),
     ("obsidian", include_str!("../assets/themes/obsidian.css")),
     ("clay", include_str!("../assets/themes/clay.css")),
@@ -627,8 +623,10 @@ fn parse_weight(v: &str) -> Option<f32> {
 
 /// The first usable family of a `font-family` list.
 fn parse_font<'a>(v: &str, fonts: &mut dyn FnMut() -> &'a [String]) -> Option<&'static str> {
+    let mut mono_fallback = false;
     for f in v.split(',').map(unquote) {
-        let alias = match f.to_lowercase().as_str() {
+        let low = f.to_lowercase();
+        let alias = match low.as_str() {
             "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "sans-serif" => Some(SYSTEM),
             "ui-monospace" | "monospace" | "sfmono-regular" | "sf mono" => Some(SYSTEM_MONO),
             "ui-serif" | "serif" => Some("Times New Roman"),
@@ -640,8 +638,13 @@ fn parse_font<'a>(v: &str, fonts: &mut dyn FnMut() -> &'a [String]) -> Option<&'
         if fonts.is_empty() || fonts.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
             return Some(Box::leak(f.into_boxed_str()));
         }
+        // Built-in themes (notably feishu.css's `Menlo`) name a single OS monospace font;
+        // on platforms without it, fall back to the platform monospace font instead of warning.
+        if matches!(low.as_str(), "menlo" | "monaco" | "consolas" | "cascadia mono" | "dejavu sans mono" | "liberation mono" | "noto sans mono") {
+            mono_fallback = true;
+        }
     }
-    None
+    mono_fallback.then_some(SYSTEM_MONO)
 }
 
 /// A border shorthand → (width, style, colour).
@@ -861,7 +864,7 @@ pub fn load(selected: &str, all: bool, font_source: impl FnOnce() -> Vec<String>
             Err(e) => errors.push(format!("{file}: {e}")),
         }
     }
-    list.sort_by_key(|t| match t.id.as_str() { "claude-soft" => 0, "clay" => 1, "feishu" => 2, _ => 3 });
+    list.sort_by_key(|t| match t.id.as_str() { "claude-soft" => 0, "clay" => 1, _ => 2 });
     if list.is_empty() {
         let (id, css) = BUNDLED.iter().copied().find(|(b, _)| *b == "claude-soft").unwrap_or(BUNDLED[0]);
         if let Ok(p) = parse(css, &[]) { list.push(theme_of(id.into(), css, None, Some(css), p)); }
@@ -1022,8 +1025,6 @@ fn base_css(feishu: bool, name: &str, name_en: &str, description: &str) -> Strin
 
 #[cfg(test)]
 const CRAFT_DESCRIPTION: &str = "Craft for macOS 的文档样式：SF Pro 15 / 22，虚点分隔线，蓝色强调。";
-#[cfg(test)]
-const FEISHU_DESCRIPTION: &str = "飞书文档的正文样式：16 / 26，标题 Medium，蓝色链接。";
 
 #[cfg(test)]
 mod tests {
@@ -1096,23 +1097,20 @@ mod tests {
 
     #[test]
     fn base_files_match_the_code() {
-        for (i, feishu, name, name_en, description) in [(0, false, "Craft", "Craft", CRAFT_DESCRIPTION), (1, true, "飞书", "Feishu", FEISHU_DESCRIPTION)] {
-            let expected = base_css(feishu, name, name_en, description);
-            let actual: Vec<_> = BUNDLED[i].1.lines().collect();
-            let generated: Vec<_> = expected.lines().collect();
-            for line in 0..actual.len().max(generated.len()) {
-                assert_eq!(actual.get(line), generated.get(line), "{} theme line {} differs; regenerate with cargo test --release write_base_css -- --ignored", BUNDLED[i].0, line + 1);
-            }
+        let expected = base_css(false, "Craft", "Craft", CRAFT_DESCRIPTION);
+        let actual: Vec<_> = BUNDLED[0].1.lines().collect();
+        let generated: Vec<_> = expected.lines().collect();
+        for line in 0..actual.len().max(generated.len()) {
+            assert_eq!(actual.get(line), generated.get(line), "{} theme line {} differs; regenerate with cargo test --release write_base_css -- --ignored", BUNDLED[0].0, line + 1);
         }
     }
 
-    /// `cargo test --release write_base_css -- --ignored` rewrites the two base files.
+    /// `cargo test --release write_base_css -- --ignored` rewrites the craft base file.
     #[test]
     #[ignore]
     fn write_base_css() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/themes");
         fdl_core::vfs::write(format!("{dir}/craft.css"), base_css(false, "Craft", "Craft", CRAFT_DESCRIPTION)).unwrap();
-        fdl_core::vfs::write(format!("{dir}/feishu.css"), base_css(true, "飞书", "Feishu", FEISHU_DESCRIPTION)).unwrap();
     }
 
     /// #255: text colours work on the feishu base too; left out, nothing changes.
@@ -1229,9 +1227,25 @@ mod tests {
     }
 
     #[test]
+    fn platform_monospace_font_falls_back_without_warning() {
+        let win_fonts = vec!["Segoe UI".into(), "Consolas".into(), "JetBrains Mono".into()];
+        let (st, _, warn) = parse("pre { font-family: Menlo; }", &win_fonts).unwrap();
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(st.font("pre.font"), SYSTEM_MONO);
+        // An installed fallback later in the list still wins over the generic fallback.
+        let (st, _, warn) = parse("pre { font-family: Menlo, \"JetBrains Mono\"; }", &win_fonts).unwrap();
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(st.font("pre.font"), "JetBrains Mono");
+        // Unknown non-monospace names still report an inactive declaration.
+        let (_, _, warn) = parse("pre { font-family: \"NoSuchFont\"; }", &win_fonts).unwrap();
+        assert_eq!(warn, vec!["pre { font-family: \"NoSuchFont\" }"]);
+    }
+
+    #[test]
     fn copies_keep_their_values() {
-        let (a, ..) = parse(BUNDLED[2].1, &[]).unwrap();
-        let renamed = BUNDLED[2].1.replacen("--theme-name: \"Notion\"", "--theme-name: \"X\"", 1);
+        let notion = BUNDLED.iter().find(|(id, _)| *id == "notion").unwrap().1;
+        let (a, ..) = parse(notion, &[]).unwrap();
+        let renamed = notion.replacen("--theme-name: \"Notion\"", "--theme-name: \"X\"", 1);
         let (b, m, _) = parse(&renamed, &[]).unwrap();
         assert_eq!(m.name.as_deref(), Some("X"));
         assert_eq!(a.num("h1.size"), b.num("h1.size"));

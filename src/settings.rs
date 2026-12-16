@@ -349,7 +349,7 @@ impl Default for Preferences {
 impl Preferences {
     pub fn theme_id(&self) -> String {
         if !self.theme.is_empty() { self.theme.clone() }
-        else if let Some(feishu) = self.feishu { if feishu { "feishu".into() } else { "craft".into() } }
+        else if self.feishu == Some(false) { "craft".into() }
         else { "claude-soft".into() }
     }
     pub fn lang(&self) -> Lang {
@@ -2184,11 +2184,12 @@ impl Workspace {
         let current = prefs().theme_id();
         let list = themes::themes();
         let sel = list.iter().find(|t| t.id == current).or_else(|| list.first());
-        let (sel_id, sel_name, sel_path, customized, own, warnings) = match sel {
-            Some(t) => (t.id.clone(), t.name().to_string(), t.path.clone(), t.customized(), t.bundled.is_none(), t.warnings.clone()),
-            None => ("claude-soft".into(), tr("Claude 柔和", "Claude Soft").into(), None, false, false, vec![]),
+        let (sel_id, sel_name, sel_path, own, warnings) = match sel {
+            Some(t) => (t.id.clone(), t.name().to_string(), t.path.clone(), t.bundled.is_none(), t.warnings.clone()),
+            None => ("claude-soft".into(), tr("Claude 柔和", "Claude Soft").into(), None, false, vec![]),
         };
         drop(list);
+        let has_file = sel_path.is_some();
         let errors = themes::errors();
         let where_: SharedString = match &sel_path {
             // Inside the library: the short path (the full one wraps on narrow windows).
@@ -2297,7 +2298,7 @@ impl Workspace {
                 ].into_iter().chain(THEME_CSS.then(|| {
                     row_stacked(tr("主题 CSS", "Theme CSS"), Some(where_), narrow,
                         div().flex().flex_wrap().items_center().gap(px(8.))
-                            .when(customized || own, |d| d.child(link_button("theme-remove", if customized { tr("恢复默认", "Restore") } else { tr("删除", "Delete") })
+                            .when(has_file, |d| d.child(link_button("theme-remove", if own { tr("删除", "Delete") } else { tr("恢复默认", "Restore") })
                                 .on_click(cx.listener(move |w, _, _, cx| w.remove_theme(&rm_id, cx)))))
                             .child(button("theme-open-dir", tr("打开目录", "Open Folder")).on_click(cx.listener(|w, _, _, cx| w.open_themes_dir(cx))))
                             .child(button("theme-duplicate", tr("复制为新主题", "Duplicate")).on_click(cx.listener(move |w, _, _, cx| w.duplicate_theme(&dup_id, cx))))
@@ -3353,7 +3354,7 @@ mod preference_tests {
         for (json, expected) in [
             (r#"{}"#, "claude-soft"),
             (r#"{"feishu":false}"#, "craft"),
-            (r#"{"feishu":true}"#, "feishu"),
+            (r#"{"feishu":true}"#, "claude-soft"),
             (r#"{"theme":"clay","feishu":false}"#, "clay"),
             (r#"{"theme":"notion","feishu":false}"#, "notion"),
             (r#"{"theme":"craft","feishu":true}"#, "craft"),
