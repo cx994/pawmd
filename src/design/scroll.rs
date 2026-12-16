@@ -97,14 +97,14 @@ pub const HOVER: f32 = 0.5;
 /// The thumb held for a drag: `ring`, kept until the button goes up wherever the pointer is.
 pub const HELD: f32 = 1.;
 
-/// The thumb's colour at `tone` (0 rest, `HOVER`, `HELD`) and `alpha`: hover and a drag darken it, as a
-/// browser's thumb does (the user's call; shadcn's stays `bg-border`): `border` at rest toward `ring`
-/// in the light, the foreground from 10% to 35% in the dark.
+/// The thumb's colour at `tone` (0 rest, `HOVER`, `HELD`) and `alpha`: warm stone
+/// scrollbar tones from Claude Soft (`#e1e0d9` → `#c3c2b7` light, `#4a4945` → `#64625c` dark).
 pub fn thumb_tone(tone: f32, alpha: f32) -> Hsla {
-    // dark: `border` is white at 10%, and mixing toward an opaque `ring` reaches it half way once laid on
-    // the surface, so the steps are the foreground at 10% (border), 22% and 35% instead
-    if super::dark() { return super::alpha(color::foreground(), (0.10 + 0.25 * tone.clamp(0., 1.)) * alpha); }
-    let (a, b): (Rgba, Rgba) = (color::border().into(), color::ring().into());
+    let (a, b): (Rgba, Rgba) = if super::dark() {
+        (gpui::rgb(0x4a4945), gpui::rgb(0x64625c))
+    } else {
+        (gpui::rgb(0xe1e0d9), gpui::rgb(0xc3c2b7))
+    };
     let t = tone.clamp(0., 1.);
     let c: Hsla = Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }.into();
     super::alpha(c, alpha)

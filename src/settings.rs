@@ -350,7 +350,7 @@ impl Preferences {
     pub fn theme_id(&self) -> String {
         if !self.theme.is_empty() { self.theme.clone() }
         else if let Some(feishu) = self.feishu { if feishu { "feishu".into() } else { "craft".into() } }
-        else { "clay".into() }
+        else { "claude-soft".into() }
     }
     pub fn lang(&self) -> Lang {
         if matches!(self.language.as_str(), "zh-TW" | "zh-Hant") { return Lang::ZhTw; }
@@ -1752,8 +1752,8 @@ impl Workspace {
     fn remove_theme(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Err(e) = themes::remove(id) { return self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx) }
         self.reload_themes(cx);
-        // A deleted theme of the user's own: back to Clay.
-        if !themes::themes().iter().any(|t| t.id == id) { self.set_pref(|p| { p.theme = "clay".into(); p.feishu = Some(false); }, cx); }
+        // A deleted theme of the user's own: back to Claude Soft.
+        if !themes::themes().iter().any(|t| t.id == id) { self.set_pref(|p| { p.theme = "claude-soft".into(); p.feishu = Some(false); }, cx); }
     }
 
     fn open_themes_dir(&mut self, cx: &mut Context<Self>) {
@@ -2186,7 +2186,7 @@ impl Workspace {
         let sel = list.iter().find(|t| t.id == current).or_else(|| list.first());
         let (sel_id, sel_name, sel_path, customized, own, warnings) = match sel {
             Some(t) => (t.id.clone(), t.name().to_string(), t.path.clone(), t.customized(), t.bundled.is_none(), t.warnings.clone()),
-            None => ("clay".into(), tr("陶土", "Clay").into(), None, false, false, vec![]),
+            None => ("claude-soft".into(), tr("Claude 柔和", "Claude Soft").into(), None, false, false, vec![]),
         };
         drop(list);
         let errors = themes::errors();
@@ -3348,12 +3348,13 @@ mod preference_tests {
     use super::Preferences;
 
     #[test]
-    fn new_preferences_use_clay_without_overriding_saved_themes() {
-        assert_eq!(Preferences::default().theme_id(), "clay");
+    fn new_preferences_use_claude_soft_without_overriding_saved_themes() {
+        assert_eq!(Preferences::default().theme_id(), "claude-soft");
         for (json, expected) in [
-            (r#"{}"#, "clay"),
+            (r#"{}"#, "claude-soft"),
             (r#"{"feishu":false}"#, "craft"),
             (r#"{"feishu":true}"#, "feishu"),
+            (r#"{"theme":"clay","feishu":false}"#, "clay"),
             (r#"{"theme":"notion","feishu":false}"#, "notion"),
             (r#"{"theme":"craft","feishu":true}"#, "craft"),
             (r#"{"theme":"my-theme"}"#, "my-theme"),

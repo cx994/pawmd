@@ -427,14 +427,14 @@ pub fn surface_chrome(opacity_pct: u8) -> (Hsla, Hsla) {
     let raw = f32::from(opacity_pct.clamp(55, 100)) / 100.;
     let op = if raw >= 0.95 { 1.0 } else if raw >= 0.80 { 0.92 + (raw - 0.80) * 0.40 } else { raw };
     let bg = if dark {
-        alpha(rgb(0x1E1D1B).into(), op.min(1.))
+        alpha(rgb(0x2D2D2B).into(), op.min(1.))
     } else {
-        alpha(rgb(0xFCFBFA).into(), op.min(1.))
+        alpha(rgb(0xFCFCFB).into(), op.min(1.))
     };
     let rim = if dark {
-        alpha(rgb(0xFFFFFF).into(), 0.16)
+        alpha(rgb(0xF3F2EE).into(), 0.14)
     } else {
-        alpha(rgb(0x18181B).into(), 0.14)
+        alpha(rgb(0x131313).into(), 0.12)
     };
     (bg, rim)
 }

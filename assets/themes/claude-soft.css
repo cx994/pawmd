@@ -1,0 +1,389 @@
+/*
+ * PawMD document theme: Claude Soft
+ *
+ * Soft warm-stone canvas (#fcfcfb light / #2d2d2b dark), deep charcoal ink (#131313 / #f3f2ee),
+ * signature terracotta accent (#d97757), subtle warm neutral surfaces, and comfortable reading rhythm.
+ *
+ * Each property shows its current value. Save edits to see them immediately.
+ * See docs/THEMES.md for selectors and properties.
+ */
+
+:root {
+  --theme-name: "Claude 柔和";
+  --theme-name-en: "Claude Soft";
+  --theme-author: "PawMD";
+  --theme-description: "Claude Soft 柔和暖灰：微暖纸白画布、深炭正文、赤陶橙强调，浅色清雅、深色柔和。";
+  /* Block rendering style: craft or feishu */
+  --theme-base: craft;
+
+  /* Text colors */
+  --color-gray: #898781;
+  --color-red: #d03b3b;
+  --color-orange: #c6613f;
+  --color-yellow: #a66a00;
+  --color-green: #3a7a5c;
+  --color-blue: #256abf;
+  --color-purple: #72539e;
+
+  /* Text highlights */
+  --highlight-light-gray: #d8d6cf59;
+  --highlight-light-red: #f2a29e59;
+  --highlight-light-orange: #f3b59959;
+  --highlight-light-yellow: #ffde8b59;
+  --highlight-light-green: #9bd4b559;
+  --highlight-light-blue: #9cc4ec59;
+  --highlight-light-purple: #c6b2e859;
+  --highlight-medium-gray: #d8d6cfa6;
+  --highlight-gray: #d8d6cfa6;
+  --highlight-red: #f2a29ea6;
+  --highlight-orange: #f3b599a6;
+  --highlight-yellow: #ffde8ba6;
+  --highlight-green: #9bd4b5a6;
+  --highlight-blue: #9cc4eca6;
+  --highlight-purple: #c6b2e8a6;
+
+  /* Block backgrounds */
+  --background-light-gray: #f3f2ef;
+  --background-light-red: #fce6e6;
+  --background-light-orange: #faeee8;
+  --background-light-yellow: #fbeac8;
+  --background-light-green: #ecf4ef;
+  --background-light-blue: #e1eefd;
+  --background-light-purple: #f2eef8;
+  --background-medium-gray: #edece9;
+  --background-gray: #edece9;
+  --background-medium-red: #f8d4d4;
+  --background-medium-orange: #f3d9ce;
+  --background-medium-yellow: #f7dba0;
+  --background-medium-green: #d9ebdf;
+  --background-medium-blue: #cde2fb;
+  --background-medium-purple: #e4dbf2;
+
+  /* Callout fills */
+  --callout-light-gray: #f3f2ef;
+  --callout-light-red: #fce6e6;
+  --callout-light-orange: #faeee8;
+  --callout-light-yellow: #fbeac8;
+  --callout-light-green: #ecf4ef;
+  --callout-light-blue: #e1eefd;
+  --callout-light-purple: #f2eef8;
+  --callout-medium-gray: #edece9;
+  --callout-gray: #edece9;
+  --callout-medium-red: #f8d4d4;
+  --callout-medium-orange: #f3d9ce;
+  --callout-medium-yellow: #f7dba0;
+  --callout-medium-green: #d9ebdf;
+  --callout-medium-blue: #cde2fb;
+  --callout-medium-purple: #e4dbf2;
+
+  /* Callout borders */
+  --border-gray: #e3e3e1;
+  --border-red: #efc0c0;
+  --border-orange: #ecc5b4;
+  --border-yellow: #ebd08c;
+  --border-green: #badbc6;
+  --border-blue: #b8d3f4;
+  --border-purple: #d4c4ea;
+
+  /* Other document UI details (selection, hover, table tools, etc.) */
+  --token-text-caption: #898781;
+  --token-text-placeholder: #898781;
+  --token-block-placeholder: #13131338;
+  --token-text-disabled: #1313134d;
+  --token-text-code: #383835;
+  --token-primary-500: #d97757;
+  --token-primary-fill-1: #faeee8;
+  --token-bg-overlay: #f0f0ef;
+  --token-line-divider: #e3e3e2;
+  --token-line-border: #e3e3e2;
+  --token-fill-hover: #1313130a;
+  --token-fill-hover-strong: #13131310;
+  --token-fill-pressed: #13131316;
+  --token-fill-turninto-active: #f3d9ce;
+  --token-block-hover: #d9775714;
+  --token-block-selected: #d9775724;
+  --token-handle-active: #13131310;
+  --token-size-cell: #f0f0ef;
+  --token-size-cell-border: #e3e3e2;
+  --token-size-cell-active: #e29d84;
+  --token-size-cell-disabled: #f3d9ce;
+  --token-swatch-border: #13131318;
+  --token-block-bg-area: #13131307;
+  --token-shadow: #13131312;
+  --token-code-hover-ring: #d9775759;
+  --token-pinned: #d97757;
+  --token-table-bar-hover: #edece9;
+  --token-table-bar-selected: #f3d9ce;
+  --token-danger-bar: #ec7470;
+  --token-danger-cell: #fce6e6;
+  --token-danger: #d03b3b;
+  --token-sidebar-text: #131313d9;
+  --token-sidebar-hover: #f3f2ef;
+  --token-sidebar-selected: #edece9;
+  --token-sidebar-section: #383835;
+  --token-button-border: #e3e3e2;
+  --token-code-gutter-line: #e3e3e1;
+  --token-caption: #898781;
+  --token-menu-highlight: #d97757;
+  --token-popover-bg: #ffffff;
+}
+
+.page {
+  background-color: #fcfcfb;
+  color: #131313;
+  font-family: system-ui;
+  font-size: 15.5px;
+  line-height: 25px;
+  max-width: 780px;
+  caret-color: #d97757;
+}
+
+::selection {
+  background-color: #d9775738;
+}
+
+p {
+  margin-bottom: 14px;
+}
+
+.title {
+  font-family: system-ui;
+  font-size: 32px;
+  line-height: 44px;
+  font-weight: 700;
+  color: #131313;
+}
+
+h1 {
+  font-family: system-ui;
+  font-size: 24px;
+  line-height: 34px;
+  font-weight: 700;
+  color: #131313;
+  margin-top: 36px;
+  margin-bottom: 14px;
+}
+
+h2 {
+  font-family: system-ui;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 700;
+  color: #131313;
+  margin-top: 28px;
+  margin-bottom: 12px;
+}
+
+h3 {
+  font-family: system-ui;
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 600;
+  color: #131313;
+  margin-top: 22px;
+  margin-bottom: 10px;
+}
+
+h4 {
+  font-family: system-ui;
+  font-size: 15.5px;
+  line-height: 23px;
+  font-weight: 600;
+  color: #131313;
+  margin-top: 16px;
+  margin-bottom: 8px;
+}
+
+h5 {
+  font-family: system-ui;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: #383835;
+  margin-top: 12px;
+  margin-bottom: 8px;
+}
+
+h6 {
+  font-family: system-ui;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: #383835;
+  margin-top: 12px;
+  margin-bottom: 8px;
+}
+
+h7 {
+  font-family: system-ui;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: #383835;
+  margin-top: 12px;
+  margin-bottom: 8px;
+}
+
+h8 {
+  font-family: system-ui;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: #383835;
+  margin-top: 12px;
+  margin-bottom: 8px;
+}
+
+h9 {
+  font-family: system-ui;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: #383835;
+  margin-top: 12px;
+  margin-bottom: 8px;
+}
+
+strong {
+  font-weight: 700;
+  color: inherit;
+}
+
+em {
+  color: inherit;
+}
+
+a {
+  color: #c6613f;
+  text-decoration: underline;
+  text-decoration-color: #c6613f59;
+}
+
+tag {
+  color: inherit;
+  background-color: inherit;
+}
+
+a:hover {
+  color: #a64c2e;
+}
+
+code {
+  color: #c6613f;
+  background-color: #f0f0ef;
+  border-color: #e3e3e2;
+  border-radius: 4px;
+  padding-left: 5px;
+}
+
+pre {
+  font-family: ui-monospace;
+  font-size: 13.5px;
+  line-height: 21px;
+  color: #383835;
+  background-color: #f3f2ef;
+  border-color: #e3e3e2;
+  border-radius: 8px;
+}
+
+.line-numbers {
+  display: block;
+  color: #898781;
+  background-color: #edece9;
+}
+
+blockquote {
+  border-left-width: 3px;
+  border-left-color: #d97757;
+  padding-left: 16px;
+  color: #5c5a55;
+  font-style: normal;
+}
+
+ul {
+  padding-left: 24px;
+}
+
+ul li::marker {
+  color: #d97757;
+}
+
+ol li::marker {
+  color: #898781;
+}
+
+.task {
+  width: 17px;
+  border-radius: 5px;
+  border-color: #89878180;
+}
+
+.task:checked {
+  background-color: #d97757;
+  color: #ffffff;
+}
+
+.task-done {
+  color: #898781;
+  text-decoration: line-through;
+}
+
+hr {
+  border-top-style: solid;
+  border-top-width: 1px;
+  border-top-color: #e3e3e2;
+}
+
+table {
+  font-size: 14px;
+  line-height: 21px;
+  border-color: #e3e3e2;
+  border-radius: 6px;
+}
+
+th {
+  background-color: #f0f0ef;
+}
+
+.callout {
+  border-radius: 8px;
+  border-width: 1px;
+  padding-top: 12px;
+  padding-left: 14px;
+}
+
+.token.comment {
+  color: #898781;
+}
+
+.token.keyword {
+  color: #c6613f;
+}
+
+.token.tag {
+  color: #c6613f;
+}
+
+.token.string {
+  color: #8f6318;
+}
+
+.token.number {
+  color: #72539e;
+}
+
+.token.boolean {
+  color: #72539e;
+}
+
+.token.class-name {
+  color: #256abf;
+}
+
+.token.attr-name {
+  color: #256abf;
+}
+
+.token.function {
+  color: #3a7a5c;
+}

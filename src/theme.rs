@@ -81,19 +81,22 @@ pub fn adapt(c: Hsla) -> Hsla {
     d
 }
 
-/// Lightness mirrored in OKLab: white → L 0.23 (the page, #1c1c1c), the
-/// text (L 0.25) → L 0.91, black → white. Chroma and hue are kept; vivid
-/// colours (chroma ≥ 0.14) keep their own lightness within 0.62–0.86, pale
-/// ones follow the mirror, with a smooth blend between.
+/// Lightness mirrored in OKLab calibrated to Claude Soft Dark: white → soft warm
+/// charcoal (#2d2d2b, L 0.296), dark ink (#131313) → warm ivory (#f3f2ee, L 0.96).
+/// Vivid colours (chroma ≥ 0.14) keep their hue and readable lightness within 0.62–0.86;
+/// near-neutral surfaces pick up a subtle warm-stone tint instead of cold grey.
 fn to_dark(c: Hsla) -> Hsla {
     let Rgba { r, g, b, a } = Rgba::from(c);
     let [ll, oa, ob] = oklab(r, g, b);
     let chroma = (oa * oa + ob * ob).sqrt();
-    let mirror = (1.137 - 0.907 * ll).clamp(0., 1.);
+    let mirror = (1.116 - 0.820 * ll).clamp(0., 1.);
     let t = ((chroma - 0.04) / 0.10).clamp(0., 1.);
     let t = t * t * (3. - 2. * t);
     let l2 = mirror + (ll.clamp(0.62, 0.86) - mirror) * t;
-    srgb(l2, oa, ob, a)
+    let warm = (1. - chroma / 0.015).clamp(0., 1.);
+    let oa2 = oa + (-0.0010 - oa) * warm * 0.75;
+    let ob2 = ob + (0.0034 - ob) * warm * 0.75;
+    srgb(l2, oa2, ob2, a)
 }
 
 /// WCAG relative luminance of an opaque colour.
@@ -221,9 +224,8 @@ pub fn c(hex: u32) -> Hsla {
 }
 
 /// A surface above the page (menus, dialogs, toasts, buttons, the picked
-/// segment): `light` in the light look; in dark mode a step lighter than the
-/// page, as raised surfaces are.
-pub fn raised(light: Hsla) -> Hsla { if dark() { rgbaf(0x2c, 0x2c, 0x2e, 1.) } else { light } }
+/// segment): `light` in the light look; in dark mode Claude Soft's `surfaceRaised` (#383835).
+pub fn raised(light: Hsla) -> Hsla { if dark() { rgbaf(0x38, 0x38, 0x35, 1.) } else { light } }
 
 /// A literal colour, never adapted (shadows, scrims, glyphs over images).
 pub fn rgbaf(r: u8, g: u8, b: u8, a: f32) -> Hsla {
@@ -329,12 +331,11 @@ pub mod craft {
         pub const O500: u32 = 0xfe9a00;
     }
 
-    /// Window surfaces (measured on the key window).
-    /// The sunken surface: the sidebar material, here the whole window
-    /// behind the note.
-    pub const WINDOW: u32 = 0xeff0f1;
+    /// Window surfaces (warm stone light sidebar; dark uses Claude Soft's #252523 in `Theme::window`).
+    /// The sunken surface: the sidebar material, here the whole window behind the note.
+    pub const WINDOW: u32 = 0xf5f4f0;
     /// The chrome between floating panels.
-    pub const CHROME: u32 = 0xe6e7e8;
+    pub const CHROME: u32 = 0xedece9;
 }
 
 /// The platform's sans: the interface's family unless 外观 › 界面字体 says
@@ -428,45 +429,41 @@ impl Theme {
     pub fn danger() -> Hsla { c(craft::R500) }
 
     // ---- PawMD shell
-    /// A light gray tint separates the sidebar from the white page while keeping wallpaper colors quiet.
-    /// The document pane paints its own opaque white surface.
+    /// Warm-stone sidebar surface separating gently from the note plane (#f5f4f0 light / #252523 dark).
     pub fn window() -> Hsla {
+        let surface = |a: f32| if dark() { rgbaf(0x25, 0x25, 0x23, a) } else { rgbaf(0xf5, 0xf4, 0xf0, a) };
         // 外观 › 窗口背景: an opaque window keeps a moving desktop from showing
         // through the sidebar (which some people find distracting).
-        if crate::settings::prefs().opaque_window || fullscreen() { return ca(craft::WINDOW, 1.) }
+        if crate::settings::prefs().opaque_window || fullscreen() { return surface(1.) }
         // Liquid Glass stays bright over a light desktop even in the dark appearance (a washed grey
-        // under light text): in the dark the sidebar lays a deep wash over it, so it reads as Finder's
-        // and Notes' dark sidebars do and the desktop only colours it; in the light, none.
-        if crate::native_header::supported() { ca(craft::WINDOW, if dark() { 0.82 } else { 0. }) } else if crate::theme::glass() { ca(craft::WINDOW, 0.84) } else { ca(craft::WINDOW, 1.) }
+        // under light text): in the dark the sidebar lays a deep wash over it; in the light, none.
+        if crate::native_header::supported() { surface(if dark() { 0.86 } else { 0. }) } else if crate::theme::glass() { surface(0.88) } else { surface(1.) }
     }
 
-    /// Sidebar row label: text at 85%; dark: shadcn's `sidebar-foreground` (`foreground`), the
-    /// adapted ink at 85% read faint on the dark glass (2026-11-26).
+    /// Sidebar row label: text at 85%; dark: Claude Soft `sidebarForeground` (`#f3f2ee`).
     pub fn sidebar_text() -> Hsla { if dark() { crate::design::color::foreground() } else { ca(craft::N900, 0.85) } }
-    /// A selected or receiving sidebar row's label: the text; dark: `sidebar-foreground` as every row.
+    /// A selected or receiving sidebar row's label: the text; dark: `sidebarForeground`.
     pub fn sidebar_text_on() -> Hsla { if dark() { crate::design::color::foreground() } else { Theme::text() } }
-    pub fn sidebar_hover() -> Hsla { ca(craft::N1000, 0.045) }
-    /// Selected sidebar row (measured #DEDEDF).
-    pub fn sidebar_selected() -> Hsla { ca(craft::N1000, 0.072) }
+    pub fn sidebar_hover() -> Hsla { if dark() { rgb(0x2d2d2b).into() } else { ca(craft::N1000, 0.045) } }
+    /// Selected sidebar row (light black 7.2% over warm sidebar; dark Claude Soft `#343432`).
+    pub fn sidebar_selected() -> Hsla { if dark() { rgb(0x343432).into() } else { ca(craft::N1000, 0.072) } }
     /// Dragging in the sidebar: the receiving folder's wash, the
     /// slot the row will land in, and the glow a landed row fades out from.
     pub fn sidebar_drop() -> Hsla { ca(craft::N1000, 0.05) }
     pub fn sidebar_drop_slot() -> Hsla { ca(craft::N1000, 0.08) }
-    /// Renaming in the sidebar: the field's thin edge and the soft focus glow around it.
-    pub fn sidebar_field_edge() -> Hsla { ca(craft::B500, 0.6) }
-    pub fn sidebar_field_ring() -> Hsla { ca(craft::B500, 0.16) }
+    /// Renaming in the sidebar: terracotta focus edge and soft glow.
+    pub fn sidebar_field_edge() -> Hsla { ca(0xd97757, 0.65) }
+    pub fn sidebar_field_ring() -> Hsla { ca(0xd97757, 0.18) }
     pub fn sidebar_landed() -> Hsla { ca(craft::N1000, 0.07) }
     /// The fold chevron beside a top-level folder's heading: a caption in the light; dark:
     /// `sidebar-foreground`, as a 12pt stroke in `muted-foreground` antialiases to about 3:1 on the glass.
     pub fn sidebar_chevron() -> Hsla { if dark() { crate::design::color::foreground() } else { Theme::text_caption() } }
     /// Section headers on the sidebar; dark: `sidebar-foreground`.
     pub fn sidebar_section() -> Hsla { if dark() { crate::design::color::foreground() } else { c(0x333739) } }
-    /// Normal monochrome icons: #191919 measured from the supplied Claude Code screenshot; dark:
-    /// `foreground`, as the design system's buttons (the old 60% ink, ≈#919396, read faint).
-    pub fn icon() -> Hsla { if dark() { crate::design::color::foreground() } else { rgb(0x191919).into() } }
-    /// Secondary glyphs (disclosure chevrons, a field's type, a breadcrumb's separator): as `icon` in
-    /// the light; dark: `muted-foreground`.
-    pub fn icon_muted() -> Hsla { if dark() { crate::design::color::muted_foreground() } else { rgb(0x191919).into() } }
+    /// Normal monochrome icons: Claude Soft `#131313` light, `#f3f2ee` dark.
+    pub fn icon() -> Hsla { if dark() { crate::design::color::foreground() } else { rgb(0x131313).into() } }
+    /// Secondary glyphs: `#5c5a55` light, `muted-foreground` (`#a8a69e`) dark.
+    pub fn icon_muted() -> Hsla { if dark() { crate::design::color::muted_foreground() } else { rgb(0x5c5a55).into() } }
     /// Line above the sidebar footer (1pt, black 3.5%, #E8E8E9 on the sidebar).
     /// Line under the page title.
     /// White pill buttons on the note (back / + / share): hairline.

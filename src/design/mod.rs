@@ -54,30 +54,31 @@ pub use toolbar::{ButtonGroup, ButtonGroupSeparator, Toggle, ToggleSize, Toolbar
 use crate::theme::{dark, rgbaf};
 use gpui::{BoxShadow, Hsla, point, px, rgb};
 
-/// The neutral ramp (Tailwind's neutral, which shadcn's Neutral theme is built from).
+/// The warm-stone neutral ramp aligned with the Claude Soft palette.
 pub mod neutral {
     pub const N0: u32 = 0xffffff;
-    /// oklch(0.985 0 0)
-    pub const N50: u32 = 0xfafafa;
-    /// oklch(0.97 0 0)
-    pub const N100: u32 = 0xf5f5f5;
-    /// oklch(0.922 0 0)
-    pub const N200: u32 = 0xe5e5e5;
-    pub const N300: u32 = 0xd4d4d4;
-    /// oklch(0.708 0 0)
-    pub const N400: u32 = 0xa1a1a1;
-    /// oklch(0.556 0 0)
-    pub const N500: u32 = 0x737373;
-    /// oklch(0.439 0 0)
-    pub const N600: u32 = 0x525252;
-    /// oklch(0.371 0 0)
-    pub const N700: u32 = 0x404040;
-    /// oklch(0.269 0 0)
-    pub const N800: u32 = 0x262626;
-    /// oklch(0.205 0 0)
-    pub const N900: u32 = 0x171717;
-    /// oklch(0.145 0 0)
-    pub const N950: u32 = 0x0a0a0a;
+    /// oklch(0.9908 0.0013 106.4) — light canvas / sidebar
+    pub const N50: u32 = 0xfcfcfb;
+    /// oklch(0.9549 0.0013 106.4) — light muted / secondary
+    pub const N100: u32 = 0xf0f0ef;
+    /// oklch(0.9155 0.0013 106.4) — light border
+    pub const N200: u32 = 0xe3e3e2;
+    /// oklch(0.8118 0.0152 102.5) — light scrollbar hover
+    pub const N300: u32 = 0xc3c2b7;
+    /// oklch(0.7245 0.0116 95.2) — dark muted foreground
+    pub const N400: u32 = 0xa8a69e;
+    /// oklch(0.6233 0.0092 91.5) — light muted foreground
+    pub const N500: u32 = 0x898781;
+    /// oklch(0.4050 0.0067 95.2) — dark input / scrollbar
+    pub const N600: u32 = 0x4a4945;
+    /// oklch(0.3676 0.0052 91.5) — dark control hover / accent surface
+    pub const N700: u32 = 0x403f3c;
+    /// oklch(0.3396 0.0051 106.7) — dark raised surface / popover
+    pub const N800: u32 = 0x383835;
+    /// oklch(0.2964 0.0036 106.6) — dark canvas
+    pub const N900: u32 = 0x2d2d2b;
+    /// oklch(0.1867 0 0) — light primary text
+    pub const N950: u32 = 0x131313;
 }
 
 fn hex(v: u32) -> Hsla { rgb(v).into() }
@@ -86,76 +87,71 @@ fn pick(light: u32, dark_v: u32) -> Hsla { hex(if dark() { dark_v } else { light
 /// `c / a` in Tailwind: the colour at an opacity.
 pub fn alpha(mut h: Hsla, a: f32) -> Hsla { h.a *= a; h }
 
-/// Semantic colours: shadcn's theme variables (Neutral).
-///
-/// One change for shadcn's dark look: its page is 0.145 and its popovers 0.205, but PawMD's dark
-/// page is lighter (#1c1c1c), so popovers and cards go one step up (0.269) and `accent`, drawn on
-/// them, with them (0.371, shadcn's own dark accent on its site).
+/// Semantic colours following the Claude Soft palette (warm stone neutrals + terracotta accent).
 pub mod color {
     use super::{alpha, hex, neutral::*, pick};
     use crate::theme::dark;
     use gpui::Hsla;
 
-    /// Body text, labels, header names.
-    pub fn foreground() -> Hsla { pick(N950, N50) }
+    /// Body text, labels, header names (#131313 light / #f3f2ee dark).
+    pub fn foreground() -> Hsla { pick(N950, 0xf3f2ee) }
     /// The page under everything: the note's own ground.
     pub fn background() -> Hsla { crate::theme::Theme::bg_body() }
+    /// Raised surfaces: popovers, menus, cards (#ffffff light / #383835 dark).
     pub fn popover() -> Hsla { pick(N0, N800) }
     pub fn card() -> Hsla { popover() }
-    pub fn primary() -> Hsla { pick(N900, N200) }
-    pub fn primary_foreground() -> Hsla { pick(N50, N900) }
-    pub fn secondary() -> Hsla { pick(N100, N800) }
-    pub fn secondary_foreground() -> Hsla { pick(N900, N50) }
-    /// What is selected.
-    pub fn muted() -> Hsla { pick(N100, N800) }
-    /// Captions, icons, row numbers.
+    /// Primary brand accent: terracotta (#d97757), hover (#c6613f).
+    pub fn primary() -> Hsla { pick(0xd97757, 0xd97757) }
+    pub fn primary_foreground() -> Hsla { pick(N0, N0) }
+    pub fn secondary() -> Hsla { pick(N100, 0x3a3a37) }
+    pub fn secondary_foreground() -> Hsla { pick(N950, 0xf3f2ee) }
+    /// What is selected (#f0f0ef light / #343432 dark).
+    pub fn muted() -> Hsla { pick(N100, 0x343432) }
+    /// Captions, icons, row numbers (#898781 light / #a8a69e dark).
     pub fn muted_foreground() -> Hsla { pick(N500, N400) }
-    /// Placeholders: shadcn's `muted-foreground`.
+    /// Placeholders: `muted-foreground`.
     pub fn placeholder() -> Hsla { muted_foreground() }
-    /// Under the pointer; a ghost button that is on.
+    /// Under the pointer; a ghost button that is on (#f0f0ef light / #403f3c dark).
     pub fn accent() -> Hsla { pick(N100, N700) }
-    /// A ghost button under the pointer on a raised surface in the dark (white 6%, ours: there
-    /// shadcn's `muted/50` would be the surface itself, and `accent`, #404040, is its "on"); `accent`
-    /// in the light.
-    pub fn accent_hover() -> Hsla { if dark() { alpha(hex(N0), 0.06) } else { accent() } }
-    pub fn accent_foreground() -> Hsla { pick(N900, N50) }
-    /// oklch(0.577 0.245 27.325) / oklch(0.704 0.191 22.216).
-    pub fn destructive() -> Hsla { pick(0xe7000b, 0xff6467) }
-    /// A destructive row or button: `destructive/10`, `/20` in the dark.
-    pub fn destructive_soft() -> Hsla { alpha(destructive(), if dark() { 0.2 } else { 0.1 }) }
-    /// A destructive button under the pointer: `destructive/20`, `/30` in the dark.
-    pub fn destructive_hover() -> Hsla { alpha(destructive(), if dark() { 0.3 } else { 0.2 }) }
-    /// Needs the person (a folder's sync waiting on them): Tailwind's amber-500, amber-400 in the
-    /// dark (shadcn has no warning colour; its charts and docs reach for amber).
-    pub fn warning() -> Hsla { pick(0xfe9a00, 0xffb900) }
-    /// Text on `warning_soft`: amber-700 / amber-300.
-    pub fn warning_foreground() -> Hsla { pick(0xbb4d00, 0xffd230) }
-    /// A notice that needs the person: `warning/10`, `/15` in the dark.
-    pub fn warning_soft() -> Hsla { alpha(warning(), if dark() { 0.15 } else { 0.1 }) }
-    pub fn border() -> Hsla { if dark() { alpha(hex(N0), 0.10) } else { hex(N200) } }
-    pub fn input() -> Hsla { if dark() { alpha(hex(N0), 0.15) } else { hex(N200) } }
-    /// The keyboard's and the selection's mark.
-    pub fn ring() -> Hsla { pick(N400, N500) }
+    /// A ghost button under the pointer on a raised surface in the dark.
+    pub fn accent_hover() -> Hsla { if dark() { alpha(hex(0xf3f2ee), 0.07) } else { accent() } }
+    pub fn accent_foreground() -> Hsla { pick(N950, 0xf3f2ee) }
+    /// Error / destructive (#d03b3b light / #ec7470 dark).
+    pub fn destructive() -> Hsla { pick(0xd03b3b, 0xec7470) }
+    /// A destructive row or button fill (#fce6e6 light / #43292a dark).
+    pub fn destructive_soft() -> Hsla { pick(0xfce6e6, 0x43292a) }
+    /// A destructive button under the pointer.
+    pub fn destructive_hover() -> Hsla { alpha(destructive(), if dark() { 0.28 } else { 0.18 }) }
+    /// Warning (#a66a00 light / #f2b33d dark).
+    pub fn warning() -> Hsla { pick(0xa66a00, 0xf2b33d) }
+    /// Text on `warning_soft` (#734500 light / #f5c266 dark).
+    pub fn warning_foreground() -> Hsla { pick(0x734500, 0xf5c266) }
+    /// A notice that needs attention (#fbeac8 light / #40351f dark).
+    pub fn warning_soft() -> Hsla { pick(0xfbeac8, 0x40351f) }
+    /// Subtle warm-stone hairline (#e3e3e2 light / #3e3e3a dark).
+    pub fn border() -> Hsla { pick(N200, 0x3e3e3a) }
+    /// Input border (#e0e0df light / #4a4945 dark).
+    pub fn input() -> Hsla { pick(0xe0e0df, N600) }
+    /// Keyboard focus and active ring (#c6613f light / #d97757 dark).
+    pub fn ring() -> Hsla { pick(0xc6613f, 0xd97757) }
 
-    /// A field's fill: `input/30` in the dark; in the light shadcn's is transparent over a white
-    /// ground, drawn here as that white (GPUI paints a shadow under the box as well as round it,
-    /// so a transparent field with shadow-xs would show it through).
-    pub fn field() -> Hsla { if dark() { alpha(input(), 0.30) } else { hex(N0) } }
-    /// A field under the pointer: `input/50` in the dark, nothing otherwise.
-    pub fn field_hover() -> Hsla { if dark() { alpha(input(), 0.50) } else { field() } }
+    /// A field's fill (#ffffff light / #323230 dark `surface`).
+    pub fn field() -> Hsla { pick(N0, 0x323230) }
+    /// A field under the pointer (#ffffff light / #363633 dark `toolbarControl`).
+    pub fn field_hover() -> Hsla { pick(N0, 0x363633) }
     /// `muted/50`: a table row under the pointer.
     pub fn muted_half() -> Hsla { alpha(muted(), 0.5) }
-    /// `primary/80`: the primary button under the pointer.
-    pub fn primary_hover() -> Hsla { alpha(primary(), 0.8) }
+    /// Primary button under the pointer (#c6613f).
+    pub fn primary_hover() -> Hsla { pick(0xc6613f, 0xc6613f) }
     /// The secondary button under the pointer: `secondary` mixed 5% toward `foreground`.
     pub fn secondary_hover() -> Hsla { let mut h = secondary(); h.l = h.l * 0.95 + foreground().l * 0.05; h }
-    /// `ring/50`: the focus halo round a field with the keyboard in it.
-    pub fn focus_ring() -> Hsla { alpha(ring(), 0.5) }
-    /// An off switch's track: `input`, `input/80` in the dark.
-    pub fn switch_off() -> Hsla { if dark() { alpha(input(), 0.8) } else { input() } }
+    /// `ring/35`: the focus halo round a field with the keyboard in it.
+    pub fn focus_ring() -> Hsla { alpha(ring(), 0.35) }
+    /// An off switch's track.
+    pub fn switch_off() -> Hsla { input() }
     /// A disabled control's text.
     pub fn disabled() -> Hsla { alpha(muted_foreground(), 0.5) }
-    /// shadcn's overlay under a dialog: `black/10`.
+    /// Overlay under a dialog: `black/10`.
     pub fn overlay() -> Hsla { crate::theme::rgbaf(0, 0, 0, 0.1) }
 }
 
