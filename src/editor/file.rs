@@ -157,6 +157,7 @@ fn clock(t: f64) -> String {
 
 /// The file behind an attachment (cloud tokens have none).
 pub fn local_path(f: &FileBlock) -> Option<PathBuf> {
+    if crate::research_mode() { return None }
     (f.src_kind != "token").then(|| image_path(&f.src)).flatten()
 }
 
@@ -678,6 +679,7 @@ impl Editor {
     /// 打开: a file PawMD edits (`local_files::opens_here`) in a window of
     /// its own, where it is; any other as `preview_file`.
     pub(super) fn open_file(&mut self, p: Option<&Path>, cx: &mut Context<Self>) {
+        if crate::research_mode() { return }
         match p.filter(|p| p.fs_is_file()) {
             Some(p) if crate::local_files::opens_here(p) => cx.emit(super::view::EditorEvent::OpenFile(p.to_path_buf())),
             _ => self.preview_file(p, cx),

@@ -677,6 +677,7 @@ impl ImageUi {
     }
 
     fn resolve(&self, src: &str) -> Src {
+        if crate::research_mode() { return Src::Blocked }
         if src.starts_with("http://") || src.starts_with("https://") {
             if self.remote.borrow().get(src) == Some(&Remote::Failed) {
                 return Src::Failed;
@@ -1222,6 +1223,7 @@ impl Editor {
     }
 
     fn retry_image(&mut self, src: &str, cx: &mut Context<Self>) {
+        if crate::research_mode() { return }
         if self.img.retried.get(src).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;
         }
@@ -2327,6 +2329,7 @@ impl Editor {
 
     /// Files dropped or pasted, at `target`: pictures become image blocks, anything else an attachment after them.
     pub(super) fn insert_files(&mut self, paths: &[PathBuf], target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::research_mode() { return }
         let (pics, others): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
             FORMATS.contains(&ext.as_str())
@@ -2365,6 +2368,7 @@ impl Editor {
 
     /// Fetches queued remote images into the cache (`curl`, off the main thread).
     pub(super) fn start_downloads(&mut self, cx: &mut Context<Self>) {
+        if crate::research_mode() { return }
         let queued: Vec<String> = self.img.remote.borrow().iter().filter(|(_, s)| **s == Remote::Queued).map(|(u, _)| u.clone()).collect();
         for url in queued {
             self.img.remote.borrow_mut().insert(url.clone(), Remote::Pending);

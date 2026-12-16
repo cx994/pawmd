@@ -1280,6 +1280,7 @@ impl Editor {
     }
 
     fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::research_mode() { return }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2345,6 +2346,7 @@ impl Editor {
     }
 
     fn paste(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let plain = plain || crate::research_mode();
         if !self.guard(window, cx) {
             return;
         }

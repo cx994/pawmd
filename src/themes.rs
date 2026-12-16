@@ -492,6 +492,8 @@ pub fn themes() -> std::sync::RwLockReadGuard<'static, Vec<Theme>> { THEMES.read
 pub fn errors() -> Vec<String> { ERRORS.read().unwrap().clone() }
 /// The themes folder: the top-level folder in front's (W21), else this computer's.
 pub fn dir() -> PathBuf {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::research_mode() { return crate::research::settings_dir().join("themes") }
     let root = crate::store::Store::active_dir();
     if root.join(crate::store::INTERNAL).exists() { crate::store::Store::themes_dir_of(&root) } else { crate::store::Store::settings_dir().join("themes") }
 }

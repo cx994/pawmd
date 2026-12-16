@@ -31,6 +31,7 @@
 - **Desktop Sticky Notes** — Manage stickies in one `Sticky Notes/` folder and pin any note in your library to the desktop as an independent transparent floating card (draggable, resizable, foldable, interactive checkboxes). Unpinning removes the card without deleting the `.md` file; `Alt+Shift+S` toggles a compact screen-edge capsule.
 - **Timed Reminders & Quick Capture** — Press `Alt+Q` from any app to add a sticky note or a timed task (`18:30`, `tomorrow 09:00`). Checkboxes across all notes aggregate into a single **Todos & Reminders** view with background tray residency and always-on-top alerts (Complete, Snooze, Jump to Note).
 - **CLI & MCP for AI Agents** — Ships with `paw` CLI and `paw mcp` so Claude Code, Codex, or scripts can read notes, query todos, and set reminders through the same local engine ([agent guide](skills/pawmd/SKILL.md)).
+- **Research workspace** — Open Settings → Agent → Open Research or run `pawmd --research` to review one case, trace evidence and keep case notes and tasks separate from the main library. The sidebar shortcut is off by default. [Setup guide in Chinese](docs/RESEARCH.md).
 
 <table>
   <tr>

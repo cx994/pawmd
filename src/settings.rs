@@ -126,6 +126,7 @@ pub struct Preferences {
     /// Older builds' 快速新建笔记 switch. Read once: off clears that shortcut's key instead
     /// (`shortcuts::init`), and it is written back on; a cleared key is off now.
     pub quick_hotkey: bool,
+    pub research_sidebar: bool,
     /// Look for a new version now and then (update.rs).
     pub auto_update: bool,
     /// 匿名使用统计: the `paw` command line tool's daily counts of which
@@ -341,7 +342,7 @@ fn system_lang() -> Lang {
 impl Default for Preferences {
     fn default() -> Self {
         let lang = system_lang();
-        Preferences { theme: String::new(), feishu: None, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, auto_remove_empty_lines: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
+        Preferences { theme: String::new(), feishu: None, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, research_sidebar: false, auto_update: true, usage_stats: None, appearance: String::new(), seen_version: String::new(), motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, browser: String::new(), opaque_window: false, hide_outline: false, outline_right: false, sidebar_closed: false, local_sidebar_closed: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), doc_size: String::new(), title_size: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, auto_remove_empty_lines: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, typewriter: false, paragraph_focus: false, vim: false, vim_ime: true, close_to_tray: default_true_on_windows(), reminder_strong: true, reminder_sound: true, reminder_nag_minutes: default_nag_minutes(), reminder_nag_max: default_nag_max(), reminder_dnd: false, reminder_dnd_start: String::new(), reminder_dnd_end: String::new(), sticky_opacity: default_sticky_opacity(), sticky_on_top: true, sticky_auto_open: false, sticky_mode: default_sticky_mode(), sticky_note_doc: String::new(), sticky_inbox_doc: String::new(), sticky_bounds: None, sticky_collapsed: false, sticky_dock: default_sticky_dock(), sticky_pinned: false, sticky_y: default_sticky_y(), quick_capture_mode: default_sticky_mode() }
     }
 }
 
@@ -373,6 +374,12 @@ pub(crate) fn show_lang(lang: Lang) {
 /// The preferences: this computer's (应用级), the document theme, font and
 /// 正文字号 the top-level folder in front's own (W21: they go with its folder).
 pub fn load() {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if crate::research_mode() {
+        let p = std::fs::read(crate::research::settings_dir().join("preferences.json")).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        return apply(p)
+    }
     let mut p = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
     if let Some(root) = look_dir() {
         let look = crate::store::Store::look_at(&root);

@@ -110,7 +110,7 @@ pub(crate) fn not_opened() -> &'static str { crate::settings::tr("这种链接�
 /// clicking a link do nothing. False when it is not one that opens (`openable`):
 /// the caller says so (`not_opened`).
 pub(crate) fn open(cx: &mut App, url: &str) -> bool {
-    if !openable(url) { return false; }
+    if crate::research_mode() || !openable(url) { return false; }
     #[cfg(target_os = "macos")]
     {
         let app = crate::settings::prefs().browser;
