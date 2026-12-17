@@ -1,67 +1,76 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
-  <title id="title">PawMD 架构图 — 一份本地文档库，一套共享核心引擎，桌面与 Agent 协同</title>
-  <desc id="desc">架构图展示本地磁盘文件经由无 GPUI 依赖的 fdl_core 引擎，同时驱动 pawmd 桌面原生应用（编辑器、画板、贴边胶囊、Alt+Q 速记、托盘强提醒）以及 paw 命令行与 MCP Server。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="title desc">
+  <title id="title">PawMD 架构图 — 纯本地文档库、共享 Rust 核心引擎、原生桌面端与 CLI/MCP</title>
+  <desc id="desc">架构图展示本地明文笔记库与独立科研工作区经由无 GPUI 依赖的 fdl_core 引擎，同时驱动 pawmd 原生桌面端（编辑器、便签、分类胶囊、WebView2 交互图表、F5 放映与科研窗口）以及 paw 命令行与 MCP Server。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M1 1L9 5L1 9Z" fill="#8C6D55"/>
+      <path d="M1 1L9 5L1 9Z" fill="#898781"/>
     </marker>
     <marker id="arrowAccent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M1 1L9 5L1 9Z" fill="#D96B27"/>
+      <path d="M1 1L9 5L1 9Z" fill="#D97757"/>
     </marker>
   </defs>
 
-  <rect width="1200" height="380" rx="22" fill="#FFF7EB"/>
-  <rect x="1" y="1" width="1198" height="378" rx="21" fill="none" stroke="#E6D5BE" stroke-width="1.5"/>
+  <rect width="1200" height="400" rx="20" fill="#FCFCFB"/>
+  <rect x="1" y="1" width="1198" height="398" rx="19" fill="none" stroke="#E3E3E1" stroke-width="1.5"/>
 
-  <text x="48" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="750" fill="#3B2010">PawMD 工作机制</text>
-  <text x="266" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#7A5B44">纯本地文件 · 一套原子写入核心 · 桌面应用与 AI Agent 实时互通</text>
+  <text x="44" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="25" font-weight="700" fill="#131313">PawMD 工作机制</text>
+  <text x="262" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#6F6D68">纯本地文件夹 · 一套原子写入核心 · 桌面端与 AI Agent 实时互通</text>
 
-  <g transform="translate(48 82)">
-    <rect width="316" height="252" rx="16" fill="#FFFFFF" stroke="#E2D1BA" stroke-width="1.5"/>
-    <rect x="20" y="20" width="146" height="28" rx="14" fill="#F7EAD7"/>
-    <text x="93" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#6E472B">1 · 本地文件夹</text>
-    <text x="20" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, sans-serif" font-size="18" font-weight="700" fill="#3B2010">~/Documents/PawMD Notes</text>
+  <!-- Column 1: Local Disk -->
+  <g transform="translate(44 78)">
+    <rect width="322" height="282" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <rect x="20" y="18" width="148" height="28" rx="8" fill="#F3F2EF"/>
+    <text x="94" y="37" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700" fill="#52504C">1 · 本地文件夹</text>
+    <text x="20" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700" fill="#131313">~/Documents/PawMD Notes</text>
 
-    <rect x="20" y="98" width="276" height="34" rx="8" fill="#FFFBF4" stroke="#EBDDC8" stroke-width="1"/>
-    <text x="32" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#3B2010">.md/.xml 笔记与 便签/</text>
+    <rect x="20" y="92" width="282" height="36" rx="8" fill="#FCFCFB" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="30" y="115" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#1E1E1C">.md / .xml 笔记与 便签/</text>
 
-    <rect x="20" y="142" width="276" height="34" rx="8" fill="#FFFBF4" stroke="#EBDDC8" stroke-width="1"/>
-    <text x="32" y="165" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#3B2010">.excalidraw 独立画板</text>
+    <rect x="20" y="136" width="282" height="36" rx="8" fill="#FCFCFB" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="30" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#1E1E1C">.excalidraw 白板与 .sqlite 表</text>
 
-    <rect x="20" y="186" width="276" height="34" rx="8" fill="#FFFBF4" stroke="#EBDDC8" stroke-width="1"/>
-    <text x="32" y="209" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#3B2010">.sqlite 表与 .pawmd/ 历史</text>
+    <rect x="20" y="180" width="282" height="36" rx="8" fill="#FCFCFB" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="30" y="203" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#1E1E1C">.assets/*.html 本地交互报告</text>
+
+    <rect x="20" y="224" width="282" height="36" rx="8" fill="#ECF4EF" stroke="#BADBC6" stroke-width="1"/>
+    <text x="30" y="247" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#2D6249">--research 独立课题空间</text>
   </g>
 
-  <line x1="364" y1="208" x2="416" y2="208" stroke="#8C6D55" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <line x1="370" y1="219" x2="416" y2="219" stroke="#898781" stroke-width="2.2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
 
-  <g transform="translate(424 82)">
-    <rect width="318" height="252" rx="16" fill="#2A1910"/>
-    <rect x="20" y="20" width="150" height="28" rx="14" fill="#42281A"/>
-    <text x="95" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#F2A754">2 · 共享核心引擎</text>
-    <text x="20" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, sans-serif" font-size="22" font-weight="700" fill="#FFF7EB">fdl_core (Rust)</text>
+  <!-- Column 2: Core Engine -->
+  <g transform="translate(422 78)">
+    <rect width="326" height="282" rx="14" fill="#242422"/>
+    <rect x="20" y="18" width="154" height="28" rx="8" fill="#383734"/>
+    <text x="97" y="37" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700" fill="#E59A7D">2 · 共享核心引擎</text>
+    <text x="20" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#F3F2EE">fdl_core (Rust)</text>
 
-    <text x="20" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#F3E5D3">• 块树编辑与多步撤销引擎</text>
-    <text x="20" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#F3E5D3">• 跨文档待办与提醒索引</text>
-    <text x="20" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#F3E5D3">• 自然语言时间与推迟解析</text>
-    <text x="20" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#F3E5D3">• 写入冲突保护与版本快照</text>
+    <text x="20" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#E6E4DD">• 块树编辑与多步撤销引擎</text>
+    <text x="20" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#E6E4DD">• #标签子任务与提醒索引</text>
+    <text x="20" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#E6E4DD">• HTML 选区与演示分页解析</text>
+    <text x="20" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#E6E4DD">• 可移植 .pawmd.html 打包</text>
+    <text x="20" y="250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="19" fill="#E6E4DD">• 写入冲突保护与版本快照</text>
   </g>
 
-  <path d="M742 152H798" stroke="#D96B27" stroke-width="2.5" marker-end="url(#arrowAccent)"/>
-  <path d="M742 268H798" stroke="#8C6D55" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M748 154H800" stroke="#D97757" stroke-width="2.2" marker-end="url(#arrowAccent)"/>
+  <path d="M748 292H800" stroke="#898781" stroke-width="2.2" marker-end="url(#arrow)"/>
 
-  <g transform="translate(806 82)">
-    <rect width="346" height="122" rx="16" fill="#FFFFFF" stroke="#3B2010" stroke-width="1.8"/>
-    <circle cx="26" cy="34" r="6" fill="#D96B27"/>
-    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#3B2010">pawmd（GPUI 原生桌面）</text>
-    <text x="22" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#6B5343">Markdown 编辑器 · 桌面悬浮便签</text>
-    <text x="22" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#6B5343">贴边胶囊 · Alt+Q 速记 · 定时强提醒</text>
+  <!-- Column 3 Top: Desktop App -->
+  <g transform="translate(806 78)">
+    <rect width="350" height="148" rx="14" fill="#FFFFFF" stroke="#131313" stroke-width="1.6"/>
+    <circle cx="26" cy="34" r="6" fill="#D97757"/>
+    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#131313">pawmd（GPUI 原生桌面）</text>
+    <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">Markdown · LaTeX · 白板 · 数据表</text>
+    <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">桌面便签 · 分类胶囊 · Alt+Q 速记</text>
+    <text x="22" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">WebView2 图表 · F5 放映 · 科研窗口</text>
   </g>
 
-  <g transform="translate(806 216)">
-    <rect width="346" height="118" rx="16" fill="#FFFFFF" stroke="#E2D1BA" stroke-width="1.5"/>
-    <circle cx="26" cy="34" r="6" fill="#8C6D55"/>
-    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#3B2010">paw（CLI + MCP Server）</text>
-    <text x="22" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#6B5343">paw todos · remind · read</text>
-    <text x="22" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#B45309">paw mcp（直连 Claude / Codex）</text>
+  <!-- Column 3 Bottom: CLI & MCP -->
+  <g transform="translate(806 238)">
+    <rect width="350" height="122" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <circle cx="26" cy="34" r="6" fill="#898781"/>
+    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#131313">paw（CLI + MCP Server）</text>
+    <text x="22" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#52504C">paw todos --tree · read · table</text>
+    <text x="22" y="102" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="17" fill="#B55233">paw mcp（直连 Claude / Codex）</text>
   </g>
 </svg>

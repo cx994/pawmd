@@ -1,67 +1,76 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-labelledby="title desc">
-  <title id="title">PawMD Architecture — One Local Library, One Core Engine, Two Native Surfaces</title>
-  <desc id="desc">Diagram showing plain files in PawMD Notes feeding the GPUI-free fdl_core engine, which powers both the native GPUI desktop app (including edge sticky capsule, Alt+Q capture, and tray alerts) and the paw CLI and MCP server.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="title desc">
+  <title id="title">PawMD Architecture — One Local Library, Shared Rust Core, Desktop App and CLI/MCP</title>
+  <desc id="desc">Diagram showing plain local files in PawMD Notes and isolated Research Workspaces feeding the GPUI-free fdl_core Rust engine, which powers both the native GPUI desktop app (Markdown, stickies, category capsules, WebView2 HTML embeds, F5 slides, and Research window) and the paw CLI and MCP server.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M1 1L9 5L1 9Z" fill="#8C6D55"/>
+      <path d="M1 1L9 5L1 9Z" fill="#898781"/>
     </marker>
     <marker id="arrowAccent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M1 1L9 5L1 9Z" fill="#D96B27"/>
+      <path d="M1 1L9 5L1 9Z" fill="#D97757"/>
     </marker>
   </defs>
 
-  <rect width="1200" height="380" rx="22" fill="#FFF7EB"/>
-  <rect x="1" y="1" width="1198" height="378" rx="21" fill="none" stroke="#E6D5BE" stroke-width="1.5"/>
+  <rect width="1200" height="400" rx="20" fill="#FCFCFB"/>
+  <rect x="1" y="1" width="1198" height="398" rx="19" fill="none" stroke="#E3E3E1" stroke-width="1.5"/>
 
-  <text x="48" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="750" fill="#3B2010">How PawMD Works</text>
-  <text x="278" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#7A5B44">One local folder · One atomic Rust engine · Desktop + AI Agents in sync</text>
+  <text x="44" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="25" font-weight="700" fill="#131313">How PawMD Works</text>
+  <text x="296" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6F6D68">Plain local folders · One atomic Rust engine · Desktop &amp; AI Agents in sync</text>
 
-  <g transform="translate(48 82)">
-    <rect width="316" height="252" rx="16" fill="#FFFFFF" stroke="#E2D1BA" stroke-width="1.5"/>
-    <rect x="20" y="20" width="160" height="28" rx="14" fill="#F7EAD7"/>
-    <text x="100" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#6E472B">1 · LOCAL DISK</text>
-    <text x="20" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#3B2010">~/Documents/PawMD Notes</text>
+  <!-- Column 1: Local Disk -->
+  <g transform="translate(44 78)">
+    <rect width="322" height="282" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <rect x="20" y="18" width="160" height="28" rx="8" fill="#F3F2EF"/>
+    <text x="100" y="37" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#52504C">1 · LOCAL DISK</text>
+    <text x="20" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700" fill="#131313">~/Documents/PawMD Notes</text>
 
-    <rect x="20" y="98" width="276" height="34" rx="8" fill="#FFFBF4" stroke="#EBDDC8" stroke-width="1"/>
-    <text x="32" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#3B2010">.md / .xml &amp; Stickies/</text>
+    <rect x="20" y="92" width="282" height="36" rx="8" fill="#FCFCFB" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="32" y="116" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#1E1E1C">.md / .xml &amp; Stickies/</text>
 
-    <rect x="20" y="142" width="276" height="34" rx="8" fill="#FFFBF4" stroke="#EBDDC8" stroke-width="1"/>
-    <text x="32" y="165" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#3B2010">.excalidraw Whiteboards</text>
+    <rect x="20" y="136" width="282" height="36" rx="8" fill="#FCFCFB" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="32" y="160" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#1E1E1C">.excalidraw &amp; .sqlite</text>
 
-    <rect x="20" y="186" width="276" height="34" rx="8" fill="#FFFBF4" stroke="#EBDDC8" stroke-width="1"/>
-    <text x="32" y="209" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#3B2010">.sqlite &amp; .pawmd/ History</text>
+    <rect x="20" y="180" width="282" height="36" rx="8" fill="#FCFCFB" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="32" y="204" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#1E1E1C">.assets/files/*.html</text>
+
+    <rect x="20" y="224" width="282" height="36" rx="8" fill="#ECF4EF" stroke="#BADBC6" stroke-width="1"/>
+    <text x="32" y="248" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#2D6249">--research isolated desk</text>
   </g>
 
-  <line x1="364" y1="208" x2="416" y2="208" stroke="#8C6D55" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <line x1="370" y1="219" x2="416" y2="219" stroke="#898781" stroke-width="2.2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
 
-  <g transform="translate(424 82)">
-    <rect width="318" height="252" rx="16" fill="#2A1910"/>
-    <rect x="20" y="20" width="166" height="28" rx="14" fill="#42281A"/>
-    <text x="103" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F2A754">2 · SHARED CORE</text>
-    <text x="20" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#FFF7EB">fdl_core (Rust)</text>
+  <!-- Column 2: Core Engine -->
+  <g transform="translate(422 78)">
+    <rect width="326" height="282" rx="14" fill="#242422"/>
+    <rect x="20" y="18" width="166" height="28" rx="8" fill="#383734"/>
+    <text x="103" y="37" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#E59A7D">2 · SHARED CORE</text>
+    <text x="20" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#F3F2EE">fdl_core (Rust)</text>
 
-    <text x="20" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#F3E5D3">• Block tree &amp; undo engine</text>
-    <text x="20" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#F3E5D3">• Cross-doc task indexer</text>
-    <text x="20" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#F3E5D3">• Natural date &amp; snooze</text>
-    <text x="20" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#F3E5D3">• Write lock + snapshots</text>
+    <text x="20" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#E6E4DD">• Block tree &amp; undo engine</text>
+    <text x="20" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#E6E4DD">• #tag subtasks &amp; reminders</text>
+    <text x="20" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#E6E4DD">• HTML embeds &amp; slides</text>
+    <text x="20" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#E6E4DD">• Portable .pawmd.html I/O</text>
+    <text x="20" y="250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" fill="#E6E4DD">• Write lock + snapshots</text>
   </g>
 
-  <path d="M742 152H798" stroke="#D96B27" stroke-width="2.5" marker-end="url(#arrowAccent)"/>
-  <path d="M742 268H798" stroke="#8C6D55" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M748 154H800" stroke="#D97757" stroke-width="2.2" marker-end="url(#arrowAccent)"/>
+  <path d="M748 292H800" stroke="#898781" stroke-width="2.2" marker-end="url(#arrow)"/>
 
-  <g transform="translate(806 82)">
-    <rect width="346" height="122" rx="16" fill="#FFFFFF" stroke="#3B2010" stroke-width="1.8"/>
-    <circle cx="26" cy="34" r="6" fill="#D96B27"/>
-    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#3B2010">pawmd (GPUI Desktop)</text>
-    <text x="22" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6B5343">Markdown · Floating Stickies · Board</text>
-    <text x="22" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6B5343">Edge Capsule · Alt+Q · Timed Alerts</text>
+  <!-- Column 3 Top: Desktop App -->
+  <g transform="translate(806 78)">
+    <rect width="350" height="148" rx="14" fill="#FFFFFF" stroke="#131313" stroke-width="1.6"/>
+    <circle cx="26" cy="34" r="6" fill="#D97757"/>
+    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#131313">pawmd (GPUI Desktop)</text>
+    <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#52504C">Markdown · LaTeX · Boards · Tables</text>
+    <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#52504C">Stickies · Category Capsules · Alt+Q</text>
+    <text x="22" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#52504C">WebView2 HTML · F5 Slides · Research</text>
   </g>
 
-  <g transform="translate(806 216)">
-    <rect width="346" height="118" rx="16" fill="#FFFFFF" stroke="#E2D1BA" stroke-width="1.5"/>
-    <circle cx="26" cy="34" r="6" fill="#8C6D55"/>
-    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#3B2010">paw (CLI + MCP Server)</text>
-    <text x="22" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#6B5343">paw todos · remind · read</text>
-    <text x="22" y="100" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#B45309">paw mcp (Claude / Codex)</text>
+  <!-- Column 3 Bottom: CLI & MCP -->
+  <g transform="translate(806 238)">
+    <rect width="350" height="122" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <circle cx="26" cy="34" r="6" fill="#898781"/>
+    <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#131313">paw (CLI + MCP Server)</text>
+    <text x="22" y="74" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#52504C">paw todos --tree · read · table</text>
+    <text x="22" y="102" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#B55233">paw mcp (Claude Code / Codex)</text>
   </g>
 </svg>

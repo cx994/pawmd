@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">PawMD Research Workflow — Quick Capture, Todos, Experiment Synthesis, and Lab Meeting Slides</title>
+  <desc id="desc">Four connected research stages sharing one plain-file local library: 01 Quick Capture with Alt+Q, floating stickies, and edge capsules; 02 Todos and Alerts with #tag categories, subtask trees, and tray reminders; 03 Experiment Synthesis with LaTeX, SQLite, local folder links, embedded HTML charts, and an isolated Research Workspace; 04 Lab Meeting Slides with /slide breaks, F5 presentation, and single-file .pawmd.html portable packages, all backed by local files and paw CLI/MCP.</desc>
+  <defs>
+    <marker id="arrowTerracotta" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1L9 5L1 9Z" fill="#D97757"/>
+    </marker>
+    <marker id="arrowStone" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1L9 5L1 9Z" fill="#898781"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="580" rx="20" fill="#FCFCFB"/>
+  <rect x="1" y="1" width="1198" height="578" rx="19" fill="none" stroke="#E3E3E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g id="header">
+    <text x="44" y="52" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="28" font-weight="700" fill="#131313">One Local Library, Full Research Loop</text>
+    <text x="44" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6F6D68">From paper jotting and lab todos to experiment synthesis and group-meeting slides</text>
+    <rect x="920" y="28" width="236" height="34" rx="17" fill="#FAEEE8" stroke="#ECC5B4" stroke-width="1.2"/>
+    <text x="1038" y="50" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" fill="#B55233">Rust + GPUI · Local-First</text>
+  </g>
+
+  <!-- Card 01: Quick Capture -->
+  <g id="stage-01" transform="translate(44 106)">
+    <rect width="536" height="168" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <rect x="20" y="20" width="40" height="28" rx="8" fill="#FAEEE8"/>
+    <text x="40" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#D97757">01</text>
+    <text x="72" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#131313">Quick Capture</text>
+    <rect x="328" y="19" width="188" height="28" rx="8" fill="#F3F2EF" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="422" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="600" fill="#52504C">Alt+Q · Alt+Shift+S</text>
+
+    <text x="20" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#1E1E1C">Jot paper ideas or commands from any app</text>
+    <text x="20" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6F6D68">Pin notes on desktop or fold into edge capsules</text>
+
+    <rect x="20" y="126" width="142" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="91" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Floating Stickies</text>
+    <rect x="172" y="126" width="134" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="239" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Edge Capsules</text>
+    <rect x="316" y="126" width="160" height="26" rx="7" fill="#FAEEE8"/>
+    <text x="396" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#B55233">Unpin keeps .md</text>
+  </g>
+
+  <!-- Arrow 01 -> 02 -->
+  <line x1="584" y1="190" x2="612" y2="190" stroke="#D97757" stroke-width="2.2" marker-end="url(#arrowTerracotta)"/>
+
+  <!-- Card 02: Todos & Alerts -->
+  <g id="stage-02" transform="translate(620 106)">
+    <rect width="536" height="168" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <rect x="20" y="20" width="40" height="28" rx="8" fill="#FAEEE8"/>
+    <text x="40" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#D97757">02</text>
+    <text x="72" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#131313">Todos &amp; Timed Alerts</text>
+    <rect x="378" y="19" width="138" height="28" rx="8" fill="#F3F2EF" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="447" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#52504C">#exp · #paper</text>
+
+    <text x="20" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#1E1E1C">Group tasks by #tag with nested subtasks</text>
+    <text x="20" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6F6D68">Tray residency with on-top snooze &amp; jump alerts</text>
+
+    <rect x="20" y="126" width="144" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="92" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Subtask Trees</text>
+    <rect x="174" y="126" width="166" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="257" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Category Capsules</text>
+    <rect x="350" y="126" width="148" height="26" rx="7" fill="#FAEEE8"/>
+    <text x="424" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#B55233">Cross-Doc View</text>
+  </g>
+
+  <!-- Stepped flow connector 02 -> 03 -->
+  <path d="M888 274 V290 H312 V302" fill="none" stroke="#898781" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrowStone)"/>
+
+  <!-- Card 03: Experiment Synthesis -->
+  <g id="stage-03" transform="translate(44 308)">
+    <rect width="536" height="168" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <rect x="20" y="20" width="40" height="28" rx="8" fill="#ECF4EF"/>
+    <text x="40" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#3A7A5C">03</text>
+    <text x="72" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#131313">Experiment Synthesis</text>
+    <rect x="366" y="19" width="150" height="28" rx="8" fill="#F3F2EF" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="441" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#52504C">/html · /folder</text>
+
+    <text x="20" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#1E1E1C">Link local run folders &amp; embed HTML charts</text>
+    <text x="20" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6F6D68">Combine LaTeX, SQLite tables, boards &amp; --research</text>
+
+    <rect x="20" y="126" width="166" height="26" rx="7" fill="#ECF4EF"/>
+    <text x="103" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#2D6249">Region-Picked HTML</text>
+    <rect x="196" y="126" width="148" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="270" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Local Folder Links</text>
+    <rect x="354" y="126" width="162" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="435" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Research Workspace</text>
+  </g>
+
+  <!-- Arrow 03 -> 04 -->
+  <line x1="584" y1="392" x2="612" y2="392" stroke="#D97757" stroke-width="2.2" marker-end="url(#arrowTerracotta)"/>
+
+  <!-- Card 04: Lab Meeting Slides -->
+  <g id="stage-04" transform="translate(620 308)">
+    <rect width="536" height="168" rx="14" fill="#FFFFFF" stroke="#E3E3E1" stroke-width="1.5"/>
+    <rect x="20" y="20" width="40" height="28" rx="8" fill="#E1EEFD"/>
+    <text x="40" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#256ABF">04</text>
+    <text x="72" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#131313">Lab Meeting Slides</text>
+    <rect x="394" y="19" width="122" height="28" rx="8" fill="#F3F2EF" stroke="#E3E3E1" stroke-width="1"/>
+    <text x="455" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#52504C">/slide · F5</text>
+
+    <text x="20" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" fill="#1E1E1C">Present notes fullscreen with live charts</text>
+    <text x="20" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#6F6D68">Export a single .pawmd.html file for meeting PCs</text>
+
+    <rect x="20" y="126" width="146" height="26" rx="7" fill="#E1EEFD"/>
+    <text x="93" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#1E5499">F5 / Shift+F5 Deck</text>
+    <rect x="176" y="126" width="142" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="247" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Interactive Plots</text>
+    <rect x="328" y="126" width="170" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="413" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" fill="#383835">Portable .pawmd.html</text>
+  </g>
+
+  <!-- Shared Substrate Bar -->
+  <g id="substrate" transform="translate(44 498)">
+    <rect width="1112" height="54" rx="12" fill="#242422"/>
+    <circle cx="28" cy="27" r="5" fill="#D97757"/>
+    <text x="46" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" fill="#D5D2CA"><tspan font-weight="600" fill="#F3F2EE">Plain local files (.md · .xml · .sqlite · .excalidraw)</tspan><tspan fill="#898781">  ·  </tspan><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#E59A7D">paw CLI &amp; paw mcp</tspan><tspan>  for Claude Code, Codex &amp; lab scripts</tspan></text>
+  </g>
+</svg>
