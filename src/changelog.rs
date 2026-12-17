@@ -16,6 +16,12 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.11", &[
+        ("新增科研工作区（设置 → Agent → 打开科研，或运行 pawmd --research）：在独立窗口按课题核对判断依据、修订历史与本地任务回执，并支持开启隔离的课题 Markdown 笔记与待办空间", "Added the standalone Research Workspace (Settings → Agent → Open Research or `pawmd --research`) to review case judgements, revision history, and local task receipts with an isolated case Markdown desk."),
+        ("待办升级为分类与子任务树体系：支持块级 #标签 分类、多层级子任务树，以及按分类独立贴出的桌面卡片与贴边胶囊（「全部 / 今日」一键切换）", "Upgraded todos with block-level #tag categories, hierarchical subtask trees, and independent category desktop cards and edge capsules with an All / Today quick switcher."),
+        ("支持文档快捷插入本地文件夹链接：可通过 /folder、Ctrl+K、拖放或粘贴插入本地目录路径，悬停预览路径并一键在系统文件管理器中打开", "Added local folder links via /folder, Ctrl+K, drag-and-drop, or paste with hover path preview and one-click open in the system file manager."),
+        ("默认配色切换为 Claude Soft 柔和暖灰主题，同时完善自定义主题删除/恢复以及跨平台等宽字体回退", "Switched the default palette to the warm-stone Claude Soft theme, and refined custom theme delete/restore and cross-platform monospace font fallbacks."),
+    ]),
     ("0.2.10", &[
         ("自动检测 Windows Edge WebView2 运行时：缺少组件时在文档、选区工具与全屏演示中明确提示并提供安装入口与「重新检测」，未安装时仍可查看与放映已保存的静态预览", "Automatically detects Microsoft Edge WebView2 Runtime on Windows, showing an install link and Check again action when missing while still displaying and presenting saved static snapshots."),
         ("新增可移植文档包（.pawmd.html）：通过「下载 → 可移植文档包」将笔记正文、库内图片、完整 HTML 附件与静态预览打包为单文件，双击可用浏览器离线查看，在 PawMD 中打开即可导入为可编辑副本", "Added Portable Note (.pawmd.html) via Download → Portable Note, bundling the note, library images, complete HTML attachments, and static snapshots into one file that opens offline in any browser or imports as an editable copy in PawMD."),
