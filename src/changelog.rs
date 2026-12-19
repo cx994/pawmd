@@ -16,6 +16,11 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.12", &[
+        ("新增引用本地图片（/引用图片 或右键「插入 → 引用图片」）：以 file:// 原地引用磁盘原图而不复制到库内，支持批量多选；选中图片工具栏支持一键打开原图、定位原图目录、刷新更新后的原图预览，以及一键转为库内副本", "Added linked local images (/ref-image or right-click Insert → Linked image) referencing original files on disk via file:// without duplicating them into .assets/; the image toolbar now offers Open Original, Reveal in Folder, Reload Original, and Copy into Library."),
+        ("HTML 嵌入升级多区域展示与自由缩放画框：卡片新增「+ 添加区域」，选区弹窗支持「+ 加入列表」一次挑选同一 HTML 中的多个区域（支持纵向逐块或并排双列）；拖曳卡片右边缘、底边或右下角可自由调整宽/高（双击重置）", "Upgraded HTML embeds with multi-region batch picking (+ Region on cards, + Add to List queue with Stack or 2-Column layout) and free width/height/corner resizing with double-click reset."),
+        ("从正式版移除测试性的独立科研模式入口与窗口，保持主界面与设置精简", "Removed the experimental standalone Research Mode entry and window from release builds to keep the workspace focused."),
+    ]),
     ("0.2.11", &[
         ("新增科研工作区（设置 → Agent → 打开科研，或运行 pawmd --research）：在独立窗口按课题核对判断依据、修订历史与本地任务回执，并支持开启隔离的课题 Markdown 笔记与待办空间", "Added the standalone Research Workspace (Settings → Agent → Open Research or `pawmd --research`) to review case judgements, revision history, and local task receipts with an isolated case Markdown desk."),
         ("待办升级为分类与子任务树体系：支持块级 #标签 分类、多层级子任务树，以及按分类独立贴出的桌面卡片与贴边胶囊（「全部 / 今日」一键切换）", "Upgraded todos with block-level #tag categories, hierarchical subtask trees, and independent category desktop cards and edge capsules with an All / Today quick switcher."),
