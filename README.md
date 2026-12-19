@@ -46,9 +46,8 @@
 
 ### 3. Experiment Synthesis & Evidence Tracking
 - **Scientific writing on plain files** — Edit `.md` files in place or rich `.xml` documents with LaTeX math, tables, syntax-highlighted code, Mermaid diagrams, `[[backlinks]]`, local `.sqlite` data tables, and built-in `.excalidraw` whiteboards. Ships with the warm-stone **Claude Soft** default theme, Focus / Vim modes, custom CSS, and imports from Obsidian, Logseq, SiYuan, Typora, and iA Writer.
-- **One-click local folder links (`/folder` / `Ctrl+K`)** — Paste, drag, or insert local paths to experiment output directories, datasets, or checkpoints; hover to inspect the path and open it directly in your system file manager.
-- **Interactive HTML report embeds (`/html`)** — Attach self-contained local HTML reports (e.g. Plotly or benchmark outputs) and pick a single chart or table (`#fig-1c`) to display inline. Blocks render as lightweight cached previews by default and activate sandboxed in-place WebView2 interaction on click on Windows (scripts are stripped by default and opt-in per file SHA-256). See [HTML Embed & Slides Guide](docs/HTML_EMBED_AND_SLIDES.md).
-- **Isolated Research Workspace (`pawmd --research`)** — Open **Settings → Agent → Open Research** (sidebar shortcut off by default) to review case judgements, trace evidence revisions, inspect local task receipts, and keep case annotations and retrospectives separate from your main library ([setup guide](docs/RESEARCH.md)).
+- **One-click local folder & linked original image paths (`/folder`, `/ref-image`)** — Insert local experiment folders (`/folder` / `Ctrl+K`) or link original result figures (`/ref-image` or right-click **Insert → Linked image**) without duplicating files into `.assets/`. Preview full-resolution figures inline, open the original file, reveal its folder in Explorer/Finder, or reload updated figures in one click.
+- **Multi-region interactive HTML embeds & free box resize (`/html`)** — Attach self-contained local HTML reports (e.g. Plotly or benchmark outputs) and pick one or multiple distinct charts/tables (`#fig-1c`) in a single pass (stacked or 2-column side-by-side, or via `+ Region` on any existing card). Drag the right edge, bottom bar, or bottom-right corner to adjust both frame width and height freely; click to activate sandboxed in-place WebView2 interaction on Windows (scripts stripped by default, opt-in per file SHA-256). See [HTML Embed & Slides Guide](docs/HTML_EMBED_AND_SLIDES.md).
 
 ### 4. Lab Meeting Slides & Portable Sharing
 - **Present straight from your note (`/slide` + `F5`)** — Insert dedicated slide breaks (`<!-- paw:slide -->`) in an experiment summary and press `F5` (from start) or `Shift+F5` (from current slide) for fullscreen presentation. Formulas, tables, figures, and interactive HTML charts stay live inside the deck — no copy-pasting into PowerPoint.
@@ -104,7 +103,6 @@ paw mcp   # stdio MCP server for Claude Code / Codex
 </table>
 
 - Embedded HTML & fullscreen slides: [docs/HTML_EMBED_AND_SLIDES.md](docs/HTML_EMBED_AND_SLIDES.md)
-- Isolated Research Workspace: [docs/RESEARCH.md](docs/RESEARCH.md)
 - Architecture & storage format: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/FORMAT.md](docs/FORMAT.md)
 - Performance (1M-char doc at 120 Hz): [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - Themes & custom CSS: [docs/THEMES.md](docs/THEMES.md)

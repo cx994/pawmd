@@ -3,12 +3,12 @@
 //! source / reuse existing report), visual region picker (click & adjust to
 //! parent), script authorization confirmation, and `BlockKind::SlideBreak` UI.
 
-use super::core::{Pos, Selection};
+use super::core::{DropPlace, Pos, Selection};
 use super::render::{Env, R};
 use super::view::{Editor, EditorEvent};
 use crate::design::{Badge, Button, ButtonSize, Dialog, Field, color, scrim};
 use crate::editor_theme::{self as theme, Theme};
-use crate::editor_ui::icon;
+use crate::editor_ui::{ToastKind, icon};
 use crate::html_webview::{self, InteractiveView, PickerNode, PickerView};
 use crate::input::{TextField, TextFieldEvent};
 use crate::model::{Align, Block, BlockId, BlockKind, HtmlEmbed, RichText};
@@ -69,15 +69,48 @@ pub(super) struct InsertHtmlModal {
     _subs: Vec<Subscription>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickerMode {
+    /// Update an existing HTML block's region (and append extra queued regions after it).
+    Replace(BlockId),
+    /// Keep the source block and append 1 or more newly picked regions right after it.
+    AppendAfter(BlockId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PickedRegion {
+    pub selector: String,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HtmlResizeDrag {
+    pub block_id: BlockId,
+    pub axis_x: bool,
+    pub axis_y: bool,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub start_w: f32,
+    pub start_h: f32,
+    pub max_w: f32,
+    pub mul_x: f32,
+    pub current_w: f32,
+    pub current_h: f32,
+}
+
 pub(super) struct RegionPickerModal {
     pub epoch: u64,
     pub block_id: BlockId,
+    pub mode: PickerMode,
     pub path: PathBuf,
     pub selector_field: Entity<TextField>,
     pub label_field: Entity<TextField>,
     pub chain: Vec<PickerNode>,
     pub chain_idx: usize,
     pub candidates: Vec<HtmlCandidate>,
+    pub queued: Vec<PickedRegion>,
+    pub two_col: bool,
+    pub can_two_col: bool,
     pub view: Option<PickerView>,
     pub visual_requested: bool,
     pub box_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -103,8 +136,8 @@ pub(super) struct HtmlEmbedUi {
     pub(super) active: Option<ActiveInteractive>,
     pub(super) boxes: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
     pub(super) viewport: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    /// Bottom height resize drag: `(block_id, start_y, start_h, current_h)`.
-    pub(super) resize: Option<(BlockId, f32, f32, f32)>,
+    /// Active width/height/corner resize drag on an HTML embed frame.
+    pub(super) resize: Option<HtmlResizeDrag>,
     pub(super) insert_modal: Option<InsertHtmlModal>,
     pub(super) picker_modal: Option<RegionPickerModal>,
     pub(super) script_confirm: Option<ScriptConfirmModal>,
@@ -238,12 +271,21 @@ impl R<'_> {
     pub(super) fn html_embed(&self, b: &Block, h: &HtmlEmbed, env: Env, cx: &mut Context<Editor>) -> AnyElement {
         let ed = self.ed;
         let id = b.id;
-        let width = if env.width > 0. { env.width } else { ed.content_width() };
-        let dragging_h = ed.html_embed.resize.filter(|r| r.0 == id).map(|r| r.3);
-        let frame_h = dragging_h
+        let container_w = if env.width > 0. { env.width } else { ed.content_width() };
+        let max_w = container_w.max(HtmlEmbed::MIN_WIDTH);
+        let drag = ed.html_embed.resize.filter(|r| r.block_id == id);
+        let frame_w = drag
+            .map(|r| r.current_w)
+            .or(h.width)
+            .unwrap_or(container_w)
+            .clamp(HtmlEmbed::MIN_WIDTH, max_w);
+        let frame_h = drag
+            .map(|r| r.current_h)
             .or(h.height)
             .unwrap_or(HtmlEmbed::DEFAULT_HEIGHT)
             .clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT);
+        let width = frame_w;
+        let mul_x = if b.align == Align::Center { 2. } else { 1. };
         let is_active = !self.ghost && ed.html_embed.active.as_ref().is_some_and(|a| a.block_id == id);
         let selected = self.selected.contains(&id)
             || (!self.ghost && !ed.core.in_block_mode() && ed.core.sel.is_collapsed() && ed.core.sel.head.block == id);
@@ -377,6 +419,7 @@ impl R<'_> {
                             .child(header_title),
                     )
                     .when(show_sel_badge, |d| d.child(Badge::outline(sel_badge_text)))
+                    .when(drag.is_some(), |d| d.child(Badge::primary(format!("{:.0} × {:.0}", frame_w, frame_h))))
                     .when(has_scripts, |d| {
                         let label = if scripts_allowed {
                             crate::settings::tr("受限脚本已授权", "Restricted scripts on")
@@ -427,7 +470,15 @@ impl R<'_> {
                                     .sized(ButtonSize::Xs)
                                     .label(crate::settings::tr("选区", "Region"))
                                     .on_click(cx.listener(move |e, _, window, cx| {
-                                        e.open_html_region_picker(id, window, cx);
+                                        e.open_html_region_picker(id, PickerMode::Replace(id), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::ghost(("html-add-region", id.0))
+                                    .sized(ButtonSize::Xs)
+                                    .label(crate::settings::tr("+ 添加区域", "+ Region"))
+                                    .on_click(cx.listener(move |e, _, window, cx| {
+                                        e.open_html_region_picker(id, PickerMode::AppendAfter(id), window, cx);
                                     })),
                             )
                         })
@@ -566,34 +617,135 @@ impl R<'_> {
             }
         };
 
-        let resize_bar = (!self.ghost).then(|| {
+        let right_resize_edge = (!self.ghost).then(|| {
             div()
-                .id(("html-resize", id.0))
-                .w_full()
-                .h(px(8.))
+                .id(("html-resize-w", id.0))
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(7.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor(CursorStyle::ResizeUpDown)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|s| s.bg(theme::ca(crate::theme::craft::N1000, 0.06)))
+                .child(div().w(px(2.5)).h(px(28.)).rounded_full().bg(color::border()))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if ev.click_count >= 2 {
+                        e.set_html_embed_size(id, Some(None), None, window, cx);
+                        return;
+                    }
+                    if e.html_embed.active.is_some() {
+                        e.deactivate_html_embed(window, cx);
+                    }
+                    e.html_embed.resize = Some(HtmlResizeDrag {
+                        block_id: id,
+                        axis_x: true,
+                        axis_y: false,
+                        start_x: f32::from(ev.position.x),
+                        start_y: f32::from(ev.position.y),
+                        start_w: frame_w,
+                        start_h: frame_h,
+                        max_w,
+                        mul_x,
+                        current_w: frame_w,
+                        current_h: frame_h,
+                    });
+                    cx.notify();
+                }))
+        });
+
+        let resize_bar = (!self.ghost).then(|| {
+            div()
+                .w_full()
+                .h(px(10.))
+                .flex()
+                .items_center()
                 .border_t_1()
                 .border_color(color::border())
                 .bg(color::muted())
-                .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(color::border()))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if ev.click_count >= 2 {
-                        e.set_html_embed_height(id, None, window, cx);
-                        return;
-                    }
-                    e.html_embed.resize = Some((id, f32::from(ev.position.y), frame_h, frame_h));
-                    cx.notify();
-                }))
+                .child(
+                    div()
+                        .id(("html-resize", id.0))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(color::border()))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if ev.click_count >= 2 {
+                                e.set_html_embed_size(id, None, Some(None), window, cx);
+                                return;
+                            }
+                            if e.html_embed.active.is_some() {
+                                e.deactivate_html_embed(window, cx);
+                            }
+                            e.html_embed.resize = Some(HtmlResizeDrag {
+                                block_id: id,
+                                axis_x: false,
+                                axis_y: true,
+                                start_x: f32::from(ev.position.x),
+                                start_y: f32::from(ev.position.y),
+                                start_w: frame_w,
+                                start_h: frame_h,
+                                max_w,
+                                mul_x,
+                                current_w: frame_w,
+                                current_h: frame_h,
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("html-resize-corner", id.0))
+                        .w(px(16.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        .hover(|s| s.bg(theme::ca(crate::theme::craft::N1000, 0.08)))
+                        .child(div().size(px(5.)).rounded(px(1.5)).bg(Theme::primary()))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if ev.click_count >= 2 {
+                                e.set_html_embed_size(id, Some(None), Some(None), window, cx);
+                                return;
+                            }
+                            if e.html_embed.active.is_some() {
+                                e.deactivate_html_embed(window, cx);
+                            }
+                            e.html_embed.resize = Some(HtmlResizeDrag {
+                                block_id: id,
+                                axis_x: true,
+                                axis_y: true,
+                                start_x: f32::from(ev.position.x),
+                                start_y: f32::from(ev.position.y),
+                                start_w: frame_w,
+                                start_h: frame_h,
+                                max_w,
+                                mul_x,
+                                current_w: frame_w,
+                                current_h: frame_h,
+                            });
+                            cx.notify();
+                        })),
+                )
         });
 
         let card = div()
             .id(("html-embed-card", id.0))
             .relative()
-            .w_full()
+            .w(px(frame_w))
             .rounded(px(crate::design::R))
             .border_1()
             .border_color(border)
@@ -610,10 +762,11 @@ impl R<'_> {
                     .h(px(frame_h))
                     .overflow_hidden()
                     .child(body)
-                    .children(content_recorder),
+                    .children(content_recorder)
+                    .children(right_resize_edge),
             )
             .children(resize_bar)
-            .when(dragging_h.is_some(), |d| {
+            .when(drag.is_some(), |d| {
                 let (a, b) = (cx.weak_entity(), cx.weak_entity());
                 d.child(
                     canvas(
@@ -621,12 +774,12 @@ impl R<'_> {
                         move |_, _, window, _| {
                             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    let _ = a.update(cx, |e, cx| e.drag_html_embed_height(f32::from(ev.position.y), cx));
+                                    let _ = a.update(cx, |e, cx| e.drag_html_embed_resize(f32::from(ev.position.x), f32::from(ev.position.y), cx));
                                 }
                             });
                             window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    let _ = b.update(cx, |e, cx| e.end_html_embed_height(window, cx));
+                                    let _ = b.update(cx, |e, cx| e.end_html_embed_resize(window, cx));
                                 }
                             });
                         },
@@ -946,24 +1099,49 @@ impl Editor {
         }
     }
 
-    fn drag_html_embed_height(&mut self, y: f32, cx: &mut Context<Self>) {
+    fn drag_html_embed_resize(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         let Some(r) = self.html_embed.resize.as_mut() else { return };
-        r.3 = (r.2 + (y - r.1)).clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT);
+        if r.axis_x {
+            let max_w = r.max_w.max(HtmlEmbed::MIN_WIDTH);
+            r.current_w = (r.start_w + (x - r.start_x) * r.mul_x).clamp(HtmlEmbed::MIN_WIDTH, max_w);
+        }
+        if r.axis_y {
+            r.current_h = (r.start_h + (y - r.start_y)).clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT);
+        }
         cx.notify();
     }
 
-    fn end_html_embed_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, _, h0, h)) = self.html_embed.resize.take() else { return };
-        if (h - h0).abs() < 2. {
+    fn end_html_embed_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.html_embed.resize.take() else { return };
+        let new_w = if r.axis_x && (r.current_w - r.start_w).abs() >= 2. {
+            // Snapping near the full column width clears explicit width back to auto-fill.
+            Some(if r.current_w >= r.max_w - 6. { None } else { Some(r.current_w.round()) })
+        } else {
+            None
+        };
+        let new_h = if r.axis_y && (r.current_h - r.start_h).abs() >= 2. {
+            Some(Some(r.current_h.round()))
+        } else {
+            None
+        };
+        if new_w.is_none() && new_h.is_none() {
             cx.notify();
             return;
         }
-        self.set_html_embed_height(id, Some(h.round()), window, cx);
+        self.set_html_embed_size(r.block_id, new_w, new_h, window, cx);
     }
 
-    fn set_html_embed_height(&mut self, id: BlockId, height: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_html_embed_size(
+        &mut self,
+        id: BlockId,
+        width: Option<Option<f32>>,
+        height: Option<Option<f32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(BlockKind::HtmlEmbed(mut h)) = self.core.kind_of(id).cloned() else { return };
-        h.height = height;
+        if let Some(w) = width { h.width = w; }
+        if let Some(ht) = height { h.height = ht; }
         if self.core.set_html_embed(id, h) {
             self.changed_preserving_viewport(window, cx);
         }
@@ -1079,7 +1257,7 @@ impl Editor {
         self.html_embed.insert_modal = None;
         self.changed(window, cx);
         if open_picker {
-            self.open_html_region_picker(nid, window, cx);
+            self.open_html_region_picker(nid, PickerMode::Replace(nid), window, cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -1140,7 +1318,7 @@ impl Editor {
 
     // ---- Visual Region Picker Modal ----
 
-    pub(super) fn open_html_region_picker(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_html_region_picker(&mut self, id: BlockId, mode: PickerMode, window: &mut Window, cx: &mut Context<Self>) {
         self.close_html_webviews(window, cx);
         let Some(BlockKind::HtmlEmbed(embed)) = self.core.kind_of(id).cloned() else { return };
         let Some(path) = resolve_embed_path(&embed.src) else {
@@ -1153,8 +1331,9 @@ impl Editor {
         };
         let raw = String::from_utf8_lossy(&info.bytes);
         let candidates = extract_candidates(&raw);
-        let init_sel = embed.selector.clone().unwrap_or_default();
-        let init_lbl = embed.label.clone().unwrap_or_default();
+        let is_append = matches!(mode, PickerMode::AppendAfter(_));
+        let init_sel = if is_append { String::new() } else { embed.selector.clone().unwrap_or_default() };
+        let init_lbl = if is_append { String::new() } else { embed.label.clone().unwrap_or_default() };
         let selector_field = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("CSS 选择器（留空 = 整页）", "CSS selector (empty = full page)"), cx);
             f.text = init_sel.clone();
@@ -1177,15 +1356,20 @@ impl Editor {
             .collect();
         let box_bounds = Rc::new(RefCell::new(None));
         let epoch = self.html_embed.epoch;
+        let can_two_col = !self.markdown && self.core.doc.blocks.iter().any(|b| b.id == id);
         self.html_embed.picker_modal = Some(RegionPickerModal {
             epoch,
             block_id: id,
+            mode,
             path: path.clone(),
             selector_field,
             label_field,
             chain: vec![],
             chain_idx: 0,
             candidates,
+            queued: vec![],
+            two_col: false,
+            can_two_col,
             view: None,
             visual_requested: html_webview::runtime().available(),
             box_bounds: box_bounds.clone(),
@@ -1196,7 +1380,7 @@ impl Editor {
 
         if html_webview::runtime().available() {
             let parent_hwnd = crate::printing::parent_of(window);
-            let initial_sel = embed.selector.clone();
+            let initial_sel = (!is_append).then(|| embed.selector.clone()).flatten();
             let bytes = info.bytes;
             cx.spawn_in(window, async move |this, cx| {
                 let res = PickerView::open(parent_hwnd, bytes, initial_sel, cx).await;
@@ -1228,6 +1412,39 @@ impl Editor {
             })
             .detach();
         }
+    }
+
+    fn queue_picker_region(&mut self, sel: String, lbl: Option<String>, cx: &mut Context<Self>) {
+        let sel = sel.trim().to_string();
+        let lbl = lbl.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if !sel.is_empty()
+            && let Some(path) = self.html_embed.picker_modal.as_ref().map(|p| p.path.clone())
+            && let Ok(info) = html_webview::inspect_cached(&path, None)
+        {
+            let raw = String::from_utf8_lossy(&info.bytes);
+            if let Err(err) = check_selector(&raw, Some(&sel)) {
+                if let Some(p) = self.html_embed.picker_modal.as_mut() {
+                    p.error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let Some(p) = self.html_embed.picker_modal.as_mut() else { return };
+        p.error = None;
+        if p.queued.iter().any(|r| r.selector == sel && r.label == lbl) {
+            cx.notify();
+            return;
+        }
+        p.queued.push(PickedRegion { selector: sel.clone(), label: lbl });
+        if let Some(v) = &p.view {
+            v.highlight_selector((!sel.is_empty()).then_some(sel.as_str()));
+        }
+        p.label_field.update(cx, |f, cx| {
+            f.text.clear();
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn apply_picker_chain(&mut self, chain: Vec<PickerNode>, cx: &mut Context<Self>) {
@@ -1281,39 +1498,145 @@ impl Editor {
     }
 
     fn commit_html_region_picker(&mut self, whole_page: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, sel, lbl)) = self.html_embed.picker_modal.as_ref().map(|p| {
+        let Some((id, mode, path, queued, two_col, cur_sel, cur_lbl)) = self.html_embed.picker_modal.as_ref().map(|p| {
             (
                 p.block_id,
-                if whole_page { String::new() } else { p.selector_field.read(cx).text.trim().to_string() },
+                p.mode,
+                p.path.clone(),
+                p.queued.clone(),
+                p.two_col && p.can_two_col,
+                p.selector_field.read(cx).text.trim().to_string(),
                 p.label_field.read(cx).text.trim().to_string(),
             )
         }) else {
             return;
         };
-        if !sel.is_empty()
-            && let Some(path) = self.html_embed.picker_modal.as_ref().map(|p| p.path.clone())
-            && let Ok(info) = html_webview::inspect_cached(&path, None)
-        {
+
+        let regions: Vec<PickedRegion> = if whole_page {
+            vec![PickedRegion { selector: String::new(), label: (!cur_lbl.is_empty()).then_some(cur_lbl) }]
+        } else if !queued.is_empty() {
+            queued
+        } else {
+            vec![PickedRegion { selector: cur_sel, label: (!cur_lbl.is_empty()).then_some(cur_lbl) }]
+        };
+
+        if let Ok(info) = html_webview::inspect_cached(&path, None) {
             let raw = String::from_utf8_lossy(&info.bytes);
-            if let Err(err) = check_selector(&raw, Some(&sel)) {
-                if let Some(p) = self.html_embed.picker_modal.as_mut() {
-                    p.error = Some(err.to_string());
+            for r in &regions {
+                if !r.selector.is_empty()
+                    && let Err(err) = check_selector(&raw, Some(&r.selector))
+                {
+                    if let Some(p) = self.html_embed.picker_modal.as_mut() {
+                        p.error = Some(err.to_string());
+                    }
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
-                return;
             }
         }
+
         self.close_html_region_picker(window, cx);
-        if let Some(BlockKind::HtmlEmbed(mut h)) = self.core.kind_of(id).cloned() {
-            h.selector = (!sel.is_empty()).then_some(sel);
-            h.label = (!lbl.is_empty()).then_some(lbl);
-            if self.core.set_html_embed(id, h) {
-                self.html_embed.invalidate_previews();
-                if self.html_embed.active.as_ref().is_some_and(|a| a.block_id == id) {
-                    self.deactivate_html_embed(window, cx);
-                }
-                self.changed_preserving_viewport(window, cx);
+        let Some(BlockKind::HtmlEmbed(base)) = self.core.kind_of(id).cloned() else {
+            cx.notify();
+            return;
+        };
+
+        let make_embed = |r: &PickedRegion, keep_size: bool| {
+            let mut h = HtmlEmbed::new(base.src.clone(), base.name.clone());
+            h.selector = (!r.selector.is_empty()).then(|| r.selector.clone());
+            h.label = r.label.clone();
+            if keep_size {
+                h.width = base.width;
+                h.height = base.height;
+            } else {
+                h.height = base.height;
             }
+            h
+        };
+
+        let pack_blocks = |items: &[PickedRegion], grid: bool| -> Vec<Block> {
+            if grid && items.len() >= 2 {
+                items
+                    .chunks(2)
+                    .map(|pair| {
+                        if pair.len() == 2 {
+                            let cols: Vec<Block> = pair
+                                .iter()
+                                .map(|r| {
+                                    Block::new(BlockKind::Column { ratio: 0.5 }, RichText::default())
+                                        .with_children(vec![Block::new(BlockKind::HtmlEmbed(make_embed(r, false)), RichText::default())])
+                                })
+                                .collect();
+                            Block::new(BlockKind::Grid, RichText::default()).with_children(cols)
+                        } else {
+                            Block::new(BlockKind::HtmlEmbed(make_embed(&pair[0], false)), RichText::default())
+                        }
+                    })
+                    .collect()
+            } else {
+                items
+                    .iter()
+                    .map(|r| Block::new(BlockKind::HtmlEmbed(make_embed(r, false)), RichText::default()))
+                    .collect()
+            }
+        };
+
+        let changed = match mode {
+            PickerMode::Replace(target_id) => {
+                if regions.len() == 1 {
+                    let h = make_embed(&regions[0], true);
+                    self.core.set_html_embed(target_id, h)
+                } else if two_col {
+                    let blocks = pack_blocks(&regions, true);
+                    let last = blocks.last().map(|b| b.id);
+                    self.core.begin_group();
+                    self.core.insert_blocks_at(blocks, target_id, DropPlace::After);
+                    self.core.delete_block(target_id);
+                    if let Some(lid) = last {
+                        self.core.ensure_paragraph_after(lid);
+                    }
+                    self.core.end_group();
+                    true
+                } else {
+                    let first = make_embed(&regions[0], true);
+                    let rest = pack_blocks(&regions[1..], false);
+                    let last = rest.last().map(|b| b.id);
+                    self.core.begin_group();
+                    self.core.set_html_embed(target_id, first);
+                    self.core.insert_blocks_at(rest, target_id, DropPlace::After);
+                    if let Some(lid) = last {
+                        self.core.ensure_paragraph_after(lid);
+                    }
+                    self.core.end_group();
+                    true
+                }
+            }
+            PickerMode::AppendAfter(target_id) => {
+                let blocks = pack_blocks(&regions, two_col);
+                let last = blocks.last().map(|b| b.id);
+                self.core.begin_group();
+                self.core.insert_blocks_at(blocks, target_id, DropPlace::After);
+                if let Some(lid) = last {
+                    self.core.ensure_paragraph_after(lid);
+                }
+                self.core.end_group();
+                true
+            }
+        };
+
+        if changed {
+            self.html_embed.invalidate_previews();
+            if self.html_embed.active.as_ref().is_some_and(|a| a.block_id == id) {
+                self.deactivate_html_embed(window, cx);
+            }
+            if regions.len() > 1 {
+                self.toast_kind(
+                    ToastKind::Success,
+                    &crate::localized_format!("已添加 {} 个 HTML 区域", "Inserted {} HTML regions", regions.len()),
+                    cx,
+                );
+            }
+            self.changed_preserving_viewport(window, cx);
         }
         cx.notify();
     }
@@ -1534,7 +1857,30 @@ impl Editor {
             let box_bounds = p.box_bounds.clone();
             let can_up = p.chain_idx + 1 < p.chain.len();
             let can_down = p.chain_idx > 0;
+            let is_append = matches!(p.mode, PickerMode::AppendAfter(_));
+            let queued_len = p.queued.len();
+            let two_col = p.two_col && p.can_two_col;
             let picked_summary = p.chain.get(p.chain_idx).map(|n| format!("{} ({:.0}×{:.0})", n.label, n.width, n.height));
+            let title = if is_append {
+                crate::settings::tr("从同一 HTML 添加更多区域", "Add More Regions from This HTML")
+            } else {
+                crate::settings::tr("可视化选择 HTML 区域", "Pick HTML Region")
+            };
+            let desc = crate::settings::tr(
+                "在下方页面直接点击图、表或容器（脚本已禁用），可点「+ 加入列表」一次挑选多个不同区域，也可在文档中拖曳右边缘/底边/右下角调整画框大小。",
+                "Click any chart, table, or container below (scripts disabled). Click + Add to List to pick multiple regions in one pass, and drag the card edges or corner to resize.",
+            );
+            let apply_label: SharedString = if queued_len > 0 {
+                if is_append {
+                    crate::localized_format!("插入 {} 个区域", "Insert {} Regions", queued_len).into()
+                } else {
+                    crate::localized_format!("应用并插入 {} 个区域", "Apply & Insert {} Regions", queued_len).into()
+                }
+            } else if is_append {
+                crate::settings::tr("插入此区域", "Insert Region").into()
+            } else {
+                crate::settings::tr("应用选区", "Apply Region").into()
+            };
             return Some(
                 scrim()
                     .on_key_down(cx.listener(|e, ev: &KeyDownEvent, window, cx| {
@@ -1546,12 +1892,9 @@ impl Editor {
                     }))
                     .child(
                         Dialog::new("html-region-picker")
-                            .w(px(920.))
-                            .title(crate::settings::tr("可视化选择 HTML 区域", "Pick HTML Region"))
-                            .description(crate::settings::tr(
-                                "在下方页面直接点击图、表或容器（脚本已禁用），可通过「扩大到父级」调整层级，或手动输入 CSS 选择器。",
-                                "Click any chart, table, or container below (scripts disabled), step up to parent containers, or enter a CSS selector.",
-                            ))
+                            .w(px(940.))
+                            .title(title)
+                            .description(desc)
                             .closable(cx.listener(|e, _, window, cx| e.close_html_region_picker(window, cx)))
                             .child(
                                 div()
@@ -1562,7 +1905,7 @@ impl Editor {
                                         div()
                                             .flex()
                                             .gap(px(10.))
-                                            .h(px(420.))
+                                            .h(px(if p.queued.is_empty() { 400. } else { 336. }))
                                             .child(
                                                 div()
                                                     .relative()
@@ -1600,7 +1943,7 @@ impl Editor {
                                                 row.child(
                                                     div()
                                                         .id("html-picker-cands")
-                                                        .w(px(230.))
+                                                        .w(px(250.))
                                                         .h_full()
                                                         .rounded(px(crate::design::R))
                                                         .border_1()
@@ -1610,27 +1953,49 @@ impl Editor {
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(4.))
-                                                        .child(div().px(px(4.)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(color::muted_foreground()).child(crate::settings::tr("快速候选区域", "Detected Regions")))
+                                                        .child(div().px(px(4.)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(color::muted_foreground()).child(crate::settings::tr("快速候选区域（点 + 直接加入）", "Detected Regions (+ to queue)")))
                                                         .children(p.candidates.iter().take(40).enumerate().map(|(i, c)| {
                                                             let sel = c.selector.clone();
+                                                            let sel_add = c.selector.clone();
                                                             let lbl = c.label.clone();
-                                                            Button::ghost(("html-cand", i))
-                                                                .sized(ButtonSize::Xs)
+                                                            let lbl_add = c.label.clone();
+                                                            let queued = p.queued.iter().any(|r| r.selector == c.selector);
+                                                            div()
                                                                 .w_full()
-                                                                .label(lbl)
-                                                                .on_click(cx.listener(move |e, _, _, cx| {
-                                                                    if let Some(pm) = e.html_embed.picker_modal.as_mut() {
-                                                                        pm.error = None;
-                                                                        pm.selector_field.update(cx, |f, cx| {
-                                                                            f.text = sel.clone();
-                                                                            cx.notify();
-                                                                        });
-                                                                        if let Some(v) = &pm.view {
-                                                                            v.highlight_selector(Some(&sel));
-                                                                        }
-                                                                    }
-                                                                    cx.notify();
-                                                                }))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div().flex_1().min_w_0().child(
+                                                                        Button::ghost(("html-cand", i))
+                                                                            .sized(ButtonSize::Xs)
+                                                                            .w_full()
+                                                                            .justify_start()
+                                                                            .selected(queued)
+                                                                            .label(lbl)
+                                                                            .on_click(cx.listener(move |e, _, _, cx| {
+                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() {
+                                                                                    pm.error = None;
+                                                                                    pm.selector_field.update(cx, |f, cx| {
+                                                                                        f.text = sel.clone();
+                                                                                        cx.notify();
+                                                                                    });
+                                                                                    if let Some(v) = &pm.view {
+                                                                                        v.highlight_selector(Some(&sel));
+                                                                                    }
+                                                                                }
+                                                                                cx.notify();
+                                                                            })),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    Button::ghost(("html-cand-add", i))
+                                                                        .sized(ButtonSize::Xs)
+                                                                        .label(if queued { "✓" } else { "+" })
+                                                                        .on_click(cx.listener(move |e, _, _, cx| {
+                                                                            e.queue_picker_region(sel_add.clone(), Some(lbl_add.clone()), cx);
+                                                                        })),
+                                                                )
                                                         })),
                                                 )
                                             }),
@@ -1664,7 +2029,7 @@ impl Editor {
                                             .items_center()
                                             .gap(px(8.))
                                             .child(div().flex_1().child(Field::new("html-pick-sel").child(p.selector_field.clone())))
-                                            .child(div().w(px(220.)).child(Field::new("html-pick-lbl").child(p.label_field.clone())))
+                                            .child(div().w(px(190.)).child(Field::new("html-pick-lbl").child(p.label_field.clone())))
                                             .child(
                                                 Button::outline("html-pick-preview-sel")
                                                     .sized(ButtonSize::Sm)
@@ -1677,8 +2042,145 @@ impl Editor {
                                                             }
                                                         }
                                                     })),
+                                            )
+                                            .child(
+                                                Button::outline("html-pick-queue-add")
+                                                    .sized(ButtonSize::Sm)
+                                                    .label(crate::settings::tr("+ 加入列表", "+ Add to List"))
+                                                    .on_click(cx.listener(|e, _, _, cx| {
+                                                        let Some((sel, lbl)) = e.html_embed.picker_modal.as_ref().map(|pm| {
+                                                            let typed_lbl = pm.label_field.read(cx).text.trim().to_string();
+                                                            let auto_lbl = if !typed_lbl.is_empty() {
+                                                                Some(typed_lbl)
+                                                            } else {
+                                                                pm.chain.get(pm.chain_idx).map(|n| n.label.clone())
+                                                            };
+                                                            (pm.selector_field.read(cx).text.clone(), auto_lbl)
+                                                        }) else { return };
+                                                        e.queue_picker_region(sel, lbl, cx);
+                                                    })),
                                             ),
                                     )
+                                    .when(!p.queued.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .rounded(px(crate::design::R))
+                                                .border_1()
+                                                .border_color(color::border())
+                                                .bg(color::muted())
+                                                .p(px(8.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(color::foreground())
+                                                                .child(crate::localized_format!("待展示区域队列（{}）", "Queued Regions ({})", queued_len)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .when(queued_len >= 2 && p.can_two_col, |r| {
+                                                                    r.child(
+                                                                        if !two_col { Button::primary("html-layout-stack") } else { Button::outline("html-layout-stack") }
+                                                                            .sized(ButtonSize::Xs)
+                                                                            .label(crate::settings::tr("纵向逐块", "Stack"))
+                                                                            .on_click(cx.listener(|e, _, _, cx| {
+                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.two_col = false; }
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        if two_col { Button::primary("html-layout-grid") } else { Button::outline("html-layout-grid") }
+                                                                            .sized(ButtonSize::Xs)
+                                                                            .label(crate::settings::tr("并排双列", "2 Columns"))
+                                                                            .on_click(cx.listener(|e, _, _, cx| {
+                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.two_col = true; }
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    Button::ghost("html-queue-clear")
+                                                                        .sized(ButtonSize::Xs)
+                                                                        .label(crate::settings::tr("清空", "Clear"))
+                                                                        .on_click(cx.listener(|e, _, _, cx| {
+                                                                            if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.queued.clear(); }
+                                                                            cx.notify();
+                                                                        })),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap(px(6.))
+                                                        .children(p.queued.iter().enumerate().map(|(idx, r)| {
+                                                            let chip_label = r
+                                                                .label
+                                                                .as_deref()
+                                                                .filter(|s| !s.is_empty())
+                                                                .map(str::to_string)
+                                                                .unwrap_or_else(|| {
+                                                                    if r.selector.is_empty() {
+                                                                        crate::settings::tr("整页", "Full page").to_string()
+                                                                    } else {
+                                                                        r.selector.clone()
+                                                                    }
+                                                                });
+                                                            let sel_hl = r.selector.clone();
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(2.))
+                                                                .rounded(px(6.))
+                                                                .border_1()
+                                                                .border_color(color::border())
+                                                                .bg(Theme::bg_body())
+                                                                .pl(px(6.))
+                                                                .pr(px(2.))
+                                                                .child(
+                                                                    Button::ghost(("html-q-hl", idx))
+                                                                        .sized(ButtonSize::Xs)
+                                                                        .label(format!("{}. {}", idx + 1, chip_label))
+                                                                        .on_click(cx.listener(move |e, _, _, cx| {
+                                                                            if let Some(pm) = &e.html_embed.picker_modal
+                                                                                && let Some(v) = &pm.view
+                                                                            {
+                                                                                v.highlight_selector((!sel_hl.is_empty()).then_some(sel_hl.as_str()));
+                                                                            }
+                                                                            cx.notify();
+                                                                        })),
+                                                                )
+                                                                .child(
+                                                                    Button::ghost(("html-q-rm", idx))
+                                                                        .sized(ButtonSize::Xs)
+                                                                        .label("×")
+                                                                        .on_click(cx.listener(move |e, _, _, cx| {
+                                                                            if let Some(pm) = e.html_embed.picker_modal.as_mut()
+                                                                                && idx < pm.queued.len()
+                                                                            {
+                                                                                pm.queued.remove(idx);
+                                                                            }
+                                                                            cx.notify();
+                                                                        })),
+                                                                )
+                                                        })),
+                                                ),
+                                        )
+                                    })
                                     .when_some(p.error.clone(), |col, err| {
                                         col.child(div().text_size(px(12.)).text_color(Theme::danger()).child(err))
                                     }),
@@ -1688,9 +2190,13 @@ impl Editor {
                                     .flex()
                                     .justify_between()
                                     .w_full()
-                                    .child(Button::outline("html-pick-whole").label(crate::settings::tr("改用整页", "Use Whole Page")).on_click(cx.listener(|e, _, window, cx| {
-                                        e.commit_html_region_picker(true, window, cx);
-                                    })))
+                                    .child(
+                                        Button::outline("html-pick-whole")
+                                            .label(if is_append { crate::settings::tr("插入整页", "Insert Whole Page") } else { crate::settings::tr("改用整页", "Use Whole Page") })
+                                            .on_click(cx.listener(|e, _, window, cx| {
+                                                e.commit_html_region_picker(true, window, cx);
+                                            })),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -1698,7 +2204,7 @@ impl Editor {
                                             .child(Button::outline("html-pick-cancel").label(crate::settings::tr("取消", "Cancel")).on_click(cx.listener(|e, _, window, cx| {
                                                 e.close_html_region_picker(window, cx);
                                             })))
-                                            .child(Button::primary("html-pick-apply").label(crate::settings::tr("应用选区", "Apply Region")).on_click(cx.listener(|e, _, window, cx| {
+                                            .child(Button::primary("html-pick-apply").label(apply_label).on_click(cx.listener(|e, _, window, cx| {
                                                 e.commit_html_region_picker(false, window, cx);
                                             }))),
                                     ),

@@ -118,20 +118,7 @@ pub(crate) fn page(cx: &mut Context<Workspace>) -> AnyElement {
         code("copy-mcp", "{\"command\": \"paw\", \"args\": [\"mcp\"]}".into(), cx).into_any_element(),
     ]);
     let card = |id: &'static str, part: AnyElement| crate::design::Card::new(id).w_full().overflow_hidden().child(part).into_any_element();
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    let research = Some(card("research", part(tr("科研", "Research"), None,
-        tr("在独立窗口连接一个课题，核对判断与依据。个人笔记和待办仅在该课题中可见。", "Connect a case in a separate window. Notes and tasks stay in that case."), vec![
-            div().flex().items_center().gap(px(10.))
-                .child(Button::outline("research-launch").label(tr("打开科研", "Open Research")).on_click(cx.listener(crate::research::launch)))
-                .child(div().flex_1())
-                .child(small(tr("在侧栏显示", "Show in sidebar")))
-                .child(crate::settings::switch("research-sidebar", crate::settings::prefs().research_sidebar)
-                    .on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.research_sidebar = !p.research_sidebar, cx)))).into_any_element()
-        ])));
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    let research: Option<AnyElement> = None;
     div().w_full().flex().flex_col().gap(px(geo().section_gap))
-        .children(research)
         .child(card("agents-skill", skill)).child(card("agents-ask", ask)).child(card("agents-cli", cli)).child(card("agents-mcp", mcp))
         .into_any_element()
 }

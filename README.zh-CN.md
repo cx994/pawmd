@@ -46,9 +46,8 @@
 
 ### 3. 实验记录汇总与证据留存
 - **本地明文 + 科研富文本** — 原地编辑 `.md` 或富文本 `.xml` 文档，原生支持 LaTeX 公式、表格、代码高亮、Mermaid、`[[双链]]`、本地 `.sqlite` 数据表与内置 `.excalidraw` 白板；默认配备柔和暖灰 **Claude Soft** 主题，支持专注 / Vim 模式、自定义 CSS，以及 Obsidian、Logseq、思源、Typora、iA Writer 导入。
-- **实验目录一键直达（`/folder` / `Ctrl+K`）** — 在记录中直接粘贴、拖入或插入本地实验输出目录、数据集或 checkpoint 路径，悬停预览完整路径，点击即在系统文件管理器中打开。
-- **局部嵌入交互式 HTML 报告（`/html`）** — 导入单文件本地 HTML 报告（如 Plotly、评测或实验可视化结果），点选其中某张图表或表格（如 `#fig-1c`）嵌入正文；默认以轻量静态图预览，Windows 下点击即可在原地沙箱化 WebView2 中交互（默认剥离脚本，按文件 SHA-256 显式授权）。详见 [HTML 嵌入与演示指南](docs/HTML_EMBED_AND_SLIDES.md)。
-- **独立科研工作区（`pawmd --research`）** — 通过「设置 → Agent → 打开科研」启动独立窗口（侧栏入口默认关闭），按课题核对判断依据、追踪修订历史与本地任务回执，并将课题批注与复盘笔记隔离存放在独立 Markdown 空间（见 [科研工作区指南](docs/RESEARCH.md)）。
+- **本地目录直达与原图引用预览（`/folder`、`/引用图片`）** — 通过 `/folder`（`Ctrl+K`）链接实验输出目录，或通过 `/引用图片`（右键「插入 → 引用图片」）直接引用本地结果图原图而不复制到 `.assets/`；笔记内直接预览原图，选中工具栏一键打开原图、定位原图所在目录或刷新重跑后的新图。
+- **单 HTML 多区域展示与自由缩放画框（`/html`）** — 导入单文件本地 HTML 报告（如 Plotly、评测或实验可视化结果），在可视化点选器中通过「+ 加入列表」一次勾选多个不同图表/表格区域（支持纵向逐块或并排双列，也可点卡片顶部「+ 添加区域」继续追加）；拖曳画框右边缘、底边或右下角可自由调整宽高（双击重置），Windows 下点击即可在原地沙箱化 WebView2 中交互（默认剥离脚本，按文件 SHA-256 显式授权）。详见 [HTML 嵌入与演示指南](docs/HTML_EMBED_AND_SLIDES.md)。
 
 ### 4. 组会汇报与跨机携带
 - **笔记原地变组会幻灯片（`/slide` + `F5`）** — 在实验汇总笔记中插入演示分页线（`<!-- paw:slide -->`），按 `F5`（从头放映）或 `Shift+F5`（从当前页放映）直接全屏汇报；公式、表格、插图与交互式 HTML 图表均可在放映中现场演示，免去再搬运做 PPT。
@@ -104,7 +103,6 @@ paw mcp   # 启动 stdio MCP Server（直连 Claude Code / Codex）
 </table>
 
 - HTML 局部嵌入与全屏演示：[docs/HTML_EMBED_AND_SLIDES.md](docs/HTML_EMBED_AND_SLIDES.md)
-- 独立科研工作区配置：[docs/RESEARCH.md](docs/RESEARCH.md)
 - 架构与文件格式：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/FORMAT.md](docs/FORMAT.md)
 - 性能基准（百万字文档 120 Hz 帧耗时）：[docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - 主题与自定义 CSS：[docs/THEMES.md](docs/THEMES.md)

@@ -1256,6 +1256,7 @@ impl Editor {
                 self.core.sel = Selection::caret(Pos::new(first, 0));
             }
             SlashKind::Image => self.pick_image(window, cx),
+            SlashKind::LinkedImage => return self.pick_linked_image(window, cx),
             SlashKind::File => self.pick_files(window, cx),
             SlashKind::Folder => return self.pick_folder(window, cx),
             SlashKind::Link => {
@@ -1282,7 +1283,6 @@ impl Editor {
     }
 
     fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::research_mode() { return }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1310,6 +1310,46 @@ impl Editor {
         let p = self.core.ensure_paragraph_after(nid);
         self.core.sel = Selection::caret(Pos::new(p, 0));
         self.changed(window, cx);
+    }
+
+    fn pick_linked_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(target_family = "wasm") { return }
+        let picked = crate::devtools::take_pick();
+        let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(crate::settings::tr("引用本地图片（不复制到库）", "Link local image (keep original path)").into()),
+            extensions: Some(vec!["png".into(), "jpg".into(), "jpeg".into(), "gif".into(), "webp".into(), "bmp".into()]),
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match rx {
+                Some(rx) => rx.await.ok().and_then(Result::ok).flatten(),
+                None => picked,
+            };
+            let Some(paths) = paths.filter(|p| !p.is_empty()) else { return };
+            let _ = this.update_in(cx, |e, window, cx| e.insert_linked_image_files(&paths, window, cx));
+        })
+        .detach();
+    }
+
+    fn insert_linked_image_files(&mut self, paths: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let mut blocks = Vec::new();
+        let mut first_err: Option<&'static str> = None;
+        for p in paths {
+            match super::image::image_block_linked_file(p) {
+                Ok(b) => blocks.push(b),
+                Err(msg) => { first_err.get_or_insert(msg); }
+            }
+        }
+        if let Some(msg) = first_err {
+            self.toast(msg, cx);
+        }
+        if let Some(last) = self.core.insert_blocks(blocks) {
+            let p = self.core.ensure_paragraph_after(last);
+            self.core.sel = Selection::caret(Pos::new(p, 0));
+            self.changed(window, cx);
+        }
     }
 
     // ---- links, languages, colors
@@ -2348,7 +2388,6 @@ impl Editor {
     }
 
     fn paste(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let plain = plain || crate::research_mode();
         if !self.guard(window, cx) {
             return;
         }
@@ -2643,6 +2682,13 @@ impl Editor {
         }
     }
 
+    fn on_insert_linked_image(&mut self, _: &k::InsertLinkedImage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.core.clear_block_sel();
+            self.run_slash(SlashKind::LinkedImage, window, cx);
+        }
+    }
+
     fn on_insert_table(&mut self, _: &k::InsertTable, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard(window, cx) {
             self.core.clear_block_sel();
@@ -2790,6 +2836,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_insert_divider))
             .on_action(guard(cx, Self::on_insert_slide_break))
             .on_action(guard(cx, Self::on_insert_html_embed))
+            .on_action(guard(cx, Self::on_insert_linked_image))
             .on_action(guard(cx, Self::on_insert_table))
             .on_action(guard(cx, Self::on_align_left))
             .on_action(guard(cx, Self::on_align_center))

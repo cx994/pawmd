@@ -269,9 +269,6 @@ impl Workspace {
                 .tip(&crate::localized_format!("{total} 张便签 · {desktop} 张在桌面", "{total} stickies · {desktop} on desktop"), None)
                 .child(canvas({ let bounds = self.folder_drag.stickies_bounds.clone(); move |b, _, _| bounds.set(Some(b)) }, |_, _, _, _| {}).absolute().inset_0()))
             .child(nav_row("nav-tags", "ft-number", crate::settings::tr("标签", "Tags"), self.view == View::Tags, None, View::Tags, cx));
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        let nav = nav.when(crate::settings::prefs().research_sidebar, |d| d.child(
-            footer_row("nav-research", "sigma", crate::settings::tr("科研", "Research")).on_click(cx.listener(crate::research::launch))));
 
         // 置顶 and 我的文档's heading stand still above the list, as 我的文档's own header (the
         // maintainer, 2026-11-25): the rows scroll under it, and so does the scrollbar's track.

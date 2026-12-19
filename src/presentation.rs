@@ -484,6 +484,7 @@ impl PresentationView {
 
     fn render_html_block(&self, b: &Block, h: &HtmlEmbed, avail_w: f32, avail_h: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = b.id;
+        let frame_w = h.width.map(|w| w.clamp(HtmlEmbed::MIN_WIDTH, avail_w.max(HtmlEmbed::MIN_WIDTH))).unwrap_or(avail_w);
         let frame_h = avail_h.clamp(280., 760.);
         let path = resolve_embed_path(&h.src);
         let inspected = path
@@ -513,7 +514,7 @@ impl PresentationView {
                 p,
                 &info.sha256,
                 h.selector.as_deref(),
-                avail_w.round().max(360.) as u32,
+                frame_w.round().max(280.) as u32,
                 frame_h.round().max(240.) as u32,
                 scripts_allowed,
                 true,
@@ -550,7 +551,7 @@ impl PresentationView {
                             sha256: info.sha256.clone(),
                             html_bytes: info.bytes.clone(),
                             selector: h.selector.clone(),
-                            width: avail_w.round().max(360.) as u32,
+                            width: frame_w.round().max(280.) as u32,
                             height: frame_h.round().max(240.) as u32,
                             allow_scripts: scripts_allowed,
                             out_path: html_webview::cached_preview_path(&key),
@@ -682,8 +683,8 @@ impl PresentationView {
             }
         };
 
-        div()
-            .w_full()
+        let card = div()
+            .w(px(frame_w))
             .rounded(px(crate::design::R))
             .border_1()
             .border_color(if is_active { Theme::primary() } else { color::border() })
@@ -692,7 +693,16 @@ impl PresentationView {
             .flex()
             .flex_col()
             .child(bar)
-            .child(div().relative().w_full().h(px(frame_h)).overflow_hidden().child(body).child(recorder))
+            .child(div().relative().w_full().h(px(frame_h)).overflow_hidden().child(body).child(recorder));
+        div()
+            .w_full()
+            .flex()
+            .map(|d| match b.align {
+                crate::model::Align::Left | crate::model::Align::Justify => d.justify_start(),
+                crate::model::Align::Center => d.justify_center(),
+                crate::model::Align::Right => d.justify_end(),
+            })
+            .child(card)
             .into_any_element()
     }
 
@@ -931,7 +941,18 @@ impl Render for PresentationView {
             let block_id = m.block_id;
             let p = m.path.clone();
             let sha = m.sha256.clone();
-            let embed = slide.blocks.iter().find_map(|b| if b.id == block_id { if let BlockKind::HtmlEmbed(h) = &b.kind { Some(h.clone()) } else { None } } else { None });
+            fn find_embed(blocks: &[Block], id: BlockId) -> Option<HtmlEmbed> {
+                for b in blocks {
+                    if b.id == id && let BlockKind::HtmlEmbed(h) = &b.kind {
+                        return Some(h.clone());
+                    }
+                    if let Some(found) = find_embed(&b.children, id) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            let embed = find_embed(&slide.blocks, block_id);
             scrim()
                 .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {

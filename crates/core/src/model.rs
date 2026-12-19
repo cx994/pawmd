@@ -1178,17 +1178,21 @@ pub struct HtmlEmbed {
     pub selector: Option<String>,
     /// Optional display label for the selected region.
     pub label: Option<String>,
+    /// Optional explicit frame width in px (`None` = fill column width).
+    pub width: Option<f32>,
     /// Optional explicit viewport height in px.
     pub height: Option<f32>,
 }
 
 impl HtmlEmbed {
     pub const DEFAULT_HEIGHT: f32 = 420.;
+    pub const MIN_WIDTH: f32 = 280.;
+    pub const MAX_WIDTH: f32 = 2400.;
     pub const MIN_HEIGHT: f32 = 160.;
     pub const MAX_HEIGHT: f32 = 1200.;
 
     pub fn new(src: impl Into<String>, name: impl Into<String>) -> Self {
-        HtmlEmbed { src: src.into(), name: name.into(), selector: None, label: None, height: None }
+        HtmlEmbed { src: src.into(), name: name.into(), selector: None, label: None, width: None, height: None }
     }
 
     pub fn display_label(&self) -> String {

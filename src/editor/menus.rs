@@ -17,6 +17,7 @@ pub enum SlashKind {
     Link,
     Todo,
     Image,
+    LinkedImage,
     Table,
     Grid,
     Callout,
@@ -148,6 +149,13 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
     },
     SlashItem { kind: SlashKind::Todo, label: "任务", icon: "todo", color: INDIGO, group: 1, keywords: &["todo", "renwu", "rw"] },
     SlashItem { kind: SlashKind::Image, label: "图片", icon: "image", color: YELLOW, group: 1, keywords: &["image", "tupian", "tp"] },
+    SlashItem {
+        kind: SlashKind::LinkedImage,
+        label: "引用图片",
+        icon: "image", color: YELLOW,
+        group: 1,
+        keywords: &["引用图片", "原图", "本地图片", "链接图片", "外链图片", "yinyongtupian", "yytp", "yuantu", "yt", "link-image", "ref-image", "linked", "external", "image"],
+    },
     SlashItem {
         kind: SlashKind::File,
         label: "视频或文件",
@@ -437,7 +445,7 @@ mod tests {
             assert!(pinyin(it.label).is_some(), "{} has a character PINYIN lacks", it.label);
         }
         assert_eq!(pinyin("表格").as_deref(), Some("biaoge"));
-        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wenjianj", "文件夹"), ("wjj", "文件夹"), ("folder", "文件夹")] {
+        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wenjianj", "文件夹"), ("wjj", "文件夹"), ("folder", "文件夹"), ("yytp", "引用图片"), ("yuantu", "引用图片")] {
             let r = filter_slash(q);
             assert!(r.iter().any(|i| SLASH_ITEMS[*i].label == want), "{q} should find {want}");
         }
@@ -450,8 +458,8 @@ mod tests {
         assert_eq!(SLASH_ITEMS[r[0]].label, "表格");
         let r = filter_slash("cy");
         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
-        // 子页面列表 left the menu with folders (pages no longer hold pages); 文件夹, 嵌入 HTML and 演示分页线 joined 常用.
-        assert_eq!(r.len(), 13);
+        // 子页面列表 left the menu with folders (pages no longer hold pages); 引用图片, 文件夹, 嵌入 HTML and 演示分页线 joined 常用.
+        assert_eq!(r.len(), 14);
         assert!(filter_slash("zzz").is_empty());
         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
         let r = filter_slash("list");

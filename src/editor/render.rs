@@ -133,7 +133,7 @@ fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>, h: &mu
         }
         BlockKind::Column { ratio } => ratio.to_bits().hash(h),
         BlockKind::File(f) => (&f.src, &f.name, f.view).hash(h),
-        BlockKind::HtmlEmbed(e) => (&e.src, &e.name, &e.selector, &e.label, e.height.map(f32::to_bits)).hash(h),
+        BlockKind::HtmlEmbed(e) => (&e.src, &e.name, &e.selector, &e.label, e.width.map(f32::to_bits), e.height.map(f32::to_bits)).hash(h),
         BlockKind::Board(bd) => bd.height.to_bits().hash(h),
         BlockKind::DataTable(t) => (&t.src, t.height.to_bits()).hash(h),
         BlockKind::Table(t) => {

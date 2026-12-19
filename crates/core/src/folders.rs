@@ -4,7 +4,7 @@ impl Store {
     /// Independent handle for background tree writes; begin_write reloads under the library lock.
     /// It takes the parsed documents along, so its `list` reads only files that changed.
     pub fn tree_writer(&self) -> Self {
-        Self { isolated: self.isolated, file_changes: vec![], top_dir: self.top_dir.clone(), index: self.index.clone(), foreign: self.foreign.clone(), trash: self.trash.clone(), flat: self.flat,
+        Self { file_changes: vec![], top_dir: self.top_dir.clone(), index: self.index.clone(), foreign: self.foreign.clone(), trash: self.trash.clone(), flat: self.flat,
             loaded: Default::default(), written: Default::default(), copied: Default::default(), parsed: self.parsed.clone(), checked: self.checked.clone(), inodes: self.inodes.clone(), inodes_due: Default::default(), writes: Default::default(), warnings: vec![], migrated: None, batch: Default::default(), view: Default::default(),
             v5: self.v5, me: self.me.clone(), clock: self.clock.clone(), seen: self.seen.clone(), merged: self.merged.clone(), key: self.key.clone(), place_by_hand: self.place_by_hand, v6: self.v6, seen_trash: self.seen_trash.clone(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default() , here: self.here.clone() , clean_due: None, v4_stars: self.v4_stars.clone() }
     }

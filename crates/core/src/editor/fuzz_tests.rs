@@ -743,9 +743,10 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             let hs = visible(c, |b| matches!(b.kind, BlockKind::HtmlEmbed(_)));
             let Some(&id) = hs.get(rng.below(hs.len().max(1))) else { return "set_html_embed(none)".into() };
             let Some(BlockKind::HtmlEmbed(mut h)) = c.block(id).map(|b| b.kind.clone()) else { unreachable!() };
-            match rng.below(3) {
+            match rng.below(4) {
                 0 => h.selector = rng.chance(60).then(|| rng.pick(&["#fig-1c", "#sec-table", "article > figure"]).to_string()),
-                1 => h.height = rng.chance(50).then(|| (180 + rng.below(600)) as f32),
+                1 => h.width = rng.chance(50).then(|| (300 + rng.below(500)) as f32),
+                2 => h.height = rng.chance(50).then(|| (180 + rng.below(600)) as f32),
                 _ => h.label = rng.chance(50).then(|| "Region & <1>".to_string()),
             }
             format!("set_html_embed({id:?}) = {}", c.set_html_embed(id, h))

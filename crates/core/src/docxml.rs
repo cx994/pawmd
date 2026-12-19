@@ -202,6 +202,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
     if name == "html-embed" && let Some(path) = e.attr("path").filter(|s| !s.is_empty()) {
         let named = |k: &str| e.attr(k).filter(|v| !v.is_empty()).map(str::to_string);
         let default_name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("embed.html").to_string();
+        let width = e.attr("width").and_then(|v| v.parse::<f32>().ok()).filter(|w| w.is_finite() && *w > 0.);
         let height = e.attr("height").and_then(|v| v.parse::<f32>().ok()).filter(|h| h.is_finite() && *h > 0.);
         let mut block = Block::new(
             BlockKind::HtmlEmbed(HtmlEmbed {
@@ -209,6 +210,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                 name: named("name").unwrap_or(default_name),
                 selector: named("selector"),
                 label: named("label"),
+                width,
                 height,
             }),
             RichText::default(),
@@ -955,6 +957,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             if let Some(lbl) = h.label.as_deref().filter(|v| !v.is_empty()) {
                 s.push_str(&format!(" label=\"{}\"", esc_attr(lbl)));
+            }
+            if let Some(wd) = h.width.filter(|v| v.is_finite() && *v > 0.) {
+                s.push_str(&format!(" width=\"{}\"", fmt_num(wd)));
             }
             if let Some(ht) = h.height.filter(|v| v.is_finite() && *v > 0.) {
                 s.push_str(&format!(" height=\"{}\"", fmt_num(ht)));

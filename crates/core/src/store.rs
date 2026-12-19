@@ -404,11 +404,7 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum OpenMode { Library, Tools, Isolated }
-
 pub struct Store {
-    isolated: bool,
     file_changes: Vec<std::sync::Weak<std::sync::Mutex<Vec<FileDelta>>>>,
     loaded: std::cell::RefCell<HashMap<String, String>>,
     /// Where each `loaded` text came from, when not read as the editor opened: `true` this
@@ -1921,33 +1917,17 @@ impl Store {
     pub fn open_for_tools(root: PathBuf) -> Result<Self> { let key = library_key(&root); Self::open_for_tools_as(root, &key) }
 
     /// `open_for_tools` for top-level folder `key` (see `open_at_as`).
-    pub fn open_for_tools_as(root: PathBuf, key: &str) -> Result<Self> { Self::open_with(root, key, device(), OpenMode::Tools) }
-
-    /// One explicitly selected folder. Keep its search text and seen paths in
-    /// memory only. Never import this machine's local files, recovery or legacy
-    /// layouts. The shared write lock and the library's own history still apply.
-    pub fn open_isolated(root: PathBuf) -> Result<Self> {
-        let key = library_key(&root);
-        Self::open_with(root, &key, device(), OpenMode::Isolated)
-    }
+    pub fn open_for_tools_as(root: PathBuf, key: &str) -> Result<Self> { Self::open_with(root, key, device(), false) }
 
     /// `open_at_as`, writing as device `me` (tests play several devices).
-    pub(crate) fn open_as(root: PathBuf, key: &str, me: Device) -> Result<Self> { Self::open_with(root, key, me, OpenMode::Library) }
+    pub(crate) fn open_as(root: PathBuf, key: &str, me: Device) -> Result<Self> { Self::open_with(root, key, me, true) }
 
-    fn open_with(root: PathBuf, key: &str, me: Device, mode: OpenMode) -> Result<Self> {
-        let isolated = mode == OpenMode::Isolated;
-        if isolated {
-            anyhow::ensure!(root.fs_is_dir() && !migrate::legacy(&root), "需要独立的新版文档目录");
-        } else {
-            crate::vfs::create_dir_all(&root)?;
-            Self::adopt_path_data(&root, key);
-        }
+    fn open_with(root: PathBuf, key: &str, me: Device, recover: bool) -> Result<Self> {
+        crate::vfs::create_dir_all(&root)?;
+        Self::adopt_path_data(&root, key);
         let mut warnings = vec![];
         let internal = root.join(INTERNAL);
         let marker = internal.join("format.json");
-        if isolated && marker.fs_exists() {
-            anyhow::ensure!(reread::<FormatMarker>(&marker).is_some_and(|m| m.format == FORMAT && !m.id.is_empty()), "不支持此文档库版本");
-        }
         let flat = Self::flat_at(&root);
         if flat {
             let format = reread::<FormatMarker>(&root.join("format.json")).map_or(0, |m| m.format);
@@ -1976,12 +1956,12 @@ impl Store {
                 }
             }
         }
-        if !isolated && !flat && !crate::vfs::is_dataless(&marker) && Self::format_at(&root) >= 6 && let Err(e) = Self::tend_meta(&root, &me, key, &mut warnings) { warnings.push(format!("无法整理文档索引：{e}")); }
+        if !flat && !crate::vfs::is_dataless(&marker) && Self::format_at(&root) >= 6 && let Err(e) = Self::tend_meta(&root, &me, key, &mut warnings) { warnings.push(format!("无法整理文档索引：{e}")); }
         let base = if flat { root.clone() } else { internal.clone() };
         let trash = checked_trash(load_json(&base.join("trash").join("index.json"), "回收站索引", &mut warnings));
         let v5 = !flat && Self::format_at(&root) >= 5;
         let v6 = v5 && Self::format_at(&root) >= 6;
-        let mut store = Store { isolated, file_changes: vec![], top_dir: root, index: HashMap::new(), foreign: DiskIndex::new(), trash, flat, warnings, migrated: None, loaded: Default::default(), written: Default::default(), copied: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(),
+        let mut store = Store { file_changes: vec![], top_dir: root, index: HashMap::new(), foreign: DiskIndex::new(), trash, flat, warnings, migrated: None, loaded: Default::default(), written: Default::default(), copied: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(),
             v5, me, clock: Default::default(), seen: Default::default(), merged: Default::default(), key: key.to_string(), place_by_hand: true, v6, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
         if flat {
             store.index = load_json(&base.join("index.json"), "文档索引", &mut store.warnings);
@@ -1990,7 +1970,7 @@ impl Store {
             store.flat_folders()?;
         } else if v5 {
             let mut warnings = vec![];
-            if v6 && !isolated {
+            if v6 {
                 store.here = meta::Here::read(&store.top_dir, key, &store.me.id);
                 let due = meta::now_ms().saturating_sub(store.here.cleaned) >= meta::DAY_MS;
                 store.clean_due = (due && !crate::vfs::is_dataless(&marker)).then_some(false);
@@ -2007,7 +1987,7 @@ impl Store {
             store.load_parsed();
         }
         if !flat { store.inodes = crate::file_ids::load(&store.inodes_file()); }
-        if mode == OpenMode::Library && let Ok(entries) = crate::vfs::read_dir(store.recovery_dir()) {
+        if recover && let Ok(entries) = crate::vfs::read_dir(store.recovery_dir()) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_none_or(|x| x != "xml") { continue; }
@@ -2136,7 +2116,7 @@ impl Store {
     /// An entry left out whose file has arrived is read in again, so the file
     /// keeps what its device set.
     fn holds(&self, s: &Synced) -> bool {
-        s.read == self.merged.borrow().read && (self.isolated || meta::still(&self.local_file(), &s.local)) && s.index == self.index && s.foreign == self.foreign && s.trash == self.trash
+        s.read == self.merged.borrow().read && meta::still(&self.local_file(), &s.local) && s.index == self.index && s.foreign == self.foreign && s.trash == self.trash
             && !s.absent.iter().any(|k| self.abs(k.trim_end_matches('/')).fs_exists())
     }
 
@@ -2185,10 +2165,7 @@ impl Store {
     }
 
     /// This computer's file about the library as `meta::files` sees a device file.
-    fn local_stamp(&self) -> Option<meta::Seen> {
-        if self.isolated { return None }
-        meta::seen_now(&self.local_file())
-    }
+    fn local_stamp(&self) -> Option<meta::Seen> { meta::seen_now(&self.local_file()) }
 
     /// FORMAT 5's `save_index`: what changed since the index was read,
     /// stamped as this device's.
@@ -2368,10 +2345,7 @@ impl Store {
         p
     }
 
-    fn read_local(&self) -> Local {
-        if self.isolated { return Local::default() }
-        reread(&self.local_file()).unwrap_or_default()
-    }
+    fn read_local(&self) -> Local { reread(&self.local_file()).unwrap_or_default() }
 
     /// The in-memory index from `.pawmd/index.json` and this computer's state.
     /// Folders without an entry of their own (made in the Finder) get one.
@@ -2435,7 +2409,6 @@ impl Store {
     }
 
     fn save_local(&self, local: &Local) -> Result<()> {
-        if self.isolated { return Ok(()) }
         let path = self.local_file();
         let bytes = serde_json::to_vec_pretty(local)?;
         if crate::vfs::read(&path).is_ok_and(|b| b == bytes) { return Ok(()); }
@@ -3418,7 +3391,6 @@ impl Store {
         for id in ids {
             if let Some(p) = progress { p.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             let m = &self.index[&id];
-            if self.isolated && (!m.markdown || m.local()) { continue }
             if !m.local() && !shown(&m.rel) { continue; }
             let p = self.path(&id);
             if m.local() && !p.fs_exists() { continue; }
@@ -3469,7 +3441,7 @@ impl Store {
         let seen: HashSet<&str> = out.iter().map(|e| e.id.as_str()).collect();
         self.parsed.retain(|id, _| seen.contains(id.as_str()));
         // Files that went only leave stale paths behind, which the next launch skips.
-        if reparsed && !self.isolated { let _ = self.save_parsed(); }
+        if reparsed { let _ = self.save_parsed(); }
         // Not written (no lock): still seen here, the next `list` writes it.
         let mut wrote_gone = false;
         if dirty && _lock.is_some() {
@@ -3540,7 +3512,7 @@ impl Store {
             seen.retain(|id, _| ids.contains(id.as_str()));
             changed = true;
         }
-        if changed && !self.isolated { let _ = self.here.save(&self.top_dir, &self.key, &self.me.id); }
+        if changed { let _ = self.here.save(&self.top_dir, &self.key, &self.me.id); }
     }
 
     /// FORMAT 6: `gone` tombstones for pages deleted outside the app, later
@@ -3573,7 +3545,6 @@ impl Store {
 
     /// What `list` parsed last launch, for the files still where they were.
     fn load_parsed(&mut self) {
-        if self.isolated { return }
         let Some(c) = crate::vfs::read(parsed_cache_path(&self.top_dir, &self.key)).ok().and_then(|b| serde_json::from_slice::<ParsedCache>(&b).ok()) else { return };
         if c.version != parsed_cache_version() { return }
         let mut docs = c.docs;
@@ -6004,24 +5975,6 @@ mod tests {
     }
 
     #[test]
-    fn isolated_folder_keeps_search_text_and_local_files_out_of_machine_indexes() {
-        let lib = Lib::new("isolated");
-        crate::vfs::create_dir_all(&lib.0).unwrap();
-        let mut s = Store::open_isolated(lib.0.clone()).unwrap();
-        let id = s.create_markdown(&doc("Meeting"), "").unwrap();
-        assert!(s.list().iter().any(|e| e.id == id));
-        drop(s);
-        let mut s = Store::open_isolated(lib.0.clone()).unwrap();
-        assert_eq!(s.list().len(), 1);
-        assert!(!s.local_file().exists());
-        assert!(!parsed_cache_path(&lib.0, &library_key(&lib.0)).exists());
-        let marker = lib.0.join(INTERNAL).join("format.json");
-        crate::vfs::write(&marker, b"{}").unwrap();
-        assert!(Store::open_isolated(lib.0.clone()).is_err());
-        assert_eq!(crate::vfs::read(&marker).unwrap(), b"{}");
-    }
-
-    #[test]
     fn list_caches_body_and_property_tags() {
         let lib = Lib::new("list-tags");
         let mut store = lib.open();
@@ -8039,7 +7992,7 @@ mod tests {
         let index = crate::vfs::read(trash.join("index.json")).unwrap();
         crate::vfs::rename(&trash, lib.0.join(".pawmd/trash-away")).unwrap();
         crate::vfs::write(&trash, b"").unwrap();
-        let mut s = Store { isolated: false, file_changes: vec![], top_dir: lib.0.clone(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
+        let mut s = Store { file_changes: vec![], top_dir: lib.0.clone(), index: HashMap::new(), foreign: DiskIndex::new(), flat: false, migrated: None, trash: serde_json::from_slice(&index).unwrap(), warnings: vec![], loaded: Default::default(), written: Default::default(), copied: Default::default(), parsed: HashMap::new(), checked: HashMap::new(), inodes: Default::default(), inodes_due: Default::default(), writes: Default::default(), batch: Default::default(), view: Default::default(), v5: false, me: device(), clock: Default::default(), seen: Default::default(), merged: Default::default(), key: library_key(&lib.0), place_by_hand: true, v6: false, seen_trash: Default::default(), purging: Default::default(), synced: Default::default(), tables_kept: Default::default(), name_later: Default::default() , here: Default::default() , clean_due: None, v4_stars: Default::default() };
         assert_eq!(s.list_trash().len(), 1);
         assert_eq!(s.trash.len(), 1);
     }

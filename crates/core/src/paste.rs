@@ -1270,6 +1270,7 @@ fn paw_html_block(lines: &[&str]) -> Option<HtmlEmbed> {
     let unesc = |v: &str| v.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
     let mut selector = None;
     let mut label = None;
+    let mut width = None;
     let mut height = None;
     let mut s = tail.trim();
     while !s.is_empty() {
@@ -1282,6 +1283,7 @@ fn paw_html_block(lines: &[&str]) -> Option<HtmlEmbed> {
         match key {
             "selector" if !val.is_empty() => selector = Some(val),
             "label" if !val.is_empty() => label = Some(val),
+            "width" => width = val.parse::<f32>().ok().filter(|w| w.is_finite() && *w > 0.),
             "height" => height = val.parse::<f32>().ok().filter(|h| h.is_finite() && *h > 0.),
             _ => {}
         }
@@ -1293,7 +1295,7 @@ fn paw_html_block(lines: &[&str]) -> Option<HtmlEmbed> {
     } else {
         name
     };
-    Some(HtmlEmbed { src, name, selector, label, height })
+    Some(HtmlEmbed { src, name, selector, label, width, height })
 }
 
 /// Obsidian's `![alt|300](…)` / `![alt|300x200](…)`: the alt without its size, and the width.

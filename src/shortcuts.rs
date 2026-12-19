@@ -56,10 +56,6 @@ pub fn init(cx: &mut App) {
     let base = match cx.try_global::<Shortcuts>() { Some(s) => s.base.clone(), None => cx.key_bindings().borrow().bindings().cloned().collect::<Vec<_>>() };
     #[cfg(not(target_os = "macos"))]
     let base = if mac() || again { base } else { base.into_iter().filter_map(pc_binding).collect() };
-    if crate::research_mode() {
-        cx.set_global(Shortcuts { base, custom: BTreeMap::new() });
-        return rebuild(cx)
-    }
     let mut custom = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     // Older builds' 快速新建笔记 switch, left off: its key cleared instead, once.
     let mut p = crate::settings::prefs();
@@ -451,6 +447,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "InsertDivider" => (4, "分隔线", "Divider"),
         "InsertSlideBreak" => (4, "演示分页线", "Slide break"),
         "InsertHtmlEmbed" => (4, "嵌入 HTML", "Embed HTML"),
+        "InsertLinkedImage" => (4, "引用图片", "Linked image"),
         "InsertTable" => (4, "插入表格", "Insert table"),
         "AlignLeft" => (4, "左对齐", "Align left"),
         "AlignCenter" => (4, "居中对齐", "Align center"),

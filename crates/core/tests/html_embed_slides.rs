@@ -392,6 +392,45 @@ fn slide_break_stays_top_level_across_insert_paste_drag_indent_and_markdown_roun
     assert_eq!(back.blocks.iter().filter(|b| matches!(b.kind, BlockKind::SlideBreak)).count(), 2);
 }
 
+#[test]
+fn html_embed_width_height_and_multi_region_round_trip() {
+    let mut r1 = HtmlEmbed::new(".assets/files/u1/report.html", "report.html");
+    r1.selector = Some("#fig-1".into());
+    r1.label = Some("Loss".into());
+    r1.width = Some(520.);
+    r1.height = Some(340.);
+
+    let mut r2 = HtmlEmbed::new(".assets/files/u1/report.html", "report.html");
+    r2.selector = Some("#table-2".into());
+    r2.label = Some("Ablation".into());
+    r2.width = Some(460.);
+    r2.height = Some(300.);
+
+    let doc = Document {
+        title: RichText::plain("Multi-region"),
+        icon: None,
+        cover: None,
+        blocks: vec![
+            Block::new(BlockKind::HtmlEmbed(r1.clone()), RichText::default()),
+            Block::new(BlockKind::HtmlEmbed(r2.clone()), RichText::default()),
+        ],
+    };
+
+    let xml = docxml::serialize(&doc);
+    let from_xml = docxml::parse(&xml).unwrap();
+    assert_eq!(from_xml.blocks.len(), 2);
+    assert_eq!(from_xml.blocks[0].kind, BlockKind::HtmlEmbed(r1.clone()));
+    assert_eq!(from_xml.blocks[1].kind, BlockKind::HtmlEmbed(r2.clone()));
+
+    let md = markdown::write_file(&doc, "", None);
+    assert!(md.contains("width=\"520\" height=\"340\""), "{md}");
+    assert!(md.contains("width=\"460\" height=\"300\""), "{md}");
+    let from_md = markdown::parse_file(&md, "Multi-region", None);
+    assert_eq!(from_md.blocks.len(), 2);
+    assert_eq!(from_md.blocks[0].kind, BlockKind::HtmlEmbed(r1));
+    assert_eq!(from_md.blocks[1].kind, BlockKind::HtmlEmbed(r2));
+}
+
 /// Optional local-only verification against an external HTML file supplied via `PAWMD_HTML_SAMPLE`.
 #[test]
 #[ignore]

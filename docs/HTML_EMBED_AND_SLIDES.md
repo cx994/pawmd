@@ -14,16 +14,17 @@ Use Windows with the Microsoft Edge WebView2 Runtime for preview and interaction
   2. **Paste HTML source**: saved into `.assets/files/<uuid>/<name>.html`.
   3. **Reuse an HTML report already in this note**: embed multiple independent charts/tables from the same HTML file without duplicating it.
 
-### Picking or changing a region
-- Click **选区 (Region)** on any embedded HTML block (or choose **选择文件并点选区域…** when inserting).
-- On Windows (WebView2), the picker renders the page with **all untrusted scripts stripped**, lets you click any chart, table, or container, and provides **扩大到父级 (Expand to Parent)** / **缩小到子级 (Narrow to Child)** controls, a quick candidate list, and an editable CSS selector field (preferring stable `#id` selectors such as `#fig-1c`).
+### Picking multiple regions & resizing frames
+- Click **选区 (Region)** on any embedded HTML block to change its region, or click **+ 添加区域 (+ Region)** on the block header to append additional regions from the same HTML file without duplicating it.
+- On Windows (WebView2), the picker renders the page with **all untrusted scripts stripped**, lets you click any chart, table, or container, and provides **扩大到父级 (Expand to Parent)** / **缩小到子级 (Narrow to Child)** controls, a quick candidate list (with `+` quick-add buttons), and an editable CSS selector field (preferring stable `#id` selectors such as `#fig-1c`).
+- Click **+ 加入列表 (+ Add to List)** to queue multiple distinct regions in a single picker session, and insert them either stacked vertically or in 2-column side-by-side rows (in `.xml` documents).
 - Clear the selector (or click **改用整页 / Use Whole Page**) to show the whole document.
 - Isolation preserves the original DOM hierarchy, ancestor CSS, and floating external tooltips/overlays (e.g., `role="status"` / `role="tooltip"` / `position: fixed` overlays) by hiding unrelated siblings rather than tearing the node out of its document.
 - If a saved selector no longer matches any element in the HTML file, PawMD shows an explicit error and **never** silently falls back to rendering the entire report.
 
-### Static preview & on-demand interaction
+### Static preview, free frame resize & on-demand interaction
 - By default, each HTML embed renders as a cached static PNG preview (zero persistent browser process per block).
-- Drag the bottom handle to adjust frame height (double-click to reset).
+- Drag the **right edge** to adjust width, the **bottom handle** to adjust height, or the **bottom-right corner** to adjust both width and height simultaneously (double-click any handle to reset).
 - Click **交互 (Interact)** (or click the preview) on Windows to activate an in-place sandboxed WebView2 at the exact block position, automatically clipped to the scroll viewport and hidden when occluded by menus or dialogs.
 - Press **Esc** or click outside / **退出交互 (Done)** to close the interactive WebView2 and return focus to the editor.
 - On macOS, Linux, and Web (wasm32), HTML embeds preserve full document round-trip data, selector editing, and candidate picking with a safe read-only summary fallback.
@@ -40,13 +41,13 @@ Use Windows with the Microsoft Edge WebView2 Runtime for preview and interaction
 ### Storage formats
 - **Markdown (`.md`)**:
   ```markdown
-  <!-- paw:html selector="#fig-1c" label="Figure 1c" height="420" -->
+  <!-- paw:html selector="#fig-1c" label="Figure 1c" width="560" height="420" -->
   [report.html](.assets/files/u1/report.html)
   ```
   Plain links (`[report.html](...)`), HTML code blocks, and regular attachments remain unchanged.
 - **DocxXML (`.xml`)**:
   ```xml
-  <html-embed path=".assets/files/u1/report.html" name="report.html" selector="#fig-1c" label="Figure 1c" height="420"/>
+  <html-embed path=".assets/files/u1/report.html" name="report.html" selector="#fig-1c" label="Figure 1c" width="560" height="420"/>
   ```
 
 ---

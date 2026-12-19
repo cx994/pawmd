@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="title desc">
   <title id="title">PawMD 架构图 — 纯本地文档库、共享 Rust 核心引擎、原生桌面端与 CLI/MCP</title>
-  <desc id="desc">架构图展示本地明文笔记库与独立科研工作区经由无 GPUI 依赖的 fdl_core 引擎，同时驱动 pawmd 原生桌面端（编辑器、便签、分类胶囊、WebView2 交互图表、F5 放映与科研窗口）以及 paw 命令行与 MCP Server。</desc>
+  <desc id="desc">架构图展示本地明文笔记库与外部原图/目录链接经由无 GPUI 依赖的 fdl_core 引擎，同时驱动 pawmd 原生桌面端（编辑器、便签、分类胶囊、WebView2 多区域交互图表与 F5 放映）以及 paw 命令行与 MCP Server。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M1 1L9 5L1 9Z" fill="#898781"/>
@@ -33,7 +33,7 @@
     <text x="30" y="203" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#1E1E1C">.assets/*.html 本地交互报告</text>
 
     <rect x="20" y="224" width="282" height="36" rx="8" fill="#ECF4EF" stroke="#BADBC6" stroke-width="1"/>
-    <text x="30" y="247" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#2D6249">--research 独立课题空间</text>
+    <text x="30" y="247" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" fill="#2D6249">file:// 原图与目录直链</text>
   </g>
 
   <line x1="370" y1="219" x2="416" y2="219" stroke="#898781" stroke-width="2.2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
@@ -62,7 +62,7 @@
     <text x="42" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#131313">pawmd（GPUI 原生桌面）</text>
     <text x="22" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">Markdown · LaTeX · 白板 · 数据表</text>
     <text x="22" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">桌面便签 · 分类胶囊 · Alt+Q 速记</text>
-    <text x="22" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">WebView2 图表 · F5 放映 · 科研窗口</text>
+    <text x="22" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#52504C">WebView2 多区图表 · F5 放映 · 原图</text>
   </g>
 
   <!-- Column 3 Bottom: CLI & MCP -->

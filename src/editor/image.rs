@@ -677,7 +677,6 @@ impl ImageUi {
     }
 
     fn resolve(&self, src: &str) -> Src {
-        if crate::research_mode() { return Src::Blocked }
         if src.starts_with("http://") || src.starts_with("https://") {
             if self.remote.borrow().get(src) == Some(&Remote::Failed) {
                 return Src::Failed;
@@ -1223,7 +1222,6 @@ impl Editor {
     }
 
     fn retry_image(&mut self, src: &str, cx: &mut Context<Self>) {
-        if crate::research_mode() { return }
         if self.img.retried.get(src).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;
         }
@@ -1236,6 +1234,34 @@ impl Editor {
         }
         self.img.generation += 1;
         cx.notify();
+    }
+
+    fn reload_local_image(&mut self, src: &str, cx: &mut Context<Self>) {
+        if let Some(p) = image_path(src) {
+            self.img.dims.borrow_mut().remove(&p);
+            DocImages::remove(&p, cx);
+        }
+        self.img.generation += 1;
+        self.toast_kind(ToastKind::Success, crate::settings::tr("已刷新原图预览", "Image reloaded"), cx);
+        cx.notify();
+    }
+
+    /// Copies an externally linked image into this library's `.assets/` folder
+    /// while preserving display size, caption, crop, and alignment (single undo step).
+    fn localize_linked_image(&mut self, id: BlockId, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let imported = match image_block_from_file(path) {
+            Ok(b) => b,
+            Err(msg) => return self.toast(msg, cx),
+        };
+        let BlockKind::Image { src: new_src, .. } = imported.kind else { return };
+        self.core.checkpoint(EditKind::Other);
+        if let Some(BlockKind::Image { src, .. }) = self.core.block_mut(id).map(|b| &mut b.kind) {
+            *src = new_src;
+        }
+        self.core.dirty = false;
+        self.img.generation += 1;
+        self.toast_kind(ToastKind::Success, crate::settings::tr("已复制到库内附件目录", "Copied into library assets"), cx);
+        self.changed_preserving_viewport(window, cx);
     }
 
     // ---- resize
@@ -1614,11 +1640,17 @@ impl Editor {
             let root = Store::active_dir();
             let rel = path.strip_prefix(&root).is_ok_and(|r| !r.as_os_str().is_empty());
             let full = shown_path(&path, &root);
+            let can_open = there && !cfg!(target_family = "wasm");
+            let can_reload = !rel && there;
+            let can_localize = !rel && there && !self.read_only;
+            let target = if there { Some(path.clone()) } else { nearest_dir(&path) };
+            let can_reveal = target.is_some() && !cfg!(target_family = "wasm");
+            let extra_btns = can_open as usize + can_reveal as usize + can_reload as usize + can_localize as usize;
             let g = crate::design::geo();
             let mut style = window.text_style();
             style.font_family = crate::theme::ui_family().into();
             let line_w = |t: &str| f32::from(window.text_system().shape_line(t.to_string().into(), px(g.text), &[style.to_run(t.len())], None).width);
-            let rest = toolbar_layout(&widths).1 + 2. * (tw::SEPARATOR + TOOLBAR_GAP) + tw::BUTTON + TOOLBAR_GAP;
+            let rest = toolbar_layout(&widths).1 + 2. * (tw::SEPARATOR + TOOLBAR_GAP) + extra_btns as f32 * (tw::BUTTON + TOOLBAR_GAP);
             let room = (240_f32).min(f32::from(viewport.size.width) - 16. - rest) - 2. * g.button_px;
             let mut label = full.clone();
             let mut keep = full.chars().count();
@@ -1628,15 +1660,14 @@ impl Editor {
                 label = cut_middle(&full, keep);
                 lw = line_w(&label);
             }
-            let target = if there { Some(path.clone()) } else { nearest_dir(&path) };
             let shows = lw <= room;
-            if shows || target.is_some() {
+            if shows || extra_btns > 0 {
                 bar = bar.child(sep());
                 widths.push(tw::SEPARATOR);
             }
             if shows {
                 let abs = crate::copy_path::shown(&path);
-                let copy_tip = if rel { crate::settings::tr("复制相对路径", "Copy Relative Path") } else { crate::settings::tr("复制路径", "Copy Path") };
+                let copy_tip = if rel { crate::settings::tr("复制相对路径", "Copy Relative Path") } else { crate::settings::tr("复制原图路径", "Copy Original Path") };
                 let copied = full.clone();
                 bar = bar.child(
                     Button::ghost("itb-path").sized(ButtonSize::Sm).label(label)
@@ -1648,12 +1679,25 @@ impl Editor {
                                 Some(f) => *f = crate::clipboard::FakeClipboard { text: copied.clone(), ..Default::default() },
                                 None => cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())),
                             }
-                            e.toast_kind(ToastKind::Success, if rel { crate::settings::tr("已复制相对路径", "Relative path copied") } else { crate::settings::tr("已复制路径", "Path copied") }, cx);
+                            e.toast_kind(ToastKind::Success, if rel { crate::settings::tr("已复制相对路径", "Relative path copied") } else { crate::settings::tr("已复制原图路径", "Path copied") }, cx);
                         })),
                 );
                 widths.push(lw + 2. * g.button_px);
             }
-            if let Some(target) = target.filter(|_| !cfg!(target_family = "wasm")) {
+            if can_open {
+                let open_path = path.clone();
+                bar = bar.child(
+                    Button::ghost("itb-open").sized(ButtonSize::Sm).editor_icon("eye-open")
+                        .tip_above(crate::settings::tr("打开原图", "Open Original"), None)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            cx.open_with_system(&open_path);
+                        }),
+                );
+                widths.push(tw::BUTTON);
+            }
+            if let Some(target) = target.filter(|_| can_reveal) {
                 bar = bar.child(
                     Button::ghost("itb-reveal").sized(ButtonSize::Sm).icon("folder")
                         .tip_above(crate::local_folders::show_in_files(), None)
@@ -1663,6 +1707,32 @@ impl Editor {
                             // a folder opens as itself; a file is shown selected in its folder
                             if target.fs_is_dir() { cx.open_with_system(&target) } else { cx.reveal_path(&target) }
                         }),
+                );
+                widths.push(tw::BUTTON);
+            }
+            if can_reload {
+                let src_reload = src.clone();
+                bar = bar.child(
+                    Button::ghost("itb-reload").sized(ButtonSize::Sm).editor_icon("image-reset")
+                        .tip_above(crate::settings::tr("刷新原图预览", "Reload Original"), None)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            e.reload_local_image(&src_reload, cx);
+                        })),
+                );
+                widths.push(tw::BUTTON);
+            }
+            if can_localize {
+                let loc_path = path.clone();
+                bar = bar.child(
+                    Button::ghost("itb-localize").sized(ButtonSize::Sm).icon("import")
+                        .tip_above(crate::settings::tr("转为库内副本（便于导出文档包）", "Copy into library (for portable export)"), None)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            e.localize_linked_image(id, &loc_path, window, cx);
+                        })),
                 );
                 widths.push(tw::BUTTON);
             }
@@ -2329,7 +2399,6 @@ impl Editor {
 
     /// Files dropped or pasted, at `target`: pictures become image blocks, anything else an attachment after them.
     pub(super) fn insert_files(&mut self, paths: &[PathBuf], target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::research_mode() { return }
         let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.fs_is_dir());
         let target = if dirs.is_empty() {
             target
@@ -2375,7 +2444,6 @@ impl Editor {
 
     /// Fetches queued remote images into the cache (`curl`, off the main thread).
     pub(super) fn start_downloads(&mut self, cx: &mut Context<Self>) {
-        if crate::research_mode() { return }
         let queued: Vec<String> = self.img.remote.borrow().iter().filter(|(_, s)| **s == Remote::Queued).map(|(u, _)| u.clone()).collect();
         for url in queued {
             self.img.remote.borrow_mut().insert(url.clone(), Remote::Pending);
@@ -2630,6 +2698,29 @@ pub(crate) fn image_block_from_file_in(assets: &Path, p: &Path) -> Result<Block,
     let b = image_block_named(assets, &bytes, &ext, p.file_stem().and_then(|s| s.to_str()))?;
     // The copy in the assets keeps the picture's change time, as a copy in the Finder does.
     if let (BlockKind::Image { src, .. }, Some((_, changed))) = (&b.kind, fdl_core::vfs::file_times(p)) { let _ = fdl_core::vfs::set_modified(Path::new(src), changed); }
+    Ok(b)
+}
+
+/// Inserts a local image by referencing its original path on disk (`file://`)
+/// without copying it into `.assets/`, so result figures stay linked to their
+/// source folder and can be revealed or reopened in place.
+pub(crate) fn image_block_linked_file(p: &Path) -> Result<Block, &'static str> {
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !p.fs_is_file() || !FORMATS.contains(&ext.as_str()) {
+        return Err(BAD_FORMAT);
+    }
+    image::ImageReader::open(p)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok())
+        .ok_or(BAD_DIMS)?;
+    let abs = p.fs_canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let src = crate::markdown::to_file_url(&abs).ok_or(BAD_FORMAT)?;
+    let mut b = Block::new(
+        BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None },
+        RichText::default(),
+    );
+    b.align = Align::Center;
     Ok(b)
 }
 
@@ -2939,5 +3030,18 @@ mod tests {
         for (src, want) in [(r"C:\Users\a\pic.png", r"C:\Users\a\pic.png"), ("C:/Users/a/pic.png", "C:/Users/a/pic.png"), (r"\\server\share\pic.png", r"\\server\share\pic.png"), ("file:///C:/Users/a%20b/pic.png", "C:/Users/a b/pic.png")] {
             assert_eq!(local_file(src), Some(std::path::PathBuf::from(want)), "{src}");
         }
+    }
+
+    #[test]
+    fn linked_image_block_keeps_original_path_without_copying() {
+        let dir = std::env::temp_dir().join(format!("pawmd-link-img-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pic = photo(&dir, 40, 24);
+        let b = super::image_block_linked_file(&pic).unwrap();
+        let BlockKind::Image { src, .. } = &b.kind else { panic!("expected image") };
+        assert!(src.starts_with("file://"), "got {src}");
+        let resolved = crate::markdown::file_url(src).unwrap();
+        assert_eq!(resolved.canonicalize().unwrap(), pic.canonicalize().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

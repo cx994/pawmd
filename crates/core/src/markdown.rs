@@ -428,6 +428,10 @@ impl Writer<'_> {
                         if let Some(lbl) = h.label.as_deref().filter(|s| !s.is_empty()) {
                             head.push_str(&format!(" label=\"{}\"", esc_a(lbl)));
                         }
+                        if let Some(wd) = h.width.filter(|v| v.is_finite() && *v > 0.) {
+                            let n = if wd.fract() == 0. { format!("{}", wd as i64) } else { format!("{}", (wd * 1000.).round() / 1000.) };
+                            head.push_str(&format!(" width=\"{n}\""));
+                        }
                         if let Some(ht) = h.height.filter(|v| v.is_finite() && *v > 0.) {
                             let n = if ht.fract() == 0. { format!("{}", ht as i64) } else { format!("{}", (ht * 1000.).round() / 1000.) };
                             head.push_str(&format!(" height=\"{n}\""));
@@ -533,6 +537,11 @@ impl Writer<'_> {
         let root = self.opts.library_dir.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::active_dir);
         // Relative sources left after `parse_file` are the library's (`.assets/…`).
         let abs = if raw.fs_is_absolute() { raw.to_path_buf() } else { root.join(raw) };
+        // Explicitly linked local files outside this library stay as stable `file://` URLs
+        // so moving notes across folders or drives never breaks the original path.
+        if url.is_some() && !abs.starts_with(&root) {
+            return to_file_url(&abs).unwrap_or_else(|| src.to_string());
+        }
         let Some(base) = self.opts.base.or(self.opts.dir) else { return abs.to_string_lossy().into_owned() };
         // In an Obsidian vault, the library's own file: a copy where the vault keeps attachments.
         if let Some(a) = self.opts.attach.filter(|_| self.opts.base.is_none())
@@ -3658,5 +3667,40 @@ mod tests {
         assert_eq!(store.load(&xml_id).unwrap().links(), vec![url.clone()]);
         assert_eq!(store.load(&md_id).unwrap().links(), vec![url]);
         let _ = crate::vfs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linked_external_image_round_trips_markdown_docxml_and_moves() {
+        let base = crate::vfs::temp_dir().join(format!("fdl-linked-img-{}", uuid::Uuid::new_v4()));
+        let ext_dir = base.join("exp results (run 1)");
+        let lib_dir = base.join("lib");
+        crate::vfs::create_dir_all(&ext_dir).unwrap();
+        let pic = ext_dir.join("loss curve.png");
+        crate::vfs::write(&pic, b"png").unwrap();
+        let url = to_file_url(&pic).unwrap();
+
+        let img_block = Block::new(
+            BlockKind::Image { src_kind: "src".into(), src: url.clone(), width: None, height: None, caption: Some("Loss".into()), crop: None },
+            RichText::default(),
+        );
+        let doc = Document { title: RichText::plain("实验图"), icon: None, cover: None, blocks: vec![img_block] };
+        let mut store = crate::store::Store::open_at(lib_dir.clone()).unwrap();
+        let md_id = store.create_markdown(&doc, "").unwrap();
+        let xml_id = store.create_from(&doc).unwrap();
+        let sub = store.create_folder("子目录", None).unwrap();
+        store.set_parent(&md_id, Some(&sub)).unwrap();
+        store.set_parent(&xml_id, Some(&sub)).unwrap();
+        store.rename(&sub, "归档").unwrap();
+
+        for id in [&md_id, &xml_id] {
+            let loaded = store.load(id).unwrap();
+            let BlockKind::Image { src, .. } = &loaded.blocks[0].kind else { panic!("expected image block") };
+            assert_eq!(src, &url);
+            assert_eq!(
+                crate::store::image_path_in(&lib_dir, src).map(|p| p.to_string_lossy().replace('\\', "/")),
+                Some(pic.to_string_lossy().replace('\\', "/")),
+            );
+        }
+        let _ = crate::vfs::remove_dir_all(&base);
     }
 }

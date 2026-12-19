@@ -268,6 +268,7 @@ impl Editor {
                 insert_y,
                 sub_menu("ctx-insert-sub")
                     .child(fire_row(cx, "ctx-ins-link", "link", crate::settings::text("链接"), k::Link))
+                    .child(fire_row(cx, "ctx-ins-linked-img", "image", crate::settings::text("引用图片"), k::InsertLinkedImage))
                     .child(fire_row(cx, "ctx-ins-table", "table", crate::settings::text("表格"), k::InsertTable))
                     .child(fire_row(cx, "ctx-ins-divider", "divider", crate::settings::text("分隔线"), k::InsertDivider))
                     .child(fire_row(cx, "ctx-ins-slide", "columns-2", crate::settings::text("演示分页线"), k::InsertSlideBreak))

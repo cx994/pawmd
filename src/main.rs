@@ -18,8 +18,6 @@ mod quick_note;
 mod quick_capture;
 mod reminder_service;
 mod reminder_alert;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod research;
 mod todos_view;
 mod stickies_view;
 mod tags_index;
@@ -147,14 +145,6 @@ mod web_state;
 use fdl_core::{docxml, lang, markdown, model, palette, paste, store, time, whiteboard};
 
 use gpui::*;
-
-// A separate process keeps desk notes out of the regular library, search and reminders.
-fn research_mode() -> bool {
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    { research::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    { false }
-}
 
 #[cfg(target_os = "macos")]
 fn set_app_icon() {
@@ -303,8 +293,6 @@ fn main() { web::main() }
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    if std::env::args_os().nth(1).is_some_and(|a| a == "--research") { return research::run(); }
     // `--self-test`: runs the built-in release checks in launches of its own.
     if let Some(code) = selftest::command() { std::process::exit(code) }
     logging::init();

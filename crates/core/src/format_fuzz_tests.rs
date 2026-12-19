@@ -146,6 +146,7 @@ impl Gen<'_> {
                 let mut h = HtmlEmbed::new(*rng.pick(&[".assets/files/a/report.html", "报告/chart & 1.html"]), "report & 1.html");
                 h.selector = rng.chance(60).then(|| rng.pick(&["#fig-1c", "section > figure:nth-of-type(1)", "[data-k=\"a&b\"]"]).to_string());
                 h.label = rng.chance(50).then(|| "图 & <1>".to_string());
+                h.width = rng.chance(50).then(|| (300 + rng.below(500)) as f32);
                 h.height = rng.chance(50).then(|| (200 + rng.below(500)) as f32);
                 Block::new(BlockKind::HtmlEmbed(h), RichText::default())
             }

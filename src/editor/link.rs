@@ -159,7 +159,7 @@ fn write_clipboard_string(text: String, cx: &mut App) {
 /// clicking a link do nothing. False when it is not one that opens (`openable`):
 /// the caller says so (`not_opened`).
 pub(crate) fn open(cx: &mut App, url: &str) -> bool {
-    if crate::research_mode() || !openable(url) { return false; }
+    if !openable(url) { return false; }
     #[cfg(target_os = "macos")]
     {
         let app = crate::settings::prefs().browser;
@@ -295,11 +295,11 @@ impl Editor {
         is_link_input(link)
             || is_anchor_input(link)
             || self.keeps_file_link(link)
-            || (!cfg!(target_family = "wasm") && !crate::research_mode() && local_path_input(link).and_then(|p| crate::markdown::to_file_url(&p)).is_some())
+            || (!cfg!(target_family = "wasm") && local_path_input(link).and_then(|p| crate::markdown::to_file_url(&p)).is_some())
     }
 
     fn pick_link_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::research_mode() || cfg!(target_family = "wasm") { return }
+        if cfg!(target_family = "wasm") { return }
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -333,7 +333,7 @@ impl Editor {
     }
 
     pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::research_mode() || cfg!(target_family = "wasm") { return }
+        if cfg!(target_family = "wasm") { return }
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -363,7 +363,6 @@ impl Editor {
     }
 
     pub(super) fn insert_folder_links(&mut self, paths: &[PathBuf], target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
-        if crate::research_mode() { return None }
         let blocks = Self::folder_blocks(paths);
         let last = blocks.last().map(|b| b.id)?;
         self.core.clear_block_sel();
@@ -419,7 +418,7 @@ impl Editor {
         let link = self.link_field.read(cx).text.trim().to_string();
         let file = self.keeps_file_link(&link);
         let anchor = is_anchor_input(&link);
-        let local = (!cfg!(target_family = "wasm") && !crate::research_mode()).then(|| local_path_input(&link)).flatten();
+        let local = (!cfg!(target_family = "wasm")).then(|| local_path_input(&link)).flatten();
         let local_url = local.as_deref().and_then(crate::markdown::to_file_url);
         if !is_link_input(&link) && !file && !anchor && local_url.is_none() {
             return;
@@ -498,7 +497,7 @@ impl Editor {
         let label = |t: &'static str| div().h(px(32.)).mr(px(8.)).flex().items_center().child(t);
         let ok = self.link_input_ok(cx);
         let candidates = self.anchor_candidates(cx);
-        let can_pick_folder = !cfg!(target_family = "wasm") && !crate::research_mode();
+        let can_pick_folder = !cfg!(target_family = "wasm");
         let folder_btn = can_pick_folder.then(|| {
             Button::ghost("link-pick-folder")
                 .sized(ButtonSize::Sm)
@@ -808,9 +807,6 @@ impl Editor {
     }
 
     pub(super) fn open_local_url(&mut self, url: &str, cx: &mut Context<Self>) {
-        if crate::research_mode() {
-            return self.toast_kind(ToastKind::Info, not_opened(), cx);
-        }
         let Some(raw) = crate::markdown::file_url(url) else {
             return self.toast_kind(ToastKind::Info, not_opened(), cx);
         };

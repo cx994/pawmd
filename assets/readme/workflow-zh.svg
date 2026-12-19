@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
   <title id="title">PawMD 科研工作流 — 顺手记、待办强提醒、实验记录汇总与组会汇报</title>
-  <desc id="desc">展示 PawMD 围绕一份本地明文文档库串联的四个科研环节：01 顺手记（Alt+Q 全局速记、桌面悬浮便签与贴边胶囊）；02 待办与强提醒（#标签分类、子任务树、分类胶囊与托盘强提醒）；03 实验记录汇总（LaTeX、SQLite、白板、/folder 本地目录直达、/html 局部图表嵌入与科研工作区）；04 组会汇报（/slide 演示分页、F5 全屏放映与 .pawmd.html 单文件跨机携带），底层共享明文文件与 paw CLI/MCP。</desc>
+  <desc id="desc">展示 PawMD 围绕一份本地明文文档库串联的四个科研环节：01 顺手记（Alt+Q 全局速记、桌面悬浮便签与贴边胶囊）；02 待办与强提醒（#标签分类、子任务树、分类胶囊与托盘强提醒）；03 实验记录汇总（LaTeX、SQLite、白板、/folder 本地目录直达、原图引用预览与单 HTML 多区域缩放画框）；04 组会汇报（/slide 演示分页、F5 全屏放映与 .pawmd.html 单文件跨机携带），底层共享明文文件与 paw CLI/MCP。</desc>
   <defs>
     <marker id="arrowTerracotta" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M1 1L9 5L1 9Z" fill="#D97757"/>
@@ -77,15 +77,15 @@
     <rect x="372" y="19" width="144" height="28" rx="8" fill="#F3F2EF" stroke="#E3E3E1" stroke-width="1"/>
     <text x="444" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#52504C">/html · /folder</text>
 
-    <text x="20" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" fill="#1E1E1C">直连实验结果目录，局部嵌入 HTML 交互图表</text>
-    <text x="20" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#6F6D68">融合公式、SQLite 数据表、白板与独立科研工作区</text>
+    <text x="20" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" fill="#1E1E1C">直连实验目录与原图，多区域嵌入 HTML 图表</text>
+    <text x="20" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" fill="#6F6D68">融合公式、SQLite 数据表、白板与自由缩放画框</text>
 
-    <rect x="20" y="126" width="142" height="26" rx="7" fill="#ECF4EF"/>
-    <text x="91" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#2D6249">HTML 选区嵌入</text>
-    <rect x="172" y="126" width="138" height="26" rx="7" fill="#F3F2EF"/>
-    <text x="241" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#383835">本地目录一键开</text>
-    <rect x="320" y="126" width="152" height="26" rx="7" fill="#F3F2EF"/>
-    <text x="396" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#383835">--research 工作区</text>
+    <rect x="20" y="126" width="146" height="26" rx="7" fill="#ECF4EF"/>
+    <text x="93" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#2D6249">HTML 多区域画框</text>
+    <rect x="176" y="126" width="142" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="247" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#383835">本地原图引用预览</text>
+    <rect x="328" y="126" width="142" height="26" rx="7" fill="#F3F2EF"/>
+    <text x="399" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#383835">本地目录一键开</text>
   </g>
 
   <!-- Arrow 03 -> 04 -->
