@@ -308,6 +308,64 @@ fn html_embed_path_security_boundary_blocks_external_traversal_devices_and_repar
     // Filename sanitization rejects reserved names and enforces `.html`/`.htm`.
     assert!(sanitize_html_filename("CON").starts_with("embed_"));
     assert_eq!(sanitize_html_filename("../evil/chart"), "chart.html");
+
+    // Linked source-directory HTML (`file://`) resolves via `html_embed_display_path_in`
+    // while `html_embed_path_in` (managed boundary for portable/export) still rejects it.
+    let outside_url = markdown::to_file_url(&outside_html).unwrap();
+    assert!(html_embed_path_in(&lib, &outside_url).is_none());
+    match fdl_core::store::html_embed_display_path_in(&lib, &outside_url) {
+        Some(fdl_core::store::HtmlEmbedSource::Linked(p)) => {
+            assert_eq!(p.canonicalize().unwrap(), outside_html.canonicalize().unwrap());
+        }
+        other => panic!("expected Linked external HTML source, got {other:?}"),
+    }
+    match fdl_core::store::html_embed_display_path_in(&lib, ".assets/files/u1/report.html") {
+        Some(fdl_core::store::HtmlEmbedSource::Managed(_)) => {}
+        other => panic!("expected Managed HTML source, got {other:?}"),
+    }
+    let bad_linked = [
+        outside_html.to_string_lossy().to_string(),
+        markdown::to_file_url(&outside_txt).unwrap(),
+        format!("{outside_url}?x=1"),
+        "file://server/share/report.html".to_string(),
+        "file:////server/share/report.html".to_string(),
+        "file:///C:/a/../outside.html".to_string(),
+        "https://example.com/report.html".to_string(),
+    ];
+    for bad in &bad_linked {
+        assert!(
+            fdl_core::store::html_embed_display_path_in(&lib, bad).is_none(),
+            "MUST reject invalid linked HTML src: {bad}"
+        );
+    }
+    // Linked HTML in Markdown (including spaces and `#` in filename) keeps its `file://` URL across write/parse round-trip.
+    let tricky_html = base.join("exp #1 report.html");
+    std::fs::write(&tricky_html, "<html><body>ok</body></html>").unwrap();
+    let tricky_url = markdown::to_file_url(&tricky_html).unwrap();
+    let linked_doc = Document {
+        blocks: vec![
+            Block::new(
+                BlockKind::HtmlEmbed(HtmlEmbed::new(outside_url.clone(), "outside.html")),
+                RichText::default(),
+            ),
+            Block::new(
+                BlockKind::HtmlEmbed(HtmlEmbed::new(tricky_url.clone(), "exp #1 report.html")),
+                RichText::default(),
+            ),
+        ],
+        ..Default::default()
+    };
+    let md_out = markdown::write_file_with(
+        &linked_doc,
+        "",
+        &markdown::Options { dir: Some(&lib), library_dir: Some(&lib), ..Default::default() },
+    )
+    .text;
+    assert!(md_out.contains(&outside_url) && md_out.contains(&tricky_url), "{md_out}");
+    let reparsed = markdown::parse_file(&md_out, "t", None);
+    assert!(matches!(&reparsed.blocks[0].kind, BlockKind::HtmlEmbed(h) if h.src == outside_url));
+    assert!(matches!(&reparsed.blocks[1].kind, BlockKind::HtmlEmbed(h) if h.src == tricky_url));
+    assert!(fdl_core::store::html_embed_display_path_in(&lib, &tricky_url).is_some());
     assert_eq!(sanitize_html_filename("report.htm"), "report.htm");
 
     // Header title does not duplicate selector.

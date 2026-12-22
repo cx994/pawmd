@@ -1218,6 +1218,96 @@ pub fn html_embed_path_in(root: &Path, src: &str) -> Option<PathBuf> {
     Some(canon_file)
 }
 
+/// Resolved local HTML source for display/interaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HtmlEmbedSource {
+    /// Managed copy inside this library's `.assets/` directory.
+    Managed(PathBuf),
+    /// Externally linked local `.html`/`.htm` file referenced via `file://` URL.
+    Linked(PathBuf),
+}
+
+impl HtmlEmbedSource {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Managed(p) | Self::Linked(p) => p,
+        }
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::Managed(p) | Self::Linked(p) => p,
+        }
+    }
+
+    pub fn is_linked(&self) -> bool {
+        matches!(self, Self::Linked(_))
+    }
+}
+
+/// Validate an externally linked local `.html`/`.htm` source (`file://` URL).
+/// Rejects relative paths, `..` traversal, non-`file://` schemes, UNC / Windows
+/// device paths, query/fragment strings, NTFS ADS, non-HTML extensions, and
+/// symlinks / reparse points on the target file.
+pub fn html_embed_linked_path(src: &str) -> Option<PathBuf> {
+    let raw = src.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if !raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+        return None;
+    }
+    let after = &raw[7..];
+    let after_host = if after.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
+        &after[9..]
+    } else {
+        after
+    };
+    if !after_host.starts_with('/') || after_host.starts_with("//") || after_host.contains(['?', '#']) {
+        return None;
+    }
+    let decoded = crate::markdown::percent_decode(after_host);
+    if decoded.chars().any(char::is_control) || decoded.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let path = crate::markdown::file_url(raw)?;
+    let path_str = path.to_string_lossy();
+    if path_str.starts_with("\\\\") || path_str.starts_with("//") {
+        return None;
+    }
+    let bytes = path_str.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive && !matches!(bytes.get(2), Some(b'/' | b'\\')) {
+        return None;
+    }
+    if path_str[if has_drive { 2 } else { 0 }..].contains(':') {
+        return None;
+    }
+    if !path.fs_is_absolute() || !is_html_extension(&path) || is_reparse_or_symlink(&path) {
+        return None;
+    }
+    let canon = path.fs_canonicalize().ok()?;
+    if !canon.fs_is_file() || !is_html_extension(&canon) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Resolve an `HtmlEmbed::src` for in-app preview, picking, and interaction:
+/// managed `.assets/` attachments first, then explicitly linked local `file://`
+/// `.html`/`.htm` files. Portable export and cross-library copy continue to use
+/// `html_embed_path_in` strictly.
+pub fn html_embed_display_path(src: &str) -> Option<HtmlEmbedSource> {
+    html_embed_display_path_in(&Store::active_dir(), src)
+}
+
+pub fn html_embed_display_path_in(root: &Path, src: &str) -> Option<HtmlEmbedSource> {
+    if let Some(p) = html_embed_path_in(root, src) {
+        return Some(HtmlEmbedSource::Managed(p));
+    }
+    html_embed_linked_path(src).map(HtmlEmbedSource::Linked)
+}
+
 /// Bound the actual read as well as metadata: files can grow after inspection.
 pub fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;

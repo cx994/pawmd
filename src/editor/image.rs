@@ -2725,18 +2725,30 @@ pub(crate) fn image_block_linked_file(p: &Path) -> Result<Block, &'static str> {
 }
 
 /// One line of pasted text that is nothing but a local image file path
-/// (`file://` counts): the file to take in, if it is really an image
-/// that exists. WeChat puts such a line in the pasteboard instead of
-/// image data (#252).
+/// (`file://` and Windows `"Copy as path"` quotes count): the file to take in,
+/// if it is really an image that exists. WeChat puts such a line in the
+/// pasteboard instead of image data (#252).
 pub(crate) fn local_image_path(line: &str) -> Option<PathBuf> {
     let p = local_file(line.trim())?;
     is_local_image_file(&p).then_some(p)
+}
+
+/// One line of pasted text that is nothing but an existing local `.html`/`.htm` path.
+pub(crate) fn local_html_path(line: &str) -> Option<PathBuf> {
+    let p = local_file(line.trim())?;
+    is_local_html_file(&p).then_some(p)
 }
 
 /// The file a picture's source names on this computer, if it is an absolute
 /// path: `/…`, Windows' `C:\…`, `C:/…` or `\\server\…`, or a `file://` URL
 /// (`file:///C:/…` on Windows). None for a URL, `data:` or a relative path.
 pub(crate) fn local_file(src: &str) -> Option<PathBuf> {
+    let src = src.trim();
+    let src = src
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| src.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(src);
     // `file://…?lastModify=…` (Obsidian, Typora): the file without the query.
     if let Some(p) = crate::markdown::file_url(src) { return p.fs_is_absolute().then_some(p) }
     let p = Path::new(src);
@@ -2746,6 +2758,10 @@ pub(crate) fn local_file(src: &str) -> Option<PathBuf> {
 pub(crate) fn is_local_image_file(p: &Path) -> bool {
     let ext = p.extension().and_then(|x| x.to_str()).unwrap_or_default().to_ascii_lowercase();
     p.fs_is_absolute() && FORMATS.contains(&ext.as_str()) && p.fs_is_file()
+}
+
+pub(crate) fn is_local_html_file(p: &Path) -> bool {
+    p.fs_is_absolute() && fdl_core::store::is_html_extension(p) && p.fs_is_file()
 }
 
 /// File name of a remote image's download in `assets/remote`.

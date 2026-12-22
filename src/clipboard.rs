@@ -7,6 +7,7 @@ pub struct FakeClipboard {
     pub html: Option<String>,
     pub text: String,
     pub images: Vec<gpui::Image>,
+    pub files: Vec<std::path::PathBuf>,
 }
 
 pub static FAKE_CLIPBOARD: std::sync::Mutex<Option<FakeClipboard>> = std::sync::Mutex::new(None);

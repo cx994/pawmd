@@ -1770,6 +1770,7 @@ impl Editor {
         let viewport = self.list.viewport_bounds();
         *self.html_embed.viewport.borrow_mut() = Some(viewport);
         let html_modals = self.render_html_embed_modals(cx);
+        let paste_modal = self.render_paste_modal(cx);
         self.hover_clipped = self
             .hover
             .and_then(|id| self.block_bounds.borrow().get(&id).copied())
@@ -2105,6 +2106,7 @@ impl Editor {
             .children(find_box)
             .children(lightbox)
             .children(html_modals)
+            .children(paste_modal)
             .children(board)
             .child(root_canvas)
     }

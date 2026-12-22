@@ -8,7 +8,7 @@ use super::render::{Env, R};
 use super::view::{Editor, EditorEvent};
 use crate::design::{Badge, Button, ButtonSize, Dialog, Field, color, scrim};
 use crate::editor_theme::{self as theme, Theme};
-use crate::editor_ui::{ToastKind, icon};
+use crate::editor_ui::{TipExt, ToastKind, icon};
 use crate::html_webview::{self, InteractiveView, PickerNode, PickerView};
 use crate::input::{TextField, TextFieldEvent};
 use crate::model::{Align, Block, BlockId, BlockKind, HtmlEmbed, RichText};
@@ -60,6 +60,7 @@ pub(super) struct ActiveInteractive {
 
 pub(super) struct InsertHtmlModal {
     pub mode_paste: bool,
+    pub link_original: bool,
     pub name_field: Entity<TextField>,
     pub source_field: Entity<TextField>,
     pub selector_field: Entity<TextField>,
@@ -169,11 +170,44 @@ impl HtmlEmbedUi {
     }
 }
 
-/// Resolve an `HtmlEmbed::src` strictly inside the active library's managed
-/// `.assets` directory (only `.html`/`.htm`, no external paths, traversal,
-/// UNC/device paths, or symlinks/reparse points).
+/// Resolve an `HtmlEmbed::src` for display/interaction: managed `.assets/`
+/// attachments first, then explicitly linked local `file://` `.html`/`.htm` files.
+pub fn resolve_embed_source(src: &str) -> Option<fdl_core::store::HtmlEmbedSource> {
+    crate::store::html_embed_display_path(src)
+}
+
+/// Resolve an `HtmlEmbed::src` to a readable local `.html`/`.htm` path on disk.
 pub fn resolve_embed_path(src: &str) -> Option<PathBuf> {
-    crate::store::html_embed_path(src)
+    resolve_embed_source(src).map(|s| s.into_path())
+}
+
+/// Reference a user-selected local `.html`/`.htm` file at its original path on disk
+/// (`file://`) without copying it into `.assets/`, keeping the same size and
+/// single-file sandbox boundaries as managed HTML embeds.
+pub fn link_html_file(src: &Path) -> Result<(String, String), String> {
+    if !fdl_core::store::is_html_extension(src) {
+        return Err(crate::settings::tr("仅支持嵌入 .html 或 .htm 文件", "Only .html or .htm files can be embedded").into());
+    }
+    let meta = std::fs::metadata(src).map_err(|e| format!("无法读取文件：{e}"))?;
+    if !meta.is_file() {
+        return Err("所选路径不是文件".into());
+    }
+    if meta.len() > fdl_core::store::HTML_EMBED_MAX_BYTES {
+        return Err(crate::settings::tr("HTML 文件超过 16 MB 大小限制", "HTML file exceeds the 16 MB size limit").into());
+    }
+    let abs = src.canonicalize().map_err(|e| format!("无法解析文件路径：{e}"))?;
+    let url = crate::markdown::to_file_url(&abs)
+        .ok_or_else(|| crate::settings::tr("无法生成有效的本地文件引用路径", "Failed to build a valid local file reference").to_string())?;
+    if fdl_core::store::html_embed_linked_path(&url).is_none() {
+        return Err(crate::settings::tr("无法引用此 HTML 文件（不支持网络共享路径或符号链接）", "Cannot link this HTML file (UNC paths and symlinks are not allowed)").into());
+    }
+    let name = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("embed.html")
+        .to_string();
+    Ok((url, name))
 }
 
 /// Copy a user-selected local `.html`/`.htm` file into `.assets/files/<uuid>/<name>`
@@ -290,7 +324,9 @@ impl R<'_> {
         let selected = self.selected.contains(&id)
             || (!self.ghost && !ed.core.in_block_mode() && ed.core.sel.is_collapsed() && ed.core.sel.head.block == id);
 
-        let path = resolve_embed_path(&h.src);
+        let source = resolve_embed_source(&h.src);
+        let is_linked = source.as_ref().is_some_and(|s| s.is_linked());
+        let path = source.map(|s| s.into_path());
         let inspected = path
             .as_deref()
             .map(|p| html_webview::inspect_cached(p, h.selector.as_deref()));
@@ -418,6 +454,7 @@ impl R<'_> {
                             .text_color(Theme::text())
                             .child(header_title),
                     )
+                    .when(is_linked, |d| d.child(Badge::outline(crate::settings::tr("引用", "Linked"))))
                     .when(show_sel_badge, |d| d.child(Badge::outline(sel_badge_text)))
                     .when(drag.is_some(), |d| d.child(Badge::primary(format!("{:.0} × {:.0}", frame_w, frame_h))))
                     .when(has_scripts, |d| {
@@ -464,6 +501,49 @@ impl R<'_> {
                                 )
                             }
                         })
+                        .when(is_linked && path.is_some(), |row| {
+                            let p = path.clone().unwrap();
+                            let p_reload = p.clone();
+                            let p_open = p.clone();
+                            let p_reveal = p.clone();
+                            let p_loc = p.clone();
+                            row.child(
+                                Button::ghost(("html-reload", id.0))
+                                    .sized(ButtonSize::Xs)
+                                    .editor_icon("image-reset")
+                                    .tip_above(crate::settings::tr("刷新原文件预览", "Reload Original"), None)
+                                    .on_click(cx.listener(move |e, _, _, cx| {
+                                        e.reload_html_embed(&p_reload, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::ghost(("html-open-orig", id.0))
+                                    .sized(ButtonSize::Xs)
+                                    .editor_icon("eye-open")
+                                    .tip_above(crate::settings::tr("打开原文件", "Open Original"), None)
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_with_system(&p_open);
+                                    }),
+                            )
+                            .child(
+                                Button::ghost(("html-reveal-orig", id.0))
+                                    .sized(ButtonSize::Xs)
+                                    .icon("folder")
+                                    .tip_above(crate::local_folders::show_in_files(), None)
+                                    .on_click(move |_, _, cx| {
+                                        cx.reveal_path(&p_reveal);
+                                    }),
+                            )
+                            .child(
+                                Button::ghost(("html-localize", id.0))
+                                    .sized(ButtonSize::Xs)
+                                    .icon("import")
+                                    .tip_above(crate::settings::tr("转为库内副本（便于导出文档包）", "Copy into library (for portable export)"), None)
+                                    .on_click(cx.listener(move |e, _, window, cx| {
+                                        e.localize_linked_html(id, &p_loc, window, cx);
+                                    })),
+                            )
+                        })
                         .when(path.is_some() && cached.is_some(), |row| {
                             row.child(
                                 Button::ghost(("html-region", id.0))
@@ -507,6 +587,17 @@ impl R<'_> {
             });
 
         let body: AnyElement = if path.is_none() {
+            let missing_msg = if h.src.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+                crate::settings::tr(
+                    "引用的本地 HTML 文件不存在、已移动或无法访问",
+                    "Referenced local HTML file is missing, moved, or inaccessible",
+                )
+            } else {
+                crate::settings::tr(
+                    "HTML 附件不可用或不在当前笔记库受管理附件目录内（仅允许库内或 file:// 引用本地 .html/.htm）",
+                    "HTML attachment is unavailable or outside this library's managed .assets directory (only local .html/.htm attachments or file:// references are allowed)",
+                )
+            };
             div()
                 .size_full()
                 .flex()
@@ -517,10 +608,7 @@ impl R<'_> {
                 .px(px(16.))
                 .text_size(px(13.))
                 .text_color(Theme::danger())
-                .child(crate::settings::tr(
-                    "HTML 附件不可用或不在当前笔记库受管理附件目录内（仅允许库内 .html/.htm）",
-                    "HTML attachment is unavailable or outside this library's managed .assets directory (only local .html/.htm attachments are allowed)",
-                ))
+                .child(missing_msg)
                 .child(div().text_size(px(11.5)).text_color(Theme::text_caption()).child(h.src.clone()))
                 .into_any_element()
         } else if let Some(err) = &prepare_err {
@@ -869,7 +957,7 @@ impl Editor {
         let occluded = self.menu.is_some()
             || self.slash.is_some()
             || self.find.is_some()
-            || self.html_embed.has_modal()
+            || self.has_modal()
             || self.board_block_open()
             || self.table_block_open();
         let mut stale_reason: Option<&'static str> = None;
@@ -1189,6 +1277,38 @@ impl Editor {
         cx.notify();
     }
 
+    fn reload_html_embed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        html_webview::invalidate_html_cache(Some(path));
+        self.html_embed.invalidate_previews();
+        self.toast(crate::settings::tr("已刷新 HTML 原文件预览", "Reloaded HTML preview"), cx);
+        cx.notify();
+    }
+
+    fn localize_linked_html(&mut self, id: BlockId, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(BlockKind::HtmlEmbed(mut embed)) = self.core.kind_of(id).cloned() else { return };
+        match import_html_file(path) {
+            Ok((src, name)) => {
+                embed.src = src;
+                if embed.name.is_empty() {
+                    embed.name = name;
+                }
+                if self.core.set_html_embed(id, embed) {
+                    self.html_embed.invalidate_previews();
+                    if self.html_embed.active.as_ref().is_some_and(|a| a.block_id == id) {
+                        self.deactivate_html_embed(window, cx);
+                    }
+                    self.toast_kind(
+                        ToastKind::Success,
+                        crate::settings::tr("已转为库内副本，现在可以导出文档包", "Copied into library for portable export"),
+                        cx,
+                    );
+                    self.changed_preserving_viewport(window, cx);
+                }
+            }
+            Err(err) => self.toast(&err, cx),
+        }
+    }
+
     // ---- Insert HTML Modal (local file / paste source / reuse in note) ----
 
     pub(super) fn open_insert_html_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1236,6 +1356,7 @@ impl Editor {
         });
         self.html_embed.insert_modal = Some(InsertHtmlModal {
             mode_paste: false,
+            link_original: false,
             name_field,
             source_field,
             selector_field,
@@ -1264,14 +1385,15 @@ impl Editor {
     }
 
     fn pick_local_html_file(&mut self, open_picker: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (sel, lbl) = self
+        let (sel, lbl, link_original) = self
             .html_embed
             .insert_modal
             .as_ref()
-            .map(|m| (m.selector_field.read(cx).text.clone(), m.label_field.read(cx).text.clone()))
+            .map(|m| (m.selector_field.read(cx).text.clone(), m.label_field.read(cx).text.clone(), m.link_original))
             .unwrap_or_default();
+        let load = move |p: &Path| if link_original { link_html_file(p) } else { import_html_file(p) };
         if let Some(picked) = crate::devtools::take_pick().and_then(|v| v.into_iter().next()) {
-            match import_html_file(&picked) {
+            match load(&picked) {
                 Ok((src, name)) => self.insert_html_block(src, name, Some(sel), Some(lbl), open_picker, window, cx),
                 Err(err) => {
                     if let Some(m) = self.html_embed.insert_modal.as_mut() { m.error = Some(err); }
@@ -1290,7 +1412,7 @@ impl Editor {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(p) = paths.into_iter().next() else { return };
-            let _ = this.update_in(cx, |e, window, cx| match import_html_file(&p) {
+            let _ = this.update_in(cx, |e, window, cx| match load(&p) {
                 Ok((src, name)) => e.insert_html_block(src, name, Some(sel), Some(lbl), open_picker, window, cx),
                 Err(err) => {
                     if let Some(m) = e.html_embed.insert_modal.as_mut() { m.error = Some(err); }
@@ -1356,7 +1478,7 @@ impl Editor {
             .collect();
         let box_bounds = Rc::new(RefCell::new(None));
         let epoch = self.html_embed.epoch;
-        let can_two_col = !self.markdown && self.core.doc.blocks.iter().any(|b| b.id == id);
+        let can_two_col = self.core.doc.blocks.iter().any(|b| b.id == id);
         self.html_embed.picker_modal = Some(RegionPickerModal {
             epoch,
             block_id: id,
@@ -1684,6 +1806,7 @@ impl Editor {
 
         if let Some(m) = &self.html_embed.insert_modal {
             let paste = m.mode_paste;
+            let link_orig = m.link_original;
             let src_bytes = m.source_field.read(cx).text.len();
             return Some(
                 scrim()
@@ -1699,8 +1822,8 @@ impl Editor {
                             .w(px(560.))
                             .title(crate::settings::tr("嵌入 HTML 页面或图表", "Embed HTML Page or Chart"))
                             .description(crate::settings::tr(
-                                "将自包含本地 HTML 存入笔记库附件；默认无脚本隔离，可整页嵌入或点选指定图/表容器。",
-                                "Stores self-contained local HTML as a library attachment; sandboxed without scripts by default, supporting whole page or picked regions.",
+                                "支持存入库内副本或直接引用源目录本地 HTML 文件；默认无脚本隔离，可整页嵌入或点选指定图/表容器。",
+                                "Copy into library or link a local HTML file in its original directory; sandboxed without scripts by default, supporting whole page or picked regions.",
                             ))
                             .closable(cx.listener(|e, _, window, cx| {
                                 e.close_html_modals(window, cx);
@@ -1735,6 +1858,38 @@ impl Editor {
                                                     })),
                                             ),
                                     )
+                                    .when(!paste, |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(color::muted_foreground())
+                                                        .child(crate::settings::tr("插入方式：", "Insert mode:")),
+                                                )
+                                                .child(
+                                                    if !link_orig { Button::primary("html-mode-copy") } else { Button::outline("html-mode-copy") }
+                                                        .sized(ButtonSize::Xs)
+                                                        .label(crate::settings::tr("创建库内副本", "Copy into Library"))
+                                                        .on_click(cx.listener(|e, _, _, cx| {
+                                                            if let Some(m) = e.html_embed.insert_modal.as_mut() { m.link_original = false; }
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    if link_orig { Button::primary("html-mode-link") } else { Button::outline("html-mode-link") }
+                                                        .sized(ButtonSize::Xs)
+                                                        .label(crate::settings::tr("引用源目录文件", "Link Original File"))
+                                                        .on_click(cx.listener(|e, _, _, cx| {
+                                                            if let Some(m) = e.html_embed.insert_modal.as_mut() { m.link_original = true; }
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                    })
                                     .when(!paste && !m.existing.is_empty(), |col| {
                                         col.child(
                                             div()
@@ -2215,5 +2370,33 @@ impl Editor {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{link_html_file, resolve_embed_source};
+
+    #[test]
+    fn link_html_file_keeps_source_path_without_copying() {
+        let dir = std::env::temp_dir().join(format!("pawmd-link-html-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("exp report.html");
+        let bad = dir.join("notes.txt");
+        std::fs::write(&file, "<html><body><div id='fig'>ok</div></body></html>").unwrap();
+        std::fs::write(&bad, "plain").unwrap();
+
+        let (url, name) = link_html_file(&file).unwrap();
+        assert_eq!(name, "exp report.html");
+        assert!(url.starts_with("file:///"), "{url}");
+        match resolve_embed_source(&url) {
+            Some(fdl_core::store::HtmlEmbedSource::Linked(p)) => {
+                assert_eq!(p.canonicalize().unwrap(), file.canonicalize().unwrap());
+            }
+            other => panic!("expected Linked source, got {other:?}"),
+        }
+        assert!(link_html_file(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -196,7 +196,26 @@ pub fn keepable(blocks: Vec<Block>) -> Vec<Block> {
             BlockKind::Callout { md, .. } => {
                 if md.is_none() { *md = Some("tip".into()); }
             }
-            BlockKind::Grid | BlockKind::Column { .. } => {
+            BlockKind::Grid => {
+                let mut cols = vec![];
+                for mut col in b.children {
+                    if let BlockKind::Column { ratio } = col.kind {
+                        let mut kids = keepable(std::mem::take(&mut col.children));
+                        if kids.is_empty() { kids.push(Block::text("")); }
+                        col.kind = BlockKind::Column { ratio };
+                        col.children = kids;
+                        cols.push(col);
+                    }
+                }
+                if cols.len() >= 2 {
+                    b.children = cols;
+                    out.push(b);
+                } else {
+                    for col in cols { out.extend(col.children); }
+                }
+                continue;
+            }
+            BlockKind::Column { .. } => {
                 if !b.text.text.is_empty() { out.push(Block { kind: BlockKind::Text, children: vec![], ..b.clone() }); }
                 out.extend(keepable(b.children));
                 continue;
@@ -279,14 +298,18 @@ impl Writer<'_> {
         let mut prev_list = false;
         let mut prev: Option<&BlockKind> = None;
         let mut seq = 0u32;
-        // A grid is what its columns hold, one after another, as it reads back: with the blocks around it.
-        fn flat<'a>(bs: &'a [Block], out: &mut Vec<&'a Block>) {
+        // Nested grids cannot exist in Markdown; top-level grids serialize as `<!-- paw:columns -->`.
+        fn flat<'a>(bs: &'a [Block], depth: usize, out: &mut Vec<&'a Block>) {
             for b in bs {
-                if b.kind == BlockKind::Grid { b.children.iter().for_each(|c| flat(&c.children, out)) } else { out.push(b) }
+                if depth > 0 && b.kind == BlockKind::Grid {
+                    b.children.iter().for_each(|c| flat(&c.children, depth, out))
+                } else {
+                    out.push(b)
+                }
             }
         }
         let mut blocks = vec![];
-        flat(bs, &mut blocks);
+        flat(bs, self.depth, &mut blocks);
         for b in blocks {
             let list = b.kind.is_list();
             // Different kinds of list are separate lists.
@@ -470,6 +493,38 @@ impl Writer<'_> {
                 None => String::new(),
             },
             BlockKind::Table(t) => table(t, self.opts.file, &mut |k| self.object_link(k)),
+            BlockKind::Grid if self.depth == 0
+                && (2..=crate::editor::core::MAX_COLUMNS).contains(&b.children.len())
+                && b.children.iter().all(|c| matches!(c.kind, BlockKind::Column { .. })) =>
+            {
+                let ratios: Vec<f32> = b.children.iter().map(|c| match c.kind { BlockKind::Column { ratio } => ratio, _ => 0.5 }).collect();
+                let eq = 1. / ratios.len() as f32;
+                let show_ratios = ratios.iter().any(|r| (*r - eq).abs() > 1e-3);
+                let mut out = if show_ratios {
+                    let fmt = |v: f32| if v.fract() == 0. { format!("{}", v as i64) } else { format!("{}", (v * 1000.).round() / 1000.) };
+                    let list: Vec<String> = ratios.iter().map(|&r| fmt(r)).collect();
+                    format!("<!-- paw:columns ratios=\"{}\" -->\n", list.join(","))
+                } else {
+                    String::from("<!-- paw:columns -->\n")
+                };
+                self.depth += 1;
+                for (ci, col) in b.children.iter().enumerate() {
+                    if ci > 0 {
+                        out.push_str("<!-- paw:col -->\n");
+                    }
+                    let body = self.blocks(&col.children);
+                    if !body.is_empty() {
+                        out.push_str(&body);
+                        out.push('\n');
+                    } else if self.opts.file {
+                        out.push_str(BLANK);
+                        out.push('\n');
+                    }
+                }
+                self.depth -= 1;
+                out.push_str("<!-- paw:end -->");
+                out
+            }
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.
             BlockKind::Countdown(_) => String::new(),
@@ -657,9 +712,15 @@ impl Writer<'_> {
     }
 
     /// In-place path writing for `HtmlEmbed`: only copies attachments out of `.assets`
-    /// when `src` passes the unified managed HTML attachment boundary.
+    /// when `src` passes the unified managed HTML attachment boundary; explicit `file://`
+    /// linked HTML files keep their original URL verbatim.
     fn keep_html_embed(&mut self, src: &str) -> String {
         let root = self.opts.library_dir.map(Path::to_path_buf).unwrap_or_else(crate::store::Store::active_dir);
+        if src.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+            && crate::store::html_embed_path_in(&root, src).is_none()
+        {
+            return src.to_string();
+        }
         if (self.opts.base.is_some() || self.opts.attach.is_some())
             && crate::store::html_embed_path_in(&root, src).is_none()
         {
@@ -2056,7 +2117,10 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
             }
             BlockKind::Code { caption, wrap, show_code, .. } if caption.is_some() || *wrap || *show_code => add(Loss::CodeOptions),
             BlockKind::Callout { .. } => add(Loss::Callout),
-            BlockKind::Grid | BlockKind::Column { .. } => add(Loss::Grid),
+            BlockKind::Grid | BlockKind::Column { .. } => {
+                if cell { add(Loss::Grid); }
+                lost_in(&b.children, cell, out);
+            }
             BlockKind::Table(t) => {
                 let rich = |c: &TableCell| c.colspan > 1 || c.rowspan > 1 || c.bg.is_some() || c.valign.is_some()
                     || c.blocks.iter().filter(|b| !b.text.text.trim().is_empty() || !matches!(b.kind, BlockKind::Text)).count() > 1
@@ -2175,8 +2239,9 @@ mod tests {
             assert_eq!(norm(&d) != norm(&back), !lost.is_empty(), "{lost:?}\n{}\nread back as\n{}", norm(&d), norm(&back));
             seen.extend(lost);
         }
-        // Every kind of loss is met above, except the document's icon and cover.
-        assert_eq!(seen.len(), Loss::Unknown as usize, "{seen:?}");
+        // Every kind of loss is met above, except the document's icon/cover and Grid (which now round-trips via `<!-- paw:columns -->`).
+        assert!(!seen.contains(&Loss::Grid), "{seen:?}");
+        assert_eq!(seen.len(), Loss::Unknown as usize - 1, "{seen:?}");
         let doc = crate::docxml::parse(&fixture).unwrap();
         assert!(losses(&doc).contains(&Loss::IconCover));
     }
@@ -2428,13 +2493,13 @@ mod tests {
         assert!(doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Countdown(_))), "{:?}", doc.blocks);
         let kept = keepable(doc.blocks);
         let out = crate::docxml::serialize(&Document { blocks: kept.clone(), ..Default::default() });
-        assert!(out.contains("<time") && !out.contains("<button") && out.contains("<callout") && out.contains("md-type=\"tip\"") && !out.contains("<grid") && !out.contains("<countdown"), "{out}");
+        assert!(out.contains("<time") && !out.contains("<button") && out.contains("<callout") && out.contains("md-type=\"tip\"") && out.contains("<grid") && !out.contains("<countdown"), "{out}");
         assert!(out.contains("<p>提示</p>") && out.contains("<p>左</p>") && out.contains("<blockquote>") && out.contains("<latex>x^2</latex>"), "{out}");
         // Saved as Markdown and read back, nothing more goes missing.
         let md = write_file(&Document { blocks: kept.clone(), ..Default::default() }, "", None);
-        assert!(md.contains("> [!tip]"), "{md}");
+        assert!(md.contains("> [!tip]") && md.contains("<!-- paw:columns -->"), "{md}");
         let back = crate::docxml::serialize(&parse_file(&md, "", None));
-        assert!(back.contains("<callout") && back.contains("提示"), "{back}");
+        assert!(back.contains("<callout") && back.contains("提示") && back.contains("<grid>"), "{back}");
         assert_eq!(back.matches("<p>").count(), out.matches("<p>").count(), "{md}");
     }
 
@@ -3050,14 +3115,34 @@ mod tests {
         assert_eq!(crate::paste::markdown_to_blocks("> > a\n", Default::default())[0].children[0].kind, BlockKind::Text);
     }
 
-    /// Found by the format fuzzer: a grid was written apart from the blocks around it, list items
-    /// in it and next to it as separate lists, which read back (the grid gone) as one.
+    /// A top-level grid serializes as `<!-- paw:columns -->` and round-trips cleanly
+    /// alongside surrounding lists without merging them.
     #[test]
     fn a_grid_is_written_with_the_blocks_around_it() {
         let doc = crate::docxml::parse("<title></title><checkbox done=\"false\">a</checkbox><grid><column width-ratio=\"0.5\"><checkbox done=\"true\">b</checkbox></column><column width-ratio=\"0.5\"><ol><li>c</li></ol></column></grid><ol><li>d</li></ol>").unwrap();
         let md = write_file(&doc, "", None);
-        assert_eq!(md, "- [ ] a\n- [x] b\n\n1. c\n2. d\n");
+        assert_eq!(md, "- [ ] a\n\n<!-- paw:columns -->\n- [x] b\n<!-- paw:col -->\n1. c\n<!-- paw:end -->\n\n1. d\n");
         assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
+    }
+
+    #[test]
+    fn markdown_side_by_side_images_and_ratios_round_trip() {
+        let src = "<!-- paw:columns -->\n![左图](left.png)\n<!-- paw:col -->\n![右图](right.png)\n<!-- paw:end -->\n\n<!-- paw:columns ratios=\"0.35,0.65\" -->\n<img src=\"a.png\" width=\"240\">\n<!-- paw:col -->\n```markdown\n<!-- paw:end -->\n```\n<!-- paw:end -->\n";
+        let doc = parse_file(src, "page", None);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Grid);
+        assert_eq!(doc.blocks[0].children.len(), 2);
+        assert!(matches!(doc.blocks[0].children[0].children[0].kind, BlockKind::Image { .. }));
+        assert!(matches!(doc.blocks[0].children[1].children[0].kind, BlockKind::Image { .. }));
+        assert_eq!(doc.blocks[1].kind, BlockKind::Grid);
+        assert!(matches!(doc.blocks[1].children[0].kind, BlockKind::Column { ratio } if (ratio - 0.35).abs() < 1e-4));
+        assert!(matches!(doc.blocks[1].children[1].kind, BlockKind::Column { ratio } if (ratio - 0.65).abs() < 1e-4));
+        assert!(matches!(doc.blocks[1].children[1].children[0].kind, BlockKind::Code { .. }));
+        assert_eq!(write_file(&doc, "", None), src);
+        let saved = write_file_with(&doc, "", &Options { original: Some(src), ..Default::default() }).text;
+        assert_eq!(saved, src);
+        let broken = parse_file("<!-- paw:columns -->\nhello\n", "page", None);
+        assert_eq!(broken.blocks[0].kind, BlockKind::Text);
     }
 
     /// Found by the format fuzzer: a table's caption was written as it is, `_=` or `*a*` read back

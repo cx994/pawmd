@@ -360,6 +360,7 @@ pub struct Editor {
     pub(super) rm: super::reminder::RmUi,
     pub(super) file: super::file::FileUi,
     pub(super) html_embed: super::html_embed::HtmlEmbedUi,
+    pub(super) paste_modal: Option<PasteFilesModal>,
     /// Numbers of auto-numbered headings, refreshed each frame.
     pub(super) heading_orders: rustc_hash::FxHashMap<BlockId, String>,
     /// (rows, cols) under the pointer in the "+" panel's table / column size picker.
@@ -617,6 +618,7 @@ impl Editor {
             img: super::image::ImageUi::new(window.window_handle(), cx),
             file: super::file::FileUi::new(),
             html_embed: super::html_embed::HtmlEmbedUi::new(),
+            paste_modal: None,
             heading_orders: Default::default(),
             size_pick: (0, 0),
             modified,
@@ -2202,6 +2204,10 @@ impl Editor {
     }
 
     fn on_escape(&mut self, _: &k::Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paste_modal.is_some() {
+            self.close_paste_modal(window, cx);
+            return;
+        }
         if self.html_embed.has_modal() {
             self.close_html_modals(window, cx);
             return;
@@ -2410,12 +2416,16 @@ impl Editor {
             }
             (None, None) => return,
         };
-        // A macOS file copy (including WeChat) can contain only native file
-        // references. GPUI returns these before looking for bitmap data.
-        let file_refs = item.as_ref().and_then(|item| item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::ExternalPaths(files) => Some(files.paths()),
+        // File copies from Finder/Explorer carry native ExternalPaths (alongside
+        // synthesized Image entries on Windows).
+        let file_refs: Option<Vec<std::path::PathBuf>> = match (&fake, &item) {
+            (Some(f), _) if !f.files.is_empty() => Some(f.files.clone()),
+            (None, Some(item)) => item.entries().iter().find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(files) => Some(files.paths().to_vec()),
+                _ => None,
+            }),
             _ => None,
-        }));
+        };
         if self.core.in_block_mode() {
             // Paste after the selected blocks.
             if let Some(last) = self.core.block_sel_ids().last().copied() {
@@ -2463,11 +2473,14 @@ impl Editor {
             }
         } else if let Some(b) = internal {
             self.core.paste_blocks(clean(b));
-        } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty() && !f.iter().all(|p| super::image::is_local_image_file(p))) {
-            let files = files.to_vec();
+        } else if let Some(files) = file_refs.filter(|f| rich_target && !f.is_empty()) {
             self.slash = None;
             if files.iter().all(|p| p.fs_is_dir()) {
                 self.insert_folder_links(&files, None, window, cx);
+                return;
+            }
+            if let Some(modal) = classify_pasted_paths(&files) {
+                self.open_paste_modal(modal, window, cx);
                 return;
             }
             let target = self.caret_drop();
@@ -2491,30 +2504,11 @@ impl Editor {
                 blocks.push(Block::text(""));
                 self.core.paste_blocks(blocks);
             }
+        } else if let Some(modal) = text.as_deref().filter(|_| rich_target).and_then(classify_pasted_path_text) {
+            self.open_paste_modal(modal, window, cx);
+            return;
         } else {
-            let files = if !rich_target {
-                None
-            } else if let Some(paths) = file_refs.filter(|paths| !paths.is_empty()) {
-                paths.iter().all(|p| super::image::is_local_image_file(p)).then(|| paths.to_vec())
-            } else {
-                text.as_deref().and_then(|s| {
-                    s.lines().map(str::trim).filter(|line| !line.is_empty())
-                        .map(super::image::local_image_path).collect::<Option<Vec<_>>>()
-                }).filter(|paths| !paths.is_empty())
-            };
-            if let Some(files) = files {
-                let mut blocks = Vec::new();
-                for file in files {
-                    match super::image::image_block_from_file(&file) {
-                        Ok(b) => blocks.push(b),
-                        Err(msg) => self.toast(msg, cx),
-                    }
-                }
-                if !blocks.is_empty() {
-                    blocks.push(Block::text(""));
-                    self.core.paste_blocks(blocks);
-                }
-            } else if let Some(dirs) = text.as_deref().filter(|_| rich_target).and_then(|s| {
+            if let Some(dirs) = text.as_deref().filter(|_| rich_target).and_then(|s| {
                 s.lines().map(str::trim).filter(|line| !line.is_empty())
                     .map(super::link::local_folder_path).collect::<Option<Vec<_>>>()
             }).filter(|paths| !paths.is_empty()) {
@@ -2793,7 +2787,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_tab))
             .on_action(guard(cx, Self::on_shift_tab))
             .on_action(cx.listener(|e, a: &k::Escape, w, cx| {
-                if e.html_embed.has_modal() || e.has_active_html_embed() || (e.cd.dialog.is_none() && !e.tables_focused(w, cx)) {
+                if e.has_modal() || e.has_active_html_embed() || (e.cd.dialog.is_none() && !e.tables_focused(w, cx)) {
                     e.on_escape(a, w, cx);
                 } else {
                     cx.propagate();
@@ -3648,12 +3642,225 @@ fn guard<A: Action, F: Fn(&mut Editor, &A, &mut Window, &mut Context<Editor>) + 
     f: F,
 ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
     cx.listener(move |e, a: &A, w, cx| {
-        if e.cd.dialog.is_none() && !e.html_embed.has_modal() && !e.tables_focused(w, cx) {
+        if e.cd.dialog.is_none() && !e.has_modal() && !e.tables_focused(w, cx) {
             f(e, a, w, cx)
         } else {
             cx.propagate()
         }
     })
+}
+
+/// Pending `Ctrl+V` paste of local image and/or HTML files waiting for the user
+/// to choose between copying into `.assets/` or linking the original paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PasteFilesModal {
+    pub images: Vec<std::path::PathBuf>,
+    pub htmls: Vec<std::path::PathBuf>,
+    pub others: Vec<std::path::PathBuf>,
+}
+
+pub(super) fn classify_pasted_paths(paths: &[std::path::PathBuf]) -> Option<PasteFilesModal> {
+    let mut images = Vec::new();
+    let mut htmls = Vec::new();
+    let mut others = Vec::new();
+    for p in paths {
+        if super::image::is_local_image_file(p) {
+            images.push(p.clone());
+        } else if super::image::is_local_html_file(p) {
+            htmls.push(p.clone());
+        } else {
+            others.push(p.clone());
+        }
+    }
+    (!images.is_empty() || !htmls.is_empty()).then_some(PasteFilesModal { images, htmls, others })
+}
+
+pub(super) fn classify_pasted_path_text(text: &str) -> Option<PasteFilesModal> {
+    let mut images = Vec::new();
+    let mut htmls = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(p) = super::image::local_image_path(line) {
+            images.push(p);
+        } else {
+            htmls.push(super::image::local_html_path(line)?);
+        }
+    }
+    (!images.is_empty() || !htmls.is_empty()).then_some(PasteFilesModal { images, htmls, others: vec![] })
+}
+
+impl Editor {
+    pub fn has_modal(&self) -> bool {
+        self.html_embed.has_modal() || self.paste_modal.is_some()
+    }
+
+    fn open_paste_modal(&mut self, modal: PasteFilesModal, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_html_webviews(window, cx);
+        self.slash = None;
+        self.menu = None;
+        self.paste_modal = Some(modal);
+        cx.notify();
+    }
+
+    fn close_paste_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.paste_modal.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn commit_paste_modal(&mut self, link: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.paste_modal.take() else { return };
+        let mut blocks = Vec::new();
+        for p in &modal.images {
+            let res = if link {
+                super::image::image_block_linked_file(p)
+            } else {
+                super::image::image_block_from_file(p)
+            };
+            match res {
+                Ok(b) => blocks.push(b),
+                Err(msg) => self.toast(msg, cx),
+            }
+        }
+        for p in &modal.htmls {
+            let res = if link {
+                super::html_embed::link_html_file(p)
+            } else {
+                super::html_embed::import_html_file(p)
+            };
+            match res {
+                Ok((src, name)) => blocks.push(Block::new(BlockKind::HtmlEmbed(HtmlEmbed::new(src, name)), RichText::default())),
+                Err(msg) => self.toast(&msg, cx),
+            }
+        }
+        let inserted = !blocks.is_empty();
+        if inserted {
+            blocks.push(Block::text(""));
+            self.core.paste_blocks(blocks);
+        }
+        if !modal.others.is_empty() {
+            let target = self.caret_drop();
+            self.insert_files(&modal.others, target, window, cx);
+        }
+        if let Some(msg) = self.core.notice.take() {
+            self.toast(msg, cx);
+        }
+        window.focus(&self.focus, cx);
+        if inserted {
+            self.changed(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_paste_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::design::{Badge, Button, Dialog, color, scrim};
+        use gpui::prelude::FluentBuilder;
+        let m = self.paste_modal.as_ref()?;
+        let all: Vec<&std::path::PathBuf> = m.images.iter().chain(&m.htmls).collect();
+        let shown: Vec<String> = all
+            .iter()
+            .take(4)
+            .map(|p| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let parent = p.parent().and_then(|d| d.to_str()).unwrap_or("");
+                if parent.is_empty() { name.to_string() } else { format!("{name}  ({parent})") }
+            })
+            .collect();
+        let extra = all.len().saturating_sub(shown.len());
+        let title = match (m.images.is_empty(), m.htmls.is_empty()) {
+            (false, true) => crate::settings::tr("粘贴本地图片：创建副本还是引用？", "Paste Local Image: Copy or Link?"),
+            (true, false) => crate::settings::tr("粘贴本地 HTML：创建副本还是引用？", "Paste Local HTML: Copy or Link?"),
+            _ => crate::settings::tr("粘贴本地图片与 HTML：创建副本还是引用？", "Paste Local Images & HTML: Copy or Link?"),
+        };
+        Some(
+            scrim()
+                .on_key_down(cx.listener(|e, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        e.close_paste_modal(window, cx);
+                    }
+                }))
+                .child(
+                    Dialog::new("paste-copy-or-link")
+                        .w(px(480.))
+                        .title(title)
+                        .description(crate::settings::tr(
+                            "「创建副本」会复制到笔记库 .assets/（源文件移动不影响，支持导出文档包）；「引用原文件」保留源目录路径，源文件更新后可直接刷新。",
+                            "\"Create Copy\" saves into the library .assets/ (safe if original moves, portable export ready); \"Link Original\" keeps the source path so updates reload in place.",
+                        ))
+                        .closable(cx.listener(|e, _, window, cx| {
+                            e.close_paste_modal(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .when(!m.images.is_empty(), |r| {
+                                            r.child(Badge::outline(crate::localized_format!("{} 张图片", "{} image(s)", m.images.len())))
+                                        })
+                                        .when(!m.htmls.is_empty(), |r| {
+                                            r.child(Badge::outline(crate::localized_format!("{} 个 HTML 文件", "{} HTML file(s)", m.htmls.len())))
+                                        })
+                                        .when(!m.others.is_empty(), |r| {
+                                            r.child(Badge::new(crate::localized_format!("{} 个其他文件", "{} other file(s)", m.others.len())))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .p(px(8.))
+                                        .rounded(px(crate::design::R))
+                                        .border_1()
+                                        .border_color(color::border())
+                                        .bg(color::muted())
+                                        .children(shown.into_iter().map(|line| {
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(color::foreground())
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(line)
+                                        }))
+                                        .when(extra > 0, |col| {
+                                            col.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(color::muted_foreground())
+                                                    .child(crate::localized_format!("… 及另外 {} 个文件", "… and {} more", extra)),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .footer(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(Button::outline("paste-cancel").label(crate::settings::tr("取消", "Cancel")).on_click(cx.listener(|e, _, window, cx| {
+                                    e.close_paste_modal(window, cx);
+                                })))
+                                .child(Button::outline("paste-link").label(crate::settings::tr("引用原文件", "Link Original")).on_click(cx.listener(|e, _, window, cx| {
+                                    e.commit_paste_modal(true, window, cx);
+                                })))
+                                .child(Button::primary("paste-copy").label(crate::settings::tr("创建副本", "Create Copy")).on_click(cx.listener(|e, _, window, cx| {
+                                    e.commit_paste_modal(false, window, cx);
+                                }))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 impl Editor { pub(crate) fn refresh_theme(&mut self) { self.items_key = None; self.menu = None; } }
@@ -3668,3 +3875,37 @@ fn new_table_file() -> Option<String> {
 }
 #[cfg(target_family = "wasm")]
 fn new_table_file() -> Option<String> { None }
+
+#[cfg(test)]
+mod paste_modal_tests {
+    use super::{classify_pasted_path_text, classify_pasted_paths};
+
+    #[test]
+    fn classifies_local_images_htmls_and_windows_quoted_paths() {
+        let dir = std::env::temp_dir().join(format!("pawmd-paste-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("fig 1.png");
+        let html = dir.join("report.html");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&img, b"fake").unwrap();
+        std::fs::write(&html, b"<html><body>ok</body></html>").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        let got = classify_pasted_paths(&[img.clone(), html.clone(), txt.clone()]).unwrap();
+        assert_eq!(got.images, vec![img.clone()]);
+        assert_eq!(got.htmls, vec![html.clone()]);
+        assert_eq!(got.others, vec![txt.clone()]);
+
+        assert!(classify_pasted_paths(std::slice::from_ref(&txt)).is_none());
+
+        let quoted = format!("\"{}\"\n\"{}\"", img.display(), html.display());
+        let from_text = classify_pasted_path_text(&quoted).unwrap();
+        assert_eq!(from_text.images, vec![img.clone()]);
+        assert_eq!(from_text.htmls, vec![html.clone()]);
+
+        assert!(classify_pasted_path_text("hello world").is_none());
+        assert!(classify_pasted_path_text(&format!("{}\nnot a path", img.display())).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

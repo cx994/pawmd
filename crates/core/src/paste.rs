@@ -1174,6 +1174,11 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             i += 1;
             continue;
         }
+        if top_level && !off.code_divider && let Some((grid, used)) = paw_columns_block(&lines[i..], off) {
+            out.push(grid);
+            i += used;
+            continue;
+        }
         if !off.code_divider && let Some(embed) = paw_html_block(&lines[i..]) {
             out.push(Block::new(BlockKind::HtmlEmbed(embed), RichText::default()));
             i += 2;
@@ -1289,13 +1294,113 @@ fn paw_html_block(lines: &[&str]) -> Option<HtmlEmbed> {
         }
         s = val_rest[close + 1..].trim_start();
     }
-    let src = crate::markdown::percent_decode(src);
+    let src = if src.contains("://") {
+        src.to_string()
+    } else {
+        crate::markdown::percent_decode(src)
+    };
     let name = if name.is_empty() {
         std::path::Path::new(&src).file_name().and_then(|n| n.to_str()).unwrap_or("embed.html").to_string()
     } else {
         name
     };
     Some(HtmlEmbed { src, name, selector, label, width, height })
+}
+
+/// Multi-column layout marker (`BlockKind::Grid`), used for side-by-side images,
+/// 2-column HTML embeds, and general columns in Markdown files:
+/// ```markdown
+/// <!-- paw:columns ratios="0.4,0.6" -->
+/// ![](left.png)
+/// <!-- paw:col -->
+/// ![](right.png)
+/// <!-- paw:end -->
+/// ```
+fn paw_columns_block(lines: &[&str], off: Off) -> Option<(Block, usize)> {
+    let head = lines.first()?.trim();
+    let tail = head.strip_prefix("<!-- paw:columns")?.strip_suffix("-->")?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut parsed_ratios: Option<Vec<f32>> = None;
+    let mut s = tail.trim();
+    while !s.is_empty() {
+        let eq = s.find('=')?;
+        let key = s[..eq].trim();
+        let after_eq = s[eq + 1..].trim_start();
+        let val_rest = after_eq.strip_prefix('"')?;
+        let close = val_rest.find('"')?;
+        let val = &val_rest[..close];
+        if key == "ratios" {
+            let rs: Option<Vec<f32>> = val
+                .split(',')
+                .map(|part| part.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.))
+                .collect();
+            parsed_ratios = rs;
+        }
+        s = val_rest[close + 1..].trim_start();
+    }
+
+    let mut cols: Vec<Vec<&str>> = vec![vec![]];
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut end_idx = None;
+    for (idx, &raw) in lines.iter().enumerate().skip(1) {
+        if let Some((fc, n)) = open_fence {
+            if let Some((c2, n2, rest)) = fence(raw) && c2 == fc && n2 >= n && rest.is_empty() {
+                open_fence = None;
+            }
+            cols.last_mut().unwrap().push(raw);
+            continue;
+        }
+        if let Some((fc, n, _)) = fence(raw) {
+            open_fence = Some((fc, n));
+            cols.last_mut().unwrap().push(raw);
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed == "<!-- paw:col -->" {
+            cols.push(vec![]);
+        } else if trimmed == "<!-- paw:end -->" {
+            end_idx = Some(idx);
+            break;
+        } else {
+            cols.last_mut().unwrap().push(raw);
+        }
+    }
+    let end_idx = end_idx?;
+    let n = cols.len();
+    if !(2..=crate::editor::core::MAX_COLUMNS).contains(&n) {
+        return None;
+    }
+    let min_r = crate::editor::core::MIN_COLUMN_RATIO;
+    let ratios = match parsed_ratios {
+        Some(rs) if rs.len() == n => {
+            let sum: f32 = rs.iter().sum();
+            let norm: Vec<f32> = if sum > 0. && (sum - 1.).abs() > 1e-3 {
+                rs.into_iter().map(|r| r / sum).collect()
+            } else {
+                rs
+            };
+            if norm.iter().all(|&r| r >= min_r) {
+                norm
+            } else {
+                vec![1. / n as f32; n]
+            }
+        }
+        _ => vec![1. / n as f32; n],
+    };
+    let children: Vec<Block> = cols
+        .into_iter()
+        .zip(ratios)
+        .map(|(col_lines, ratio)| {
+            let mut kids = md_blocks(&col_lines, off, None, false);
+            if kids.is_empty() {
+                kids.push(Block::text(""));
+            }
+            Block::new(BlockKind::Column { ratio }, RichText::default()).with_children(kids)
+        })
+        .collect();
+    Some((Block::new(BlockKind::Grid, RichText::default()).with_children(children), end_idx + 1))
 }
 
 /// Obsidian's `![alt|300](…)` / `![alt|300x200](…)`: the alt without its size, and the width.
