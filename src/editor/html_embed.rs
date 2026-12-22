@@ -54,6 +54,9 @@ pub(super) struct ActiveInteractive {
     pub path: PathBuf,
     pub sha256: Arc<str>,
     pub allow_scripts: bool,
+    pub bookmarks: Vec<html_webview::HtmlBookmarkItem>,
+    pub active_bookmark: Option<String>,
+    pub sidebar_open: bool,
     pub view: Option<InteractiveView>,
     pub error: Option<String>,
 }
@@ -468,7 +471,8 @@ impl R<'_> {
                     }),
             )
             .when(!self.ghost, |d| {
-                let can_interact = path.is_some() && cached.is_some() && prepare_err.is_none() && runtime.available();
+                let can_interact = path.is_some() && cached.is_some() && runtime.available();
+                let sidebar_open = ed.html_embed.active.as_ref().is_some_and(|a| a.block_id == id && a.sidebar_open);
                 let path_for_script = path.clone();
                 let sha_for_script = sha256.clone();
                 let name_for_script = h.name.clone();
@@ -565,6 +569,15 @@ impl R<'_> {
                         .when(can_interact, |row| {
                             if is_active {
                                 row.child(
+                                    Button::ghost(("html-bm-toggle", id.0))
+                                        .sized(ButtonSize::Xs)
+                                        .selected(sidebar_open)
+                                        .label(crate::settings::tr("书签", "Bookmarks"))
+                                        .on_click(cx.listener(|e, _, window, cx| {
+                                            e.toggle_html_bookmark_sidebar(window, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::primary(("html-leave", id.0))
                                         .sized(ButtonSize::Xs)
                                         .label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)"))
@@ -611,6 +624,20 @@ impl R<'_> {
                 .child(missing_msg)
                 .child(div().text_size(px(11.5)).text_color(Theme::text_caption()).child(h.src.clone()))
                 .into_any_element()
+        } else if is_active {
+            let err_msg = ed.html_embed.active.as_ref().and_then(|a| a.error.clone());
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(Theme::bg_body())
+                .text_size(px(12.5))
+                .text_color(if err_msg.is_some() { Theme::danger() } else { Theme::text_caption() })
+                .child(err_msg.unwrap_or_else(|| {
+                    crate::settings::tr("交互网页加载中… 按 Esc 退出交互", "Loading interactive HTML… Press Esc to leave").into()
+                }))
+                .into_any_element()
         } else if let Some(err) = &prepare_err {
             let msg = match err {
                 PrepareError::SelectorNotFound(sel) => crate::localized_format!(
@@ -645,20 +672,6 @@ impl R<'_> {
                 .text_size(px(13.))
                 .text_color(Theme::danger())
                 .child(msg)
-                .into_any_element()
-        } else if is_active {
-            let err_msg = ed.html_embed.active.as_ref().and_then(|a| a.error.clone());
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(Theme::bg_body())
-                .text_size(px(12.5))
-                .text_color(if err_msg.is_some() { Theme::danger() } else { Theme::text_caption() })
-                .child(err_msg.unwrap_or_else(|| {
-                    crate::settings::tr("交互网页加载中… 按 Esc 退出交互", "Loading interactive HTML… Press Esc to leave").into()
-                }))
                 .into_any_element()
         } else {
             match preview_state {
@@ -830,6 +843,24 @@ impl R<'_> {
                 )
         });
 
+        let bookmark_sidebar = if is_active
+            && frame_w >= 380.
+            && let Some(active) = ed.html_embed.active.as_ref().filter(|a| a.block_id == id && a.sidebar_open)
+        {
+            Some(html_webview::render_bookmark_sidebar(
+                "html-bm-sidebar",
+                id,
+                212.,
+                &active.bookmarks,
+                active.active_bookmark.as_deref(),
+                |e: &mut Editor, sel, window, cx| e.jump_html_bookmark(sel, window, cx),
+                move |e: &mut Editor, sel, lbl, window, cx| e.pin_html_bookmark_as_cover(id, sel, lbl, window, cx),
+                cx,
+            ))
+        } else {
+            None
+        };
+
         let card = div()
             .id(("html-embed-card", id.0))
             .relative()
@@ -849,9 +880,20 @@ impl R<'_> {
                     .w_full()
                     .h(px(frame_h))
                     .overflow_hidden()
-                    .child(body)
-                    .children(content_recorder)
-                    .children(right_resize_edge),
+                    .flex()
+                    .flex_row()
+                    .children(bookmark_sidebar)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(body)
+                            .children(content_recorder)
+                            .children(right_resize_edge),
+                    ),
             )
             .children(resize_bar)
             .when(drag.is_some(), |d| {
@@ -975,8 +1017,8 @@ impl Editor {
                 {
                     close_active = true;
                 } else {
-                    match html_webview::inspect_cached(&active.path, active.selector.as_deref()) {
-                        Ok(info) if info.sha256 == active.sha256 && info.selector_err.is_none() => {}
+                    match html_webview::inspect_cached(&active.path, None) {
+                        Ok(info) if info.sha256 == active.sha256 => {}
                         _ => {
                             close_active = true;
                             stale_reason = Some(if active.allow_scripts {
@@ -1095,6 +1137,37 @@ impl Editor {
         self.html_embed.active.is_some()
     }
 
+    /// Append presentation notes at the end of the document as one undoable edit.
+    pub fn append_presentation_blocks(&mut self, blocks: Vec<Block>, window: &mut Window, cx: &mut Context<Self>) {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some(last_id) = self.core.doc.blocks.last().map(|b| b.id) {
+            self.core.insert_blocks_at(blocks, last_id, DropPlace::After);
+        } else {
+            self.core.insert_blocks(blocks);
+        }
+        self.changed_preserving_viewport(window, cx);
+    }
+
+    /// Apply a static cover selector update made from PresentationView's bookmark sidebar.
+    pub fn set_html_cover_from_presentation(
+        &mut self,
+        block_id: BlockId,
+        selector: Option<String>,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(BlockKind::HtmlEmbed(mut h)) = self.core.kind_of(block_id).cloned() else { return };
+        h.selector = selector;
+        h.label = label;
+        if self.core.set_html_embed(block_id, h) {
+            self.html_embed.invalidate_previews();
+            self.changed_preserving_viewport(window, cx);
+        }
+    }
+
     pub(super) fn activate_html_embed(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         if !html_webview::runtime().available() {
             self.toast(html_webview::runtime().message(), cx);
@@ -1107,14 +1180,21 @@ impl Editor {
             self.toast(crate::settings::tr("HTML 附件不可用或不在库内受管理目录中", "HTML attachment is unavailable or outside this library"), cx);
             return;
         };
-        let Ok(info) = html_webview::inspect_cached(&path, embed.selector.as_deref()) else {
+        let Ok(info) = html_webview::inspect_cached(&path, None) else {
             self.toast(crate::settings::tr("无法读取 HTML 附件", "Failed to read HTML attachment"), cx);
             return;
         };
-        if info.selector_err.is_some() {
-            self.toast(crate::settings::tr("当前选区无效或未匹配元素", "Selected CSS region is invalid or missing"), cx);
-            return;
-        }
+        let raw_html = String::from_utf8_lossy(&info.bytes);
+        let bookmarks = html_webview::collect_html_bookmarks(
+            &self.core.doc.blocks,
+            id,
+            &path,
+            embed.selector.as_deref(),
+            embed.label.as_deref(),
+            &raw_html,
+        );
+        let bookmark_selectors: Vec<String> = bookmarks.iter().filter_map(|b| b.selector.clone()).collect();
+        let sidebar_open = bookmarks.len() > 1;
         let allow_scripts = html_webview::is_script_trusted(&path, &info.sha256);
         let parent_hwnd = crate::printing::parent_of(window);
         let epoch = self.html_embed.epoch;
@@ -1127,6 +1207,9 @@ impl Editor {
             path: path.clone(),
             sha256: sha256.clone(),
             allow_scripts,
+            bookmarks,
+            active_bookmark: embed.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            sidebar_open,
             view: None,
             error: None,
         });
@@ -1136,7 +1219,7 @@ impl Editor {
         let bytes = info.bytes;
         let check_path = path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = InteractiveView::open(parent_hwnd, bytes, selector, allow_scripts, false, cx).await;
+            let res = InteractiveView::open(parent_hwnd, bytes, bookmark_selectors, selector, allow_scripts, false, cx).await;
             let _ = this.update_in(cx, |e, window, cx| {
                 let trust_ok = !allow_scripts || html_webview::is_script_trusted(&check_path, &sha256);
                 let still_same = e.html_embed.epoch == epoch
@@ -1184,6 +1267,72 @@ impl Editor {
             }
             window.focus(&self.focus, cx);
             cx.notify();
+        }
+    }
+
+    fn toggle_html_bookmark_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.html_embed.active.as_mut() {
+            active.sidebar_open = !active.sidebar_open;
+            cx.notify();
+            window.refresh();
+        }
+    }
+
+    fn jump_html_bookmark(&mut self, selector: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.html_embed.active.as_mut() {
+            active.active_bookmark = selector.clone();
+            if let Some(v) = &active.view {
+                v.jump_to_bookmark(selector.as_deref());
+                v.focus_webview();
+            }
+            cx.notify();
+            window.refresh();
+        }
+    }
+
+    fn pin_html_bookmark_as_cover(
+        &mut self,
+        id: BlockId,
+        selector: Option<String>,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(BlockKind::HtmlEmbed(mut h)) = self.core.kind_of(id).cloned() else { return };
+        let clean_sel = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let clean_label = if clean_sel.is_some() {
+            label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
+        h.selector = clean_sel.clone();
+        h.label = clean_label;
+        if self.core.set_html_embed(id, h) {
+            if let Some(active) = self.html_embed.active.as_mut()
+                && active.block_id == id
+            {
+                active.selector = clean_sel.clone();
+                active.active_bookmark = clean_sel.clone();
+                for item in &mut active.bookmarks {
+                    item.is_current_cover = item.selector == clean_sel;
+                    if item.is_current_cover {
+                        item.pinned = true;
+                    }
+                }
+                if let Some(v) = &active.view {
+                    v.jump_to_bookmark(clean_sel.as_deref());
+                }
+            }
+            self.html_embed.invalidate_previews();
+            self.changed_preserving_viewport(window, cx);
+            self.toast(
+                if clean_sel.is_some() {
+                    crate::settings::tr("已更新静态封面选区", "Updated static cover region")
+                } else {
+                    crate::settings::tr("已设为整页静态封面", "Set full page as static cover")
+                },
+                cx,
+            );
         }
     }
 

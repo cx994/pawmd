@@ -72,6 +72,7 @@ mod input;
 mod logging;
 mod modes;
 mod presentation;
+mod presentation_ink;
 mod typewriter;
 mod zoom;
 mod import_sources;

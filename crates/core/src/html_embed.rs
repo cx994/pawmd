@@ -28,6 +28,23 @@ pub struct PreparedHtml {
     pub has_scripts: bool,
 }
 
+/// Bookmark anchor resolved inside a full-page interactive HTML document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlBookmarkAnchor {
+    pub selector: String,
+    pub anchor_id: String,
+}
+
+/// Result of preparing a full-page interactive HTML document with bookmark anchors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedInteractiveHtml {
+    pub html: String,
+    pub sha256: String,
+    pub has_scripts: bool,
+    pub initial_anchor: Option<String>,
+    pub anchors: Vec<HtmlBookmarkAnchor>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrepareError {
     EmptySource,
@@ -286,6 +303,84 @@ pub fn prepare_html(raw: &str, opts: &PrepareOptions<'_>) -> Result<PreparedHtml
     Ok(PreparedHtml { html, sha256, matched_summary, has_scripts })
 }
 
+/// Prepare the FULL HTML document for sandboxed interactive viewing (never hides
+/// sibling sections with `ISOLATION_CSS`), injecting non-destructive DOM anchors
+/// so sidebar bookmarks jump via native URL fragments even with scripts disabled.
+pub fn prepare_interactive_html(
+    raw: &str,
+    bookmark_selectors: &[&str],
+    initial_selector: Option<&str>,
+    allow_scripts: bool,
+    presentation_fit: bool,
+) -> Result<PreparedInteractiveHtml, PrepareError> {
+    if raw.len() > MAX_HTML_BYTES {
+        return Err(PrepareError::SourceTooLarge(raw.len()));
+    }
+    if raw.trim().is_empty() {
+        return Err(PrepareError::EmptySource);
+    }
+    let sha256 = sha256_hex(raw.as_bytes());
+    let dom = parse_html_safe(raw)?;
+
+    let mut has_scripts = false;
+    sanitize_tree(&dom.0.document, allow_scripts, &mut has_scripts);
+
+    let mut id_counts = std::collections::HashMap::<String, usize>::new();
+    count_ids(&dom.0.document, &mut id_counts);
+    let mut used_ids: HashSet<String> = id_counts.keys().cloned().collect();
+    let mut next_synth = 0usize;
+
+    let mut ordered_selectors: Vec<String> = Vec::new();
+    let mut seen_sel: HashSet<String> = HashSet::new();
+    let initial_clean = initial_selector.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(sel) = &initial_clean
+        && seen_sel.insert(sel.clone())
+    {
+        ordered_selectors.push(sel.clone());
+    }
+    for raw_sel in bookmark_selectors {
+        let s = raw_sel.trim();
+        if !s.is_empty() && seen_sel.insert(s.to_string()) {
+            ordered_selectors.push(s.to_string());
+        }
+    }
+
+    let mut anchors = Vec::new();
+    let mut initial_anchor = None;
+    for sel_str in ordered_selectors {
+        let Some(parsed) = parse_selector_list(&sel_str) else { continue };
+        let Some(target) = find_first_match(&dom.0.document, &parsed) else { continue };
+        let anchor_id = match get_attr(&target, "id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(existing) => existing,
+            None => {
+                loop {
+                    let cand = format!("paw-bm-{next_synth}");
+                    next_synth += 1;
+                    if used_ids.insert(cand.clone()) {
+                        set_attr(&target, "id", &cand);
+                        break cand;
+                    }
+                }
+            }
+        };
+        set_attr(&target, "data-paw-bm", "1");
+        if initial_clean.as_deref() == Some(sel_str.as_str()) {
+            initial_anchor = Some(anchor_id.clone());
+        }
+        anchors.push(HtmlBookmarkAnchor { selector: sel_str, anchor_id });
+    }
+
+    let mut extra_css = String::from(FULL_PAGE_CSS);
+    extra_css.push_str(INTERACTIVE_BOOKMARK_CSS);
+    if presentation_fit {
+        extra_css.push_str(PRESENTATION_FULL_CSS);
+    }
+
+    inject_head_nodes(&dom.0.document, csp_policy(allow_scripts), Some(&extra_css));
+    let html = serialize_dom(&dom.0);
+    Ok(PreparedInteractiveHtml { html, sha256, has_scripts, initial_anchor, anchors })
+}
+
 /// Inspect raw HTML and return whether it contains scripts, its SHA-256 hash,
 /// and whether `selector` (if any) currently matches a node.
 pub fn inspect_html(raw: &str, selector: Option<&str>) -> Result<(String, bool, Option<String>), PrepareError> {
@@ -465,6 +560,15 @@ body:has([data-paw-embed-fit=\"figure-multi\"]) {\
 
 const FULL_PAGE_CSS: &str = "\
 html, body { max-width: 100%; overflow-x: auto; }\
+";
+
+const INTERACTIVE_BOOKMARK_CSS: &str = "\
+[data-paw-bm] { scroll-margin-top: 18px; }\
+[data-paw-bm]:target {\
+  outline: 2px solid #d97757 !important;\
+  outline-offset: 4px !important;\
+  border-radius: 4px;\
+}\
 ";
 
 const PRESENTATION_TARGET_CSS: &str = "\
@@ -1034,7 +1138,11 @@ fn collect_candidates(
         }
         let id = get_attr(&node, "id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let interesting = t != "body"
-            && (id.is_some() || matches!(t.as_str(), "figure" | "section" | "article" | "table" | "svg" | "main" | "canvas"));
+            && (id.is_some()
+                || matches!(
+                    t.as_str(),
+                    "figure" | "section" | "article" | "table" | "svg" | "main" | "canvas" | "h1" | "h2" | "h3"
+                ));
         let mut next_parent = parent_sel.clone();
         if interesting {
             let selector = build_selector(&node, id_counts);
@@ -1548,5 +1656,40 @@ mod tests {
         let cands = extract_candidates(SAMPLE_HTML);
         assert!(cands.iter().any(|c| c.selector == "#fig-1"));
         assert!(cands.iter().any(|c| c.selector == "#sec-table"));
+    }
+
+    #[test]
+    fn interactive_keeps_full_document_and_resolves_bookmark_anchors() {
+        let res = prepare_interactive_html(
+            SAMPLE_HTML,
+            &["#fig-1", "#sec-table", "main > div.grid > figure.chart:nth-of-type(1)", "#missing"],
+            Some("#sec-table"),
+            false,
+            false,
+        )
+        .unwrap();
+        // Full document preserved: no ISOLATION_CSS hiding siblings.
+        assert!(!res.html.contains("data-paw-embed-ancestor"));
+        assert!(!res.html.contains("display: none !important"));
+        assert!(res.html.contains("id=\"fig-1\""));
+        assert!(res.html.contains("id=\"sec-table\""));
+        // Scripts still stripped when allow_scripts == false.
+        assert!(!res.html.contains("window.__ran"));
+        assert!(res.html.contains("script-src 'none'"));
+        assert_eq!(res.initial_anchor.as_deref(), Some("sec-table"));
+        assert!(res.anchors.iter().any(|a| a.selector == "#fig-1" && a.anchor_id == "fig-1"));
+        assert!(res.anchors.iter().any(|a| a.selector == "#sec-table" && a.anchor_id == "sec-table"));
+        // Missing selector is skipped without aborting full-page interactive view.
+        assert!(!res.anchors.iter().any(|a| a.selector == "#missing"));
+    }
+
+    #[test]
+    fn interactive_synthesizes_anchor_id_when_element_has_none() {
+        let html = "<!doctype html><html><body><section><h2>Results</h2><p>Hi</p></section></body></html>";
+        let res = prepare_interactive_html(html, &["section > h2"], Some("section > h2"), false, false).unwrap();
+        let anchor = res.initial_anchor.as_deref().unwrap();
+        assert!(anchor.starts_with("paw-bm-"));
+        assert!(res.html.contains(&format!("id=\"{anchor}\"")));
+        assert!(res.html.contains("data-paw-bm=\"1\""));
     }
 }

@@ -3,7 +3,7 @@
 //! primary; portable read-only fallbacks on other targets).
 
 #[cfg(target_os = "windows")]
-use fdl_core::html_embed::{PrepareOptions, prepare_html};
+use fdl_core::html_embed::{PrepareOptions, prepare_html, prepare_interactive_html};
 use fdl_core::html_embed::{PrepareError, check_selector, inspect_html, sha256_hex};
 use fdl_core::vfs::PathExt as _;
 use gpui::*;
@@ -376,6 +376,238 @@ pub async fn portable_preview(job: &fdl_core::portable::Capture, cx: &mut AsyncA
     anyhow::bail!("{} · {}", status.message(), crate::settings::tr("没有可打包的静态预览", "No saved preview to package"))
 }
 
+/// Sidebar bookmark item for interactive full-page HTML mode:
+/// Section 1 (`pinned == true`): Top-of-page + selectors pinned by `HtmlEmbed` blocks
+/// in this note pointing to the same HTML file.
+/// Section 2 (`pinned == false`): Auto-extracted structural outline (`extract_candidates`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlBookmarkItem {
+    pub selector: Option<String>,
+    pub label: String,
+    pub pinned: bool,
+    pub is_current_cover: bool,
+}
+
+fn norm_embed_key(p: &Path) -> PathBuf {
+    p.fs_canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn walk_doc_embeds<'a>(blocks: &'a [crate::model::Block], out: &mut Vec<(crate::model::BlockId, &'a crate::model::HtmlEmbed)>) {
+    for b in blocks {
+        if let crate::model::BlockKind::HtmlEmbed(h) = &b.kind {
+            out.push((b.id, h));
+        }
+        walk_doc_embeds(&b.children, out);
+    }
+}
+
+/// Build the two-section bookmark sidebar items for an interactive HTML document.
+pub fn collect_html_bookmarks(
+    doc_blocks: &[crate::model::Block],
+    current_block_id: crate::model::BlockId,
+    current_path: &Path,
+    current_selector: Option<&str>,
+    current_label: Option<&str>,
+    raw_html: &str,
+) -> Vec<HtmlBookmarkItem> {
+    let cur_sel = current_selector.map(str::trim).filter(|s| !s.is_empty());
+    let mut items = vec![HtmlBookmarkItem {
+        selector: None,
+        label: crate::settings::tr("整页顶部", "Top of Page").to_string(),
+        pinned: true,
+        is_current_cover: cur_sel.is_none(),
+    }];
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(sel) = cur_sel {
+        seen.insert(sel.to_string());
+        let label = current_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sel)
+            .to_string();
+        items.push(HtmlBookmarkItem {
+            selector: Some(sel.to_string()),
+            label,
+            pinned: true,
+            is_current_cover: true,
+        });
+    }
+
+    let target_key = norm_embed_key(current_path);
+    let mut all_embeds = Vec::new();
+    walk_doc_embeds(doc_blocks, &mut all_embeds);
+    for (bid, h) in all_embeds {
+        if bid == current_block_id {
+            continue;
+        }
+        let Some(p) = crate::editor::html_embed::resolve_embed_path(&h.src) else { continue };
+        if norm_embed_key(&p) != target_key {
+            continue;
+        }
+        let Some(sel) = h.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        if !seen.insert(sel.to_string()) {
+            continue;
+        }
+        let label = h
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sel)
+            .to_string();
+        items.push(HtmlBookmarkItem {
+            selector: Some(sel.to_string()),
+            label,
+            pinned: true,
+            is_current_cover: false,
+        });
+    }
+
+    for cand in fdl_core::html_embed::extract_candidates(raw_html) {
+        let sel = cand.selector.trim();
+        if sel.is_empty() || !seen.insert(sel.to_string()) {
+            continue;
+        }
+        items.push(HtmlBookmarkItem {
+            selector: Some(sel.to_string()),
+            label: cand.label,
+            pinned: false,
+            is_current_cover: false,
+        });
+    }
+    items
+}
+
+/// Shared two-section bookmark sidebar for interactive full-page HTML mode
+/// (used by both Editor and PresentationView).
+#[allow(clippy::too_many_arguments)]
+pub fn render_bookmark_sidebar<V: 'static>(
+    id_prefix: &'static str,
+    block_id: crate::model::BlockId,
+    width: f32,
+    bookmarks: &[HtmlBookmarkItem],
+    active_bookmark: Option<&str>,
+    on_jump: impl Fn(&mut V, Option<String>, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_pin: impl Fn(&mut V, Option<String>, Option<String>, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    use crate::design::{Badge, Button, ButtonSize, color};
+    use crate::editor_theme::Theme;
+
+    let pinned_items: Vec<(usize, &HtmlBookmarkItem)> = bookmarks.iter().enumerate().filter(|(_, it)| it.pinned).collect();
+    let outline_items: Vec<(usize, &HtmlBookmarkItem)> = bookmarks.iter().enumerate().filter(|(_, it)| !it.pinned).collect();
+    let mut list = div()
+        .id((id_prefix, block_id.0))
+        .w(px(width))
+        .flex_none()
+        .h_full()
+        .border_r_1()
+        .border_color(color::border())
+        .bg(color::muted())
+        .overflow_y_scroll()
+        .p(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(4.));
+
+    let add_row = |list: Stateful<Div>, idx: usize, item: &HtmlBookmarkItem, subtle: bool, cx: &mut Context<V>| {
+        let is_cur = active_bookmark == item.selector.as_deref();
+        let sel_click = item.selector.clone();
+        let sel_pin = item.selector.clone();
+        let lbl_pin = item.selector.as_ref().map(|_| item.label.clone());
+        let is_cover = item.is_current_cover;
+        let jump_cb = on_jump.clone();
+        let pin_cb = on_pin.clone();
+        let row_key = block_id.0.wrapping_mul(1000).wrapping_add(idx as u64);
+        let text_col = if is_cur {
+            Theme::primary()
+        } else if subtle {
+            color::muted_foreground()
+        } else {
+            Theme::text()
+        };
+        list.child(
+            div()
+                .id((if subtle { "bm-out" } else { "bm-pin" }, row_key))
+                .w_full()
+                .px(px(7.))
+                .py(px(if subtle { 4. } else { 5. }))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .cursor_pointer()
+                .when(is_cur, |d| d.bg(Theme::bg_body()).border_1().border_color(Theme::primary()))
+                .when(!is_cur, |d| d.hover(|s| s.bg(Theme::bg_body())))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                    cx.stop_propagation();
+                    jump_cb(v, sel_click.clone(), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(if subtle { 11.5 } else { 12. }))
+                        .text_color(text_col)
+                        .child(item.label.clone()),
+                )
+                .child(if is_cover {
+                    Badge::primary(crate::settings::tr("封面", "Cover")).into_any_element()
+                } else {
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::ghost((if subtle { "bm-set-o" } else { "bm-set-p" }, row_key))
+                                .sized(ButtonSize::Xs)
+                                .label(crate::settings::tr("设封面", "Pin"))
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    pin_cb(v, sel_pin.clone(), lbl_pin.clone(), window, cx);
+                                })),
+                        )
+                        .into_any_element()
+                }),
+        )
+    };
+
+    list = list.child(
+        div()
+            .px(px(6.))
+            .py(px(2.))
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color::muted_foreground())
+            .child(crate::settings::tr("已固定选区", "Pinned Bookmarks")),
+    );
+    for (idx, item) in pinned_items {
+        list = add_row(list, idx, item, false, cx);
+    }
+
+    if !outline_items.is_empty() {
+        list = list.child(
+            div()
+                .mt(px(6.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(color::border())
+                .px(px(6.))
+                .py(px(2.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color::muted_foreground())
+                .child(crate::settings::tr("文档结构目录", "Document Outline")),
+        );
+        for (idx, item) in outline_items {
+            list = add_row(list, idx, item, true, cx);
+        }
+    }
+    list.into_any_element()
+}
+
 /// Element node in the ancestor chain returned by the visual region picker.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PickerNode {
@@ -431,21 +663,40 @@ impl InteractiveView {
     pub async fn open(
         parent_hwnd: usize,
         html_bytes: Arc<[u8]>,
-        selector: Option<String>,
+        bookmarks: Vec<String>,
+        initial_selector: Option<String>,
         allow_scripts: bool,
         presentation_fit: bool,
         cx: &mut AsyncApp,
     ) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            let inner = win::InteractiveInner::open(parent_hwnd, html_bytes, selector, allow_scripts, presentation_fit, cx).await?;
+            let inner = win::InteractiveInner::open(
+                parent_hwnd,
+                html_bytes,
+                bookmarks,
+                initial_selector,
+                allow_scripts,
+                presentation_fit,
+                cx,
+            )
+            .await?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (parent_hwnd, html_bytes, selector, allow_scripts, presentation_fit, cx);
+            let _ = (parent_hwnd, html_bytes, bookmarks, initial_selector, allow_scripts, presentation_fit, cx);
             Err(crate::settings::tr("当前平台暂不支持原位 HTML 交互视图", "In-place interactive HTML view is not supported on this platform").into())
         }
+    }
+
+    /// Scroll the interactive full-page HTML to a pre-registered bookmark selector
+    /// (or top of page when `selector` is `None`). Works even with scripts disabled.
+    pub fn jump_to_bookmark(&self, selector: Option<&str>) {
+        #[cfg(target_os = "windows")]
+        self.inner.jump_to_bookmark(selector);
+        #[cfg(not(target_os = "windows"))]
+        let _ = selector;
     }
 
     pub fn sync_bounds(&self, content: Bounds<Pixels>, clip: Bounds<Pixels>, scale: f32, visible: bool) {
@@ -540,6 +791,60 @@ impl PickerView {
         #[cfg(not(target_os = "windows"))]
         let _ = restore_parent_hwnd;
     }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn percent_encode_fragment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for b in id.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'~') {
+            out.push(*b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Strictly validate a dynamic interactive shell URL (`shell_base`, `?bm=top`, or `?bm=<idx>`
+/// with optional `&r=<u64>` cache-buster). Returns `Some(None)` for top-of-page,
+/// `Some(Some(anchor_id))` for a pre-validated DOM anchor, or `None` to reject (fail-closed).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_shell_jump<'a>(uri: &str, shell_base: &str, anchors: &'a [String]) -> Option<Option<&'a str>> {
+    if uri == shell_base {
+        return Some(None);
+    }
+    let query = uri.strip_prefix(shell_base)?.strip_prefix('?')?;
+    let mut bm: Option<&str> = None;
+    for part in query.split('&') {
+        if let Some(v) = part.strip_prefix("bm=") {
+            if bm.is_some() {
+                return None;
+            }
+            bm = Some(v);
+        } else {
+            let v = part.strip_prefix("r=")?;
+            if v.is_empty() || v.parse::<u64>().is_err() {
+                return None;
+            }
+        }
+    }
+    match bm? {
+        "top" => Some(None),
+        idx_str => {
+            let idx: usize = idx_str.parse().ok()?;
+            anchors.get(idx).map(|id| Some(id.as_str()))
+        }
+    }
+}
+
+/// Allow same-document `#fragment` navigations inside the sandboxed iframe while
+/// blocking any URL whose base differs from the pre-authorized virtual routes.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_allowed_frame_uri(uri: &str, allowed_urls: &[String]) -> bool {
+    let base = uri.split('#').next().unwrap_or(uri);
+    allowed_urls.iter().any(|u| u == base)
 }
 
 #[cfg(target_os = "windows")]
@@ -818,6 +1123,15 @@ mod win {
         }
     }
 
+    #[derive(Clone)]
+    struct DynamicShell {
+        shell_base: String,
+        content_url: String,
+        allow_scripts: bool,
+        shell_headers: String,
+        anchors: Arc<Vec<String>>,
+    }
+
     /// Lock down a WebView2 instance (fail-closed: ANY critical isolation failure
     /// aborts setup so the page is NEVER navigated without full sandboxing):
     /// - Intercepts ALL requests via `WebResourceRequested`: serves ONLY `allowed_pages`, blocks every external/local URL with 403.
@@ -830,6 +1144,7 @@ mod win {
         allow_scripts: bool,
         allow_web_message: bool,
         routes: Vec<(String, Vec<u8>, String)>,
+        dynamic_shell: Option<DynamicShell>,
     ) -> Result<(), String> {
         unsafe {
             let settings = web.Settings().map_err(|e| format!("WebView2 settings unavailable: {e}"))?;
@@ -850,6 +1165,7 @@ mod win {
 
             let allowed_urls: Vec<String> = routes.iter().map(|(u, _, _)| u.clone()).collect();
             let env_clone = env.clone();
+            let ds_req = dynamic_shell.clone();
             let mut tok = 0i64;
             web.add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -864,7 +1180,8 @@ mod win {
                         String::new()
                     };
                     let mut responded = false;
-                    if let Some((_, body, headers)) = routes.iter().find(|(u, _, _)| u == &uri)
+                    let req_base = uri.split('#').next().unwrap_or(&uri);
+                    if let Some((_, body, headers)) = routes.iter().find(|(u, _, _)| u == req_base)
                         && let Ok(stream) = mem_stream(body)
                         && let Ok(resp) = env_clone.CreateWebResourceResponse(
                             &stream,
@@ -875,6 +1192,25 @@ mod win {
                         && args.SetResponse(&resp).is_ok()
                     {
                         responded = true;
+                    } else if let Some(ds) = &ds_req
+                        && let Some(anchor) = parse_shell_jump(req_base, &ds.shell_base, &ds.anchors)
+                    {
+                        let iframe_url = match anchor {
+                            Some(id) => format!("{}#{}", ds.content_url, percent_encode_fragment(id)),
+                            None => ds.content_url.clone(),
+                        };
+                        let body = shell_html(&iframe_url, ds.allow_scripts).into_bytes();
+                        if let Ok(stream) = mem_stream(&body)
+                            && let Ok(resp) = env_clone.CreateWebResourceResponse(
+                                &stream,
+                                200,
+                                w!("OK"),
+                                &HSTRING::from(ds.shell_headers.as_str()),
+                            )
+                            && args.SetResponse(&resp).is_ok()
+                        {
+                            responded = true;
+                        }
                     }
                     if !responded {
                         // Fail-closed: block ALL external/network/file/ws or failed requests.
@@ -894,6 +1230,7 @@ mod win {
             .map_err(|e| format!("WebResourceRequested failed: {e}"))?;
 
             let nav_urls = allowed_urls.clone();
+            let ds_nav = dynamic_shell.clone();
             let mut nav_tok = 0i64;
             web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -906,7 +1243,11 @@ mod win {
                     } else {
                         String::new()
                     };
-                    if !nav_urls.iter().any(|u| u == &uri) {
+                    let ok = nav_urls.iter().any(|u| u == &uri)
+                        || ds_nav
+                            .as_ref()
+                            .is_some_and(|ds| parse_shell_jump(&uri, &ds.shell_base, &ds.anchors).is_some());
+                    if !ok {
                         let _ = args.SetCancel(true);
                     }
                     Ok(())
@@ -928,7 +1269,7 @@ mod win {
                     } else {
                         String::new()
                     };
-                    if !frame_urls.iter().any(|u| u == &uri) {
+                    if !is_allowed_frame_uri(&uri, &frame_urls) {
                         let _ = args.SetCancel(true);
                     }
                     Ok(())
@@ -1057,7 +1398,7 @@ mod win {
                 let _ = controller.SetIsVisible(true);
                 controller.CoreWebView2().map_err(|e| format!("CoreWebView2 error: {e}"))?
             };
-            lockdown_webview(&env, &web, allow_scripts, false, routes)?;
+            lockdown_webview(&env, &web, allow_scripts, false, routes, None)?;
 
             let nav_slot: Slot<bool> = Rc::default();
             let s = nav_slot.clone();
@@ -1119,6 +1460,10 @@ mod win {
     pub struct InteractiveInner {
         host: HWND,
         controller: Option<ICoreWebView2Controller>,
+        web: Option<ICoreWebView2>,
+        shell_base: String,
+        bookmark_indices: HashMap<String, usize>,
+        jump_seq: AtomicU64,
         escape_requested: Arc<AtomicBool>,
     }
 
@@ -1126,7 +1471,8 @@ mod win {
         pub async fn open(
             parent_hwnd: usize,
             html_bytes: Arc<[u8]>,
-            selector: Option<String>,
+            bookmarks: Vec<String>,
+            initial_selector: Option<String>,
             allow_scripts: bool,
             presentation_fit: bool,
             cx: &mut AsyncApp,
@@ -1135,7 +1481,47 @@ mod win {
                 return Err("Missing parent window handle".into());
             }
             let raw_html = String::from_utf8_lossy(&html_bytes).into_owned();
-            let (shell_url, routes) = build_sandboxed_routes(&raw_html, selector.as_deref(), allow_scripts, presentation_fit)?;
+            let bm_refs: Vec<&str> = bookmarks.iter().map(String::as_str).collect();
+            let prepared = prepare_interactive_html(
+                &raw_html,
+                &bm_refs,
+                initial_selector.as_deref(),
+                allow_scripts,
+                presentation_fit,
+            )
+            .map_err(|e| e.to_string())?;
+            let tok = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let shell_base = format!("https://pawmd-embed.invalid/shell/{tok}");
+            let content_url = format!("https://pawmd-embed.invalid/content/{tok}");
+            let shell_headers = "Content-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-src https://pawmd-embed.invalid; style-src 'unsafe-inline'; script-src 'none'".to_string();
+            let content_headers = format!(
+                "Content-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {}",
+                csp_policy(allow_scripts)
+            );
+            let mut anchors = Vec::with_capacity(prepared.anchors.len());
+            let mut bookmark_indices = HashMap::with_capacity(prepared.anchors.len());
+            for a in prepared.anchors {
+                let idx = anchors.len();
+                anchors.push(a.anchor_id);
+                bookmark_indices.insert(a.selector, idx);
+            }
+            let initial_url = match initial_selector
+                .as_deref()
+                .map(str::trim)
+                .and_then(|s| bookmark_indices.get(s).copied())
+            {
+                Some(idx) => format!("{shell_base}?bm={idx}"),
+                None => shell_base.clone(),
+            };
+            let dynamic_shell = DynamicShell {
+                shell_base: shell_base.clone(),
+                content_url: content_url.clone(),
+                allow_scripts,
+                shell_headers,
+                anchors: Arc::new(anchors),
+            };
+            let routes = vec![(content_url, prepared.html.into_bytes(), content_headers)];
+
             let parent = HWND(parent_hwnd as *mut core::ffi::c_void);
             // Clipping child window: clips WebView2 cleanly at scroll/header/sidebar edges.
             let host = unsafe {
@@ -1187,19 +1573,45 @@ mod win {
                     &mut acc_tok,
                 );
                 let web = controller.CoreWebView2().map_err(|e| format!("CoreWebView2 error: {e}"))?;
-                lockdown_webview(&env, &web, allow_scripts, false, routes)?;
-                web.Navigate(&HSTRING::from(shell_url)).map_err(|e| format!("Navigate failed: {e}"))?;
-                Ok::<(), String>(())
+                lockdown_webview(&env, &web, allow_scripts, false, routes, Some(dynamic_shell))?;
+                web.Navigate(&HSTRING::from(initial_url)).map_err(|e| format!("Navigate failed: {e}"))?;
+                Ok::<ICoreWebView2, String>(web)
             };
-            if let Err(e) = setup {
-                unsafe {
-                    let _ = controller.Close();
-                    let _ = DestroyWindow(host);
+            let web = match setup {
+                Ok(w) => w,
+                Err(e) => {
+                    unsafe {
+                        let _ = controller.Close();
+                        let _ = DestroyWindow(host);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
 
-            Ok(Self { host, controller: Some(controller), escape_requested })
+            Ok(Self {
+                host,
+                controller: Some(controller),
+                web: Some(web),
+                shell_base,
+                bookmark_indices,
+                jump_seq: AtomicU64::new(1),
+                escape_requested,
+            })
+        }
+
+        pub fn jump_to_bookmark(&self, selector: Option<&str>) {
+            let Some(web) = &self.web else { return };
+            let r = self.jump_seq.fetch_add(1, Ordering::Relaxed);
+            let target = match selector.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sel) => {
+                    let Some(idx) = self.bookmark_indices.get(sel).copied() else { return };
+                    format!("{}?bm={idx}&r={r}", self.shell_base)
+                }
+                None => format!("{}?bm=top&r={r}", self.shell_base),
+            };
+            unsafe {
+                let _ = web.Navigate(&HSTRING::from(target));
+            }
         }
 
         pub fn sync_bounds(&self, content: Bounds<Pixels>, clip: Bounds<Pixels>, scale: f32, visible: bool) {
@@ -1264,6 +1676,7 @@ mod win {
         }
 
         pub fn close(&mut self, restore_parent_hwnd: usize) {
+            self.web = None;
             if let Some(ctl) = self.controller.take() {
                 unsafe {
                     let _ = ctl.SetIsVisible(false);
@@ -1517,7 +1930,7 @@ mod win {
                 let web = controller.CoreWebView2().map_err(|e| format!("CoreWebView2 error: {e}"))?;
                 // Trusted picker script runs via AddScriptToExecuteOnDocumentCreated;
                 // all untrusted page scripts were already stripped by `prepare_picker_html`.
-                lockdown_webview(&env, &web, true, true, vec![(url.clone(), cleaned.into_bytes(), headers)])?;
+                lockdown_webview(&env, &web, true, true, vec![(url.clone(), cleaned.into_bytes(), headers)], None)?;
 
                 let mut msg_tok = 0i64;
                 web.add_WebMessageReceived(
@@ -1726,5 +2139,23 @@ mod tests {
         assert_ne!(c.sha256, a.sha256);
         super::invalidate_html_cache(Some(&p));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn dynamic_shell_jump_and_frame_fragment_routes_fail_closed() {
+        let base = "https://pawmd-embed.invalid/shell/42";
+        let anchors = vec!["fig-1".to_string(), "paw-bm-0".to_string()];
+        assert_eq!(super::parse_shell_jump(base, base, &anchors), Some(None));
+        assert_eq!(super::parse_shell_jump(&format!("{base}?bm=top&r=7"), base, &anchors), Some(None));
+        assert_eq!(super::parse_shell_jump(&format!("{base}?bm=0"), base, &anchors), Some(Some("fig-1")));
+        assert_eq!(super::parse_shell_jump(&format!("{base}?bm=1&r=99"), base, &anchors), Some(Some("paw-bm-0")));
+        // Out of range, unknown params, or other origins must be rejected.
+        assert_eq!(super::parse_shell_jump(&format!("{base}?bm=2"), base, &anchors), None);
+        assert_eq!(super::parse_shell_jump(&format!("{base}?bm=0&evil=1"), base, &anchors), None);
+        assert_eq!(super::parse_shell_jump("https://evil.example/shell/42?bm=0", base, &anchors), None);
+
+        let allowed = vec!["https://pawmd-embed.invalid/content/42".to_string()];
+        assert!(super::is_allowed_frame_uri("https://pawmd-embed.invalid/content/42#fig-1", &allowed));
+        assert!(!super::is_allowed_frame_uri("https://evil.example/#fig-1", &allowed));
     }
 }

@@ -4,16 +4,21 @@
 //! internally, preserves sandboxed on-demand HTML interaction, and cleanly
 //! manages Esc layering (leave HTML interaction first, then exit presentation).
 
-use crate::design::{Badge, Button, ButtonSize, Dialog, color, scrim};
+use crate::design::{Badge, Button, ButtonSize, Dialog, Separator, Textarea, Toggle, ToggleSize, color, scrim};
 use crate::editor::html_embed::resolve_embed_path;
 use crate::editor_theme::{self as theme, Theme};
-use crate::editor_ui::icon;
-use crate::html_webview::{self, InteractiveView};
+use crate::editor_ui::{TipExt, icon};
+use crate::html_webview::{self, HtmlBookmarkItem, InteractiveView};
+use crate::input::{TextField, TextFieldEvent};
 use crate::model::{Block, BlockId, BlockKind, Document, HtmlEmbed, RichText, Table};
+use crate::presentation_ink::{DrawTool, InkColor, InkDeck, StrokeSize, paint_strokes};
 use crate::store::image_path;
 use fdl_core::editor::core::{ordered_marker, ordered_number};
 use fdl_core::html_embed::PrepareError;
-use fdl_core::slides::{Slide, SlideDeck};
+use fdl_core::slides::{
+    Slide, SlideDeck, SlideNoteEntry, build_presentation_note_blocks, format_presentation_notes_markdown,
+    slide_summary,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::cell::RefCell;
@@ -28,6 +33,25 @@ const MAX_SLIDE_PREVIEWS: usize = 64;
 #[derive(Clone, Debug)]
 pub enum PresentationEvent {
     Exit,
+    AppendNotes {
+        blocks: Vec<Block>,
+        exit_after: bool,
+    },
+    SetHtmlCover {
+        block_id: BlockId,
+        selector: Option<String>,
+        label: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PresNote {
+    id: u64,
+    slide_index: usize,
+    text: String,
+    is_todo: bool,
+    done: bool,
+    saved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +82,9 @@ struct SlideInteractive {
     selector: Option<String>,
     sha256: Arc<str>,
     allow_scripts: bool,
+    bookmarks: Vec<HtmlBookmarkItem>,
+    active_bookmark: Option<String>,
+    sidebar_open: bool,
     view: Option<InteractiveView>,
     error: Option<String>,
 }
@@ -71,6 +98,7 @@ struct SlideScriptConfirm {
 
 pub struct PresentationView {
     deck: SlideDeck,
+    doc_blocks: Vec<Block>,
     current: usize,
     pub focus: FocusHandle,
     previews: RefCell<HashMap<String, SlidePreview>>,
@@ -83,6 +111,25 @@ pub struct PresentationView {
     slide_clip: Rc<RefCell<Option<Bounds<Pixels>>>>,
     script_confirm: Option<SlideScriptConfirm>,
     poll_running: bool,
+    // Ink annotations (session-only, per-slide, anchored to slide-content coordinates).
+    tool: DrawTool,
+    highlighter_color: InkColor,
+    pen_color: InkColor,
+    stroke_size: StrokeSize,
+    ink: InkDeck,
+    erasing: bool,
+    slide_origin: Rc<RefCell<Point<Pixels>>>,
+    // Presentation notes drawer (write-back to source document via Workspace/Editor).
+    notes_open: bool,
+    notes_all_slides: bool,
+    note_is_todo: bool,
+    notes: Vec<PresNote>,
+    next_note_id: u64,
+    note_field: Entity<TextField>,
+    _note_sub: Subscription,
+    has_written_notes_header: bool,
+    notes_status: Option<String>,
+    exit_confirm: bool,
 }
 
 impl EventEmitter<PresentationEvent> for PresentationView {}
@@ -94,11 +141,34 @@ impl Focusable for PresentationView {
 }
 
 impl PresentationView {
-    pub fn new(doc: &Document, start_slide: usize, cx: &mut Context<Self>) -> Self {
+    pub fn new(doc: &Document, start_slide: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let deck = SlideDeck::from_document(doc);
         let current = start_slide.min(deck.len().saturating_sub(1));
+        let note_field = cx.new(|cx| {
+            let mut f = TextField::new(
+                crate::settings::tr("记录本页要点或待办… (Enter 添加，Shift+Enter 换行)", "Jot down a note or todo… (Enter to add, Shift+Enter newline)"),
+                cx,
+            );
+            f.wrap = true;
+            f.shift_newline = true;
+            f.size = 13.;
+            f.line_height = 20.;
+            f
+        });
+        let note_sub = cx.subscribe_in(&note_field, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
+            TextFieldEvent::Submit => {
+                v.add_note_from_field(cx);
+            }
+            TextFieldEvent::Cancel => {
+                v.notes_status = None;
+                window.focus(&v.focus, cx);
+                cx.notify();
+            }
+            _ => {}
+        });
         Self {
             deck,
+            doc_blocks: doc.blocks.clone(),
             current,
             focus: cx.focus_handle(),
             previews: RefCell::default(),
@@ -111,7 +181,278 @@ impl PresentationView {
             slide_clip: Rc::default(),
             script_confirm: None,
             poll_running: false,
+            tool: DrawTool::Pointer,
+            highlighter_color: InkColor::Yellow,
+            pen_color: InkColor::Red,
+            stroke_size: StrokeSize::Medium,
+            ink: InkDeck::default(),
+            erasing: false,
+            slide_origin: Rc::new(RefCell::new(Point::default())),
+            notes_open: false,
+            notes_all_slides: false,
+            note_is_todo: false,
+            notes: Vec::new(),
+            next_note_id: 1,
+            note_field,
+            _note_sub: note_sub,
+            has_written_notes_header: false,
+            notes_status: None,
+            exit_confirm: false,
         }
+    }
+
+    fn current_color(&self) -> InkColor {
+        match self.tool {
+            DrawTool::Pen => self.pen_color,
+            _ => self.highlighter_color,
+        }
+    }
+
+    fn set_color(&mut self, color: InkColor, cx: &mut Context<Self>) {
+        match self.tool {
+            DrawTool::Pen => self.pen_color = color,
+            _ => self.highlighter_color = color,
+        }
+        cx.notify();
+    }
+
+    fn set_tool(&mut self, tool: DrawTool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool == tool {
+            return;
+        }
+        self.ink.cancel_active();
+        self.erasing = false;
+        if tool != DrawTool::Pointer && self.active_html.is_some() {
+            self.close_webviews(window, cx);
+        }
+        self.tool = tool;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notes_open = !self.notes_open;
+        if self.notes_open {
+            let f = self.note_field.read(cx).focus_handle(cx);
+            window.focus(&f, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn add_note_from_field(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self.note_field.read(cx).text.clone();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let id = self.next_note_id;
+        self.next_note_id += 1;
+        self.notes.push(PresNote {
+            id,
+            slide_index: self.current,
+            text: trimmed.to_string(),
+            is_todo: self.note_is_todo,
+            done: false,
+            saved: false,
+        });
+        self.note_field.update(cx, |f, cx| f.set_text("", cx));
+        self.notes_status = None;
+        cx.notify();
+        true
+    }
+
+    fn unsaved_note_count(&self, cx: &App) -> usize {
+        let pending_field = usize::from(!self.note_field.read(cx).text.trim().is_empty());
+        self.notes.iter().filter(|n| !n.saved).count() + pending_field
+    }
+
+    fn save_notes_to_doc(&mut self, exit_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_note_from_field(cx);
+        let entries: Vec<SlideNoteEntry> = self
+            .notes
+            .iter()
+            .filter(|n| !n.saved)
+            .map(|n| SlideNoteEntry {
+                slide_index: n.slide_index,
+                text: n.text.clone(),
+                is_todo: n.is_todo,
+                done: n.done,
+            })
+            .collect();
+        if entries.is_empty() {
+            if exit_after {
+                self.close_webviews(window, cx);
+                cx.emit(PresentationEvent::Exit);
+            }
+            return;
+        }
+        let blocks = build_presentation_note_blocks(
+            &self.deck,
+            &entries,
+            !self.has_written_notes_header,
+            crate::settings::english(),
+        );
+        for n in &mut self.notes {
+            if !n.saved {
+                n.saved = true;
+            }
+        }
+        self.has_written_notes_header = true;
+        self.exit_confirm = false;
+        self.notes_status = Some(crate::settings::tr("已写入原文档末尾", "Saved to document").to_string());
+        if exit_after {
+            self.close_webviews(window, cx);
+        }
+        cx.emit(PresentationEvent::AppendNotes { blocks, exit_after });
+        cx.notify();
+    }
+
+    fn copy_notes_markdown(&mut self, cx: &mut Context<Self>) {
+        self.add_note_from_field(cx);
+        let entries: Vec<SlideNoteEntry> = self
+            .notes
+            .iter()
+            .map(|n| SlideNoteEntry {
+                slide_index: n.slide_index,
+                text: n.text.clone(),
+                is_todo: n.is_todo,
+                done: n.done,
+            })
+            .collect();
+        let md = format_presentation_notes_markdown(&self.deck, &entries, crate::settings::english());
+        if md.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        self.notes_status = Some(crate::settings::tr("已复制为 Markdown", "Copied as Markdown").to_string());
+        cx.notify();
+    }
+
+    fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved_note_count(cx) > 0 {
+            self.exit_confirm = true;
+            self.close_webviews(window, cx);
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        self.close_webviews(window, cx);
+        cx.emit(PresentationEvent::Exit);
+    }
+
+    fn slide_local_point(&self, pos: Point<Pixels>) -> [f32; 2] {
+        let origin = *self.slide_origin.borrow();
+        [f32::from(pos.x - origin.x), f32::from(pos.y - origin.y)]
+    }
+
+    fn begin_ink_pointer(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let pt = self.slide_local_point(pos);
+        match self.tool {
+            DrawTool::Highlighter | DrawTool::Pen => {
+                self.ink.begin_stroke(self.current, self.tool, self.current_color(), self.stroke_size, pt);
+                cx.notify();
+            }
+            DrawTool::Eraser => {
+                self.erasing = true;
+                if self.ink.erase_at(self.current, pt) {
+                    cx.notify();
+                }
+            }
+            DrawTool::Pointer => {}
+        }
+    }
+
+    fn move_ink_pointer(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let pt = self.slide_local_point(pos);
+        if self.ink.active.is_some() {
+            if self.ink.extend_stroke(pt) {
+                cx.notify();
+            }
+        } else if self.erasing && self.ink.erase_at(self.current, pt) {
+            cx.notify();
+        }
+    }
+
+    fn end_ink_pointer(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.ink.finish_stroke();
+        if self.erasing {
+            self.erasing = false;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn update_embed_in_blocks(blocks: &mut [Block], target: BlockId, sel: &Option<String>, lbl: &Option<String>) {
+        for b in blocks {
+            if b.id == target && let BlockKind::HtmlEmbed(h) = &mut b.kind {
+                h.selector = sel.clone();
+                h.label = lbl.clone();
+            }
+            Self::update_embed_in_blocks(&mut b.children, target, sel, lbl);
+        }
+    }
+
+    fn toggle_html_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_html.as_mut() {
+            active.sidebar_open = !active.sidebar_open;
+            cx.notify();
+            window.refresh();
+        }
+    }
+
+    fn jump_html_bookmark(&mut self, selector: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_html.as_mut() {
+            active.active_bookmark = selector.clone();
+            if let Some(v) = &active.view {
+                v.jump_to_bookmark(selector.as_deref());
+                v.focus_webview();
+            }
+            cx.notify();
+            window.refresh();
+        }
+    }
+
+    fn pin_html_bookmark_as_cover(
+        &mut self,
+        block_id: BlockId,
+        selector: Option<String>,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_sel = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let clean_lbl = if clean_sel.is_some() {
+            label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
+        for s in &mut self.deck.slides {
+            Self::update_embed_in_blocks(&mut s.blocks, block_id, &clean_sel, &clean_lbl);
+        }
+        Self::update_embed_in_blocks(&mut self.doc_blocks, block_id, &clean_sel, &clean_lbl);
+        if let Some(active) = self.active_html.as_mut()
+            && active.block_id == block_id
+        {
+            active.selector = clean_sel.clone();
+            active.active_bookmark = clean_sel.clone();
+            for item in &mut active.bookmarks {
+                item.is_current_cover = item.selector == clean_sel;
+                if item.is_current_cover {
+                    item.pinned = true;
+                }
+            }
+            if let Some(v) = &active.view {
+                v.jump_to_bookmark(clean_sel.as_deref());
+            }
+        }
+        self.invalidate_previews();
+        cx.emit(PresentationEvent::SetHtmlCover { block_id, selector: clean_sel, label: clean_lbl });
+        cx.notify();
+        window.refresh();
     }
 
     fn bump_epoch_and_clear_queue(&mut self) {
@@ -141,10 +482,14 @@ impl PresentationView {
     pub fn goto(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let next = idx.min(self.deck.len().saturating_sub(1));
         if next != self.current {
+            self.ink.cancel_active();
+            self.erasing = false;
             self.close_webviews(window, cx);
             self.script_confirm = None;
             self.current = next;
-            window.focus(&self.focus, cx);
+            if !self.note_field.read(cx).focus_handle(cx).is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
             cx.notify();
         }
     }
@@ -162,7 +507,18 @@ impl PresentationView {
     }
 
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exit_confirm {
+            self.exit_confirm = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
         if self.script_confirm.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        if self.note_field.read(cx).focus_handle(cx).is_focused(window) {
             window.focus(&self.focus, cx);
             cx.notify();
             return;
@@ -171,20 +527,36 @@ impl PresentationView {
             self.close_webviews(window, cx);
             return;
         }
-        self.close_webviews(window, cx);
-        cx.emit(PresentationEvent::Exit);
+        if self.tool != DrawTool::Pointer {
+            self.set_tool(DrawTool::Pointer, window, cx);
+            return;
+        }
+        self.request_exit(window, cx);
     }
 
     fn activate_html(&mut self, id: BlockId, embed: HtmlEmbed, window: &mut Window, cx: &mut Context<Self>) {
         if !html_webview::runtime().available() {
             return;
         }
+        if self.tool != DrawTool::Pointer {
+            self.ink.cancel_active();
+            self.erasing = false;
+            self.tool = DrawTool::Pointer;
+        }
         self.close_webviews(window, cx);
         let Some(path) = resolve_embed_path(&embed.src) else { return };
-        let Ok(info) = html_webview::inspect_cached(&path, embed.selector.as_deref()) else { return };
-        if info.selector_err.is_some() {
-            return;
-        }
+        let Ok(info) = html_webview::inspect_cached(&path, None) else { return };
+        let raw_html = String::from_utf8_lossy(&info.bytes);
+        let bookmarks = html_webview::collect_html_bookmarks(
+            &self.doc_blocks,
+            id,
+            &path,
+            embed.selector.as_deref(),
+            embed.label.as_deref(),
+            &raw_html,
+        );
+        let bookmark_selectors: Vec<String> = bookmarks.iter().filter_map(|b| b.selector.clone()).collect();
+        let sidebar_open = bookmarks.len() > 1;
         let allow_scripts = html_webview::is_script_trusted(&path, &info.sha256);
         let parent_hwnd = crate::printing::parent_of(window);
         let epoch = self.epoch;
@@ -196,6 +568,9 @@ impl PresentationView {
             selector: embed.selector.clone(),
             sha256: sha256.clone(),
             allow_scripts,
+            bookmarks,
+            active_bookmark: embed.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            sidebar_open,
             view: None,
             error: None,
         });
@@ -205,7 +580,7 @@ impl PresentationView {
         let bytes = info.bytes;
         let check_path = path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = InteractiveView::open(parent_hwnd, bytes, selector, allow_scripts, true, cx).await;
+            let res = InteractiveView::open(parent_hwnd, bytes, bookmark_selectors, selector, allow_scripts, true, cx).await;
             let _ = this.update_in(cx, |v, window, cx| {
                 let trust_ok = !allow_scripts || html_webview::is_script_trusted(&check_path, &sha256);
                 let same = v.epoch == epoch
@@ -301,14 +676,14 @@ impl PresentationView {
             }
         }
 
-        let occluded = self.script_confirm.is_some();
+        let occluded = self.script_confirm.is_some() || self.exit_confirm;
         let mut close_active = false;
         if let Some(active) = &self.active_html {
             if active.allow_scripts && !html_webview::is_script_trusted(&active.path, &active.sha256) {
                 close_active = true;
             } else {
-                match html_webview::inspect_cached(&active.path, active.selector.as_deref()) {
-                    Ok(info) if info.sha256 == active.sha256 && info.selector_err.is_none() => {}
+                match html_webview::inspect_cached(&active.path, None) {
+                    Ok(info) if info.sha256 == active.sha256 => {}
                     _ => close_active = true,
                 }
             }
@@ -568,7 +943,8 @@ impl PresentationView {
         let recorder = canvas(move |bounds, _, _| { boxes.borrow_mut().insert(id, bounds); }, |_, _, _, _| {})
             .absolute()
             .inset_0();
-        let can_interact = path.is_some() && cached.is_some() && sel_err.is_none() && html_webview::runtime().available();
+        let can_interact = path.is_some() && cached.is_some() && html_webview::runtime().available();
+        let sidebar_open = self.active_html.as_ref().is_some_and(|a| a.block_id == id && a.sidebar_open);
         let embed_clone = h.clone();
         let embed_clone2 = h.clone();
         let p_for_js = path.clone();
@@ -634,7 +1010,16 @@ impl PresentationView {
                     })
                     .when(can_interact, |r| {
                         if is_active {
-                            r.child(Button::primary(("pres-html-done", id.0)).sized(ButtonSize::Xs).label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)")).on_click(cx.listener(|v, _, window, cx| {
+                            r.child(
+                                Button::ghost(("pres-html-bm", id.0))
+                                    .sized(ButtonSize::Xs)
+                                    .selected(sidebar_open)
+                                    .label(crate::settings::tr("书签", "Bookmarks"))
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.toggle_html_sidebar(window, cx);
+                                    })),
+                            )
+                            .child(Button::primary(("pres-html-done", id.0)).sized(ButtonSize::Xs).label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)")).on_click(cx.listener(|v, _, window, cx| {
                                 v.close_webviews(window, cx);
                             })))
                         } else {
@@ -649,6 +1034,11 @@ impl PresentationView {
             div().size_full().flex().items_center().justify_center().px(px(20.)).text_color(Theme::danger()).text_size(px(14.))
                 .child(crate::settings::tr("HTML 附件不可用或不在当前笔记库受管理附件目录内", "HTML attachment is unavailable or outside this library's managed .assets directory"))
                 .into_any_element()
+        } else if is_active {
+            let err = self.active_html.as_ref().and_then(|a| a.error.clone());
+            div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(if err.is_some() { Theme::danger() } else { color::muted_foreground() })
+                .child(err.unwrap_or_else(|| crate::settings::tr("交互网页已启用 · 按 Esc 返回放映", "Interactive HTML active · Press Esc to return to slides").into()))
+                .into_any_element()
         } else if let Some(err) = &sel_err {
             let msg = match err {
                 PrepareError::SelectorNotFound(s) => crate::localized_format!("未找到选区「{}」——已阻止回退展示整份报告", "Selector \"{}\" not found — blocked fallback to full report", s),
@@ -660,11 +1050,6 @@ impl PresentationView {
             div().size_full().flex().items_center().justify_center().px(px(20.)).text_color(Theme::danger()).text_size(px(14.))
                 .child(msg)
                 .into_any_element()
-        } else if is_active {
-            let err = self.active_html.as_ref().and_then(|a| a.error.clone());
-            div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(if err.is_some() { Theme::danger() } else { color::muted_foreground() })
-                .child(err.unwrap_or_else(|| crate::settings::tr("交互网页已启用 · 按 Esc 返回放映", "Interactive HTML active · Press Esc to return to slides").into()))
-                .into_any_element()
         } else {
             match preview_state {
                 Some(SlidePreview::Ready(png)) => div()
@@ -673,6 +1058,9 @@ impl PresentationView {
                     .cursor_pointer()
                     .child(img(png).w_full().h_full().object_fit(ObjectFit::Contain))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                        if v.tool != DrawTool::Pointer {
+                            return;
+                        }
                         cx.stop_propagation();
                         v.activate_html(id, embed_clone2.clone(), window, cx);
                     }))
@@ -681,6 +1069,24 @@ impl PresentationView {
                 Some(SlidePreview::Pending) => div().size_full().flex().items_center().justify_center().text_color(color::muted_foreground()).text_size(px(13.)).child(crate::settings::tr("正在渲染静态预览…", "Rendering static preview…")).into_any_element(),
                 None => html_webview::static_view(id.0, path.as_deref().unwrap(), cached.as_ref().unwrap(), h.selector.as_deref(), None),
             }
+        };
+
+        let bookmark_sidebar = if is_active
+            && frame_w >= 420.
+            && let Some(active) = self.active_html.as_ref().filter(|a| a.block_id == id && a.sidebar_open)
+        {
+            Some(html_webview::render_bookmark_sidebar(
+                "pres-bm-sidebar",
+                id,
+                228.,
+                &active.bookmarks,
+                active.active_bookmark.as_deref(),
+                |v: &mut PresentationView, sel, window, cx| v.jump_html_bookmark(sel, window, cx),
+                move |v: &mut PresentationView, sel, lbl, window, cx| v.pin_html_bookmark_as_cover(id, sel, lbl, window, cx),
+                cx,
+            ))
+        } else {
+            None
         };
 
         let card = div()
@@ -693,7 +1099,17 @@ impl PresentationView {
             .flex()
             .flex_col()
             .child(bar)
-            .child(div().relative().w_full().h(px(frame_h)).overflow_hidden().child(body).child(recorder));
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(frame_h))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .children(bookmark_sidebar)
+                    .child(div().relative().flex_1().min_w_0().h_full().overflow_hidden().child(body).child(recorder)),
+            );
         div()
             .w_full()
             .flex()
@@ -863,8 +1279,10 @@ impl PresentationView {
         };
 
         let mut col = div()
+            .relative()
             .w_full()
             .max_w(px(1400.))
+            .min_h(px(avail_h))
             .mx_auto()
             .px(px(48.))
             .py(px(36.))
@@ -901,7 +1319,403 @@ impl PresentationView {
                 col = col.child(self.render_block((&slide.blocks, i), 0, content_w, avail_h, html_h, cx));
             }
         }
+
+        let origin_ref = self.slide_origin.clone();
+        let strokes = self.ink.strokes(slide.index).to_vec();
+        let active_stroke = self.ink.active_for(slide.index).cloned();
+        let ink_canvas = canvas(
+            move |bounds, _, _| {
+                *origin_ref.borrow_mut() = bounds.origin;
+            },
+            move |bounds, _, window, _| {
+                paint_strokes(&strokes, active_stroke.as_ref(), bounds.origin, window);
+            },
+        )
+        .absolute()
+        .inset_0();
+        col = col.child(ink_canvas);
+
+        if self.tool != DrawTool::Pointer {
+            let draw_cursor = match self.tool {
+                DrawTool::Eraser => CursorStyle::PointingHand,
+                _ => CursorStyle::Crosshair,
+            };
+            let dragging = self.ink.active.is_some() || self.erasing;
+            let overlay = div()
+                .id("pres-ink-overlay")
+                .absolute()
+                .inset_0()
+                .cursor(draw_cursor)
+                .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    window.focus(&v.focus, cx);
+                    v.begin_ink_pointer(ev.position, cx);
+                }))
+                .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                    if v.ink.active.is_some() || v.erasing {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            v.move_ink_pointer(ev.position, cx);
+                        } else {
+                            v.end_ink_pointer(cx);
+                        }
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                    v.end_ink_pointer(cx);
+                }))
+                .when(dragging, |d| {
+                    let (mv, up) = (cx.weak_entity(), cx.weak_entity());
+                    d.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        let _ = mv.update(cx, |v, cx| {
+                                            if ev.pressed_button == Some(MouseButton::Left) {
+                                                v.move_ink_pointer(ev.position, cx);
+                                            } else {
+                                                v.end_ink_pointer(cx);
+                                            }
+                                        });
+                                    }
+                                });
+                                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        let _ = up.update(cx, |v, cx| v.end_ink_pointer(cx));
+                                    }
+                                });
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                });
+            col = col.child(overlay);
+        }
+
         col.into_any_element()
+    }
+
+    fn render_notes_drawer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let cur = self.current;
+        let total = self.deck.len().max(1);
+        let summary = slide_summary(&self.deck, cur);
+        let unsaved = self.unsaved_note_count(cx);
+        let total_notes = self.notes.len();
+        let field_focused = self.note_field.read(cx).focus_handle(cx).is_focused(window);
+        let visible_notes: Vec<PresNote> = self
+            .notes
+            .iter()
+            .filter(|n| self.notes_all_slides || n.slide_index == cur)
+            .cloned()
+            .collect();
+
+        let mut list = div()
+            .id("pres-notes-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(14.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.));
+
+        if visible_notes.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(28.))
+                    .px(px(12.))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .text_color(color::muted_foreground())
+                    .child(if self.notes_all_slides {
+                        crate::settings::tr("尚未记录任何演示笔记", "No presentation notes yet")
+                    } else {
+                        crate::settings::tr("本页暂无笔记，在下方输入后按 Enter 快速添加", "No notes on this slide yet — type below and press Enter")
+                    }),
+            );
+        } else {
+            for note in visible_notes {
+                let nid = note.id;
+                let slide_no = note.slide_index + 1;
+                let slide_idx = note.slide_index;
+                list = list.child(
+                    div()
+                        .id(("pres-note-row", nid))
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(crate::design::R))
+                        .border_1()
+                        .border_color(color::border())
+                        .bg(color::card())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            Button::ghost(("pres-note-jump", nid))
+                                                .sized(ButtonSize::Xs)
+                                                .label(format!("P{slide_no}"))
+                                                .on_click(cx.listener(move |v, _, window, cx| {
+                                                    v.goto(slide_idx, window, cx);
+                                                })),
+                                        )
+                                        .when(note.saved, |d| d.child(Badge::new(crate::settings::tr("已写入", "Saved"))))
+                                        .when(!note.saved, |d| d.child(Badge::outline(crate::settings::tr("待写入", "Unsaved")))),
+                                )
+                                .child(
+                                    Button::ghost(("pres-note-del", nid))
+                                        .sized(ButtonSize::Xs)
+                                        .icon("x")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.notes.retain(|n| n.id != nid);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .child(if note.is_todo {
+                                    div()
+                                        .id(("pres-note-chk", nid))
+                                        .mt(px(2.))
+                                        .size(px(16.))
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(if note.done { Theme::primary() } else { color::border() })
+                                        .when(note.done, |d| d.bg(Theme::primary()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(note.done, |d| d.child(icon("check", 11., gpui::white())))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(n) = v.notes.iter_mut().find(|n| n.id == nid) {
+                                                n.done = !n.done;
+                                                n.saved = false;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    div().mt(px(7.)).size(px(5.)).rounded_full().bg(Theme::primary()).flex_none().into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .line_height(px(19.))
+                                        .text_color(if note.is_todo && note.done { color::muted_foreground() } else { Theme::text() })
+                                        .child(note.text),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("pres-notes-drawer")
+            .w(px(340.))
+            .flex_none()
+            .h_full()
+            .border_l_1()
+            .border_color(color::border())
+            .bg(Theme::bg_body())
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(color::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon("sticky-note", 15., Theme::primary()))
+                                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(crate::settings::tr("演示笔记", "Slide Notes")))
+                                    .child(Badge::outline(format!("{} / {}", cur + 1, total))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        Button::ghost("pres-notes-scope")
+                                            .sized(ButtonSize::Xs)
+                                            .selected(self.notes_all_slides)
+                                            .label(if self.notes_all_slides {
+                                                crate::settings::tr("全部页", "All slides")
+                                            } else {
+                                                crate::settings::tr("仅本页", "This slide")
+                                            })
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.notes_all_slides = !v.notes_all_slides;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::ghost("pres-notes-close")
+                                            .sized(ButtonSize::Xs)
+                                            .icon("x")
+                                            .on_click(cx.listener(|v, _, window, cx| {
+                                                v.toggle_notes(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(summary, |d, sum| {
+                        d.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color::muted_foreground())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(sum),
+                        )
+                    }),
+            )
+            .child(list)
+            .child(
+                div()
+                    .p(px(12.))
+                    .border_t_1()
+                    .border_color(color::border())
+                    .bg(color::muted())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        Toggle::new("pres-note-bullet")
+                                            .sized(ToggleSize::Sm)
+                                            .pressed(!self.note_is_todo)
+                                            .icon("list")
+                                            .label(crate::settings::tr("要点", "Bullet"))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.note_is_todo = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Toggle::new("pres-note-todo")
+                                            .sized(ToggleSize::Sm)
+                                            .pressed(self.note_is_todo)
+                                            .icon("list-todo")
+                                            .label(crate::settings::tr("待办", "Todo"))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.note_is_todo = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                Button::primary("pres-note-add")
+                                    .sized(ButtonSize::Xs)
+                                    .label(crate::settings::tr("添加", "Add"))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.add_note_from_field(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Textarea::new("pres-note-textarea")
+                            .focused(field_focused)
+                            .min_h(px(72.))
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .child(self.note_field.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(color::muted_foreground())
+                                    .child(if let Some(msg) = &self.notes_status {
+                                        msg.clone()
+                                    } else if unsaved > 0 {
+                                        crate::localized_format!("{} 条待写入原文档", "{} unsaved", unsaved)
+                                    } else if total_notes > 0 {
+                                        crate::settings::tr("全部已写入原文档", "All notes saved").to_string()
+                                    } else {
+                                        crate::settings::tr("按页分组写入原文档末尾", "Appends grouped by slide").to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        Button::ghost("pres-notes-copy")
+                                            .sized(ButtonSize::Xs)
+                                            .disabled(total_notes == 0 && unsaved == 0)
+                                            .label(crate::settings::tr("复制", "Copy"))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.copy_notes_markdown(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::primary("pres-notes-save")
+                                            .sized(ButtonSize::Xs)
+                                            .disabled(unsaved == 0)
+                                            .label(crate::settings::tr("写入原文档", "Save to Doc"))
+                                            .on_click(cx.listener(|v, _, window, cx| {
+                                                v.save_notes_to_doc(false, window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -911,8 +1725,9 @@ impl Render for PresentationView {
         self.needed_keys.borrow_mut().clear();
 
         let vp = window.viewport_size();
-        let hud_h = 52.;
-        let avail_w = (f32::from(vp.width) - 96.).max(360.);
+        let hud_h = 54.;
+        let drawer_w = if self.notes_open { 340. } else { 0. };
+        let avail_w = (f32::from(vp.width) - drawer_w - 96.).max(360.);
         let avail_h = (f32::from(vp.height) - hud_h - 32.).max(300.);
         let total = self.deck.len().max(1);
         let cur = self.current.min(total - 1);
@@ -920,10 +1735,17 @@ impl Render for PresentationView {
         let clip_ref = self.slide_clip.clone();
         let title_str = crate::model::display_title(&self.deck.title.text);
         let active_is_html = self.active_html.is_some();
+        let tool = self.tool;
+        let cur_color = self.current_color();
+        let can_undo = self.ink.can_undo(cur);
+        let has_ink = self.ink.has_strokes(cur);
+        let note_count = self.notes.len();
+        let unsaved_notes = self.unsaved_note_count(cx);
 
         // Build slide elements FIRST so static HTML previews are enqueued, then
         // immediately pump the worker on this frame (zero idle hang).
         let slide_el = self.render_slide(&slide, avail_w, avail_h, cx);
+        let notes_drawer = self.notes_open.then(|| self.render_notes_drawer(window, cx));
         self.sync_webviews(window, cx);
 
         let entity = cx.entity();
@@ -996,6 +1818,86 @@ impl Render for PresentationView {
                 )
         });
 
+        let exit_modal = self.exit_confirm.then(|| {
+            scrim()
+                .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        v.handle_escape(window, cx);
+                    }
+                }))
+                .child(
+                    Dialog::alert("pres-exit-confirm")
+                        .w(px(440.))
+                        .title(crate::settings::tr("有尚未写入原文档的演示笔记", "Unsaved presentation notes"))
+                        .description(crate::localized_format!(
+                            "本次演示记录了 {} 条待保存笔记。是否在退出演示前按页写入当前文档末尾？",
+                            "You have {} unsaved presentation note(s). Append them grouped by slide to the end of this note before exiting?",
+                            unsaved_notes
+                        ))
+                        .footer(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(Button::ghost("pres-exit-cancel").label(crate::settings::tr("继续演示", "Stay")).on_click(cx.listener(|v, _, window, cx| {
+                                    v.exit_confirm = false;
+                                    window.focus(&v.focus, cx);
+                                    cx.notify();
+                                })))
+                                .child(Button::outline("pres-exit-discard").label(crate::settings::tr("丢弃并退出", "Discard & Exit")).on_click(cx.listener(|v, _, window, cx| {
+                                    v.exit_confirm = false;
+                                    v.close_webviews(window, cx);
+                                    cx.emit(PresentationEvent::Exit);
+                                })))
+                                .child(Button::primary("pres-exit-save").label(crate::settings::tr("写入并退出", "Save & Exit")).on_click(cx.listener(|v, _, window, cx| {
+                                    v.save_notes_to_doc(true, window, cx);
+                                }))),
+                        ),
+                )
+        });
+
+        let color_bar = (matches!(tool, DrawTool::Highlighter | DrawTool::Pen)).then(|| {
+            let mut row = div().flex().items_center().gap(px(4.));
+            for c in InkColor::ALL {
+                let active = c == cur_color;
+                row = row.child(
+                    div()
+                        .id(("pres-ink-color", c as usize))
+                        .size(px(22.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .border_2()
+                        .border_color(if active { Theme::primary() } else { gpui::transparent_black() })
+                        .tip_above(c.label(), None)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            v.set_color(c, cx);
+                        }))
+                        .child(div().size(px(14.)).rounded_full().bg(c.swatch()).border_1().border_color(color::border())),
+                );
+            }
+            row = row.child(Separator::new().vertical().h(px(16.)).mx(px(2.)));
+            for sz in StrokeSize::ALL {
+                let active = sz == self.stroke_size;
+                row = row.child(
+                    Button::ghost(("pres-ink-sz", sz as usize))
+                        .sized(ButtonSize::Xs)
+                        .selected(active)
+                        .label(sz.label())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.stroke_size = sz;
+                            cx.notify();
+                        })),
+                );
+            }
+            row
+        });
+
         div()
             .id("presentation-root")
             .key_context("Presentation")
@@ -1008,30 +1910,69 @@ impl Render for PresentationView {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
+                let typing = v.note_field.read(cx).focus_handle(cx).is_focused(window);
+                let modal = v.script_confirm.is_some() || v.exit_confirm;
+                let cmd = ev.keystroke.modifiers.secondary(cx);
+                let key = ev.keystroke.key.as_str();
+                if key == "escape" {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    v.handle_escape(window, cx);
+                    return;
+                }
+                if typing || modal {
+                    return;
+                }
+                if cmd && key == "z" && !v.active_html.is_some() {
+                    if v.ink.undo(v.current) {
                         cx.stop_propagation();
                         window.prevent_default();
-                        v.handle_escape(window, cx);
+                        cx.notify();
                     }
-                    "right" | "down" | "pagedown" | "space" if !v.active_html.is_some() && v.script_confirm.is_none() => {
+                    return;
+                }
+                if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform || ev.keystroke.modifiers.alt {
+                    return;
+                }
+                match key {
+                    "right" | "down" | "pagedown" | "space" if v.active_html.is_none() => {
                         cx.stop_propagation();
                         window.prevent_default();
                         v.next_slide(window, cx);
                     }
-                    "left" | "up" | "pageup" | "backspace" if !v.active_html.is_some() && v.script_confirm.is_none() => {
+                    "left" | "up" | "pageup" | "backspace" if v.active_html.is_none() => {
                         cx.stop_propagation();
                         window.prevent_default();
                         v.prev_slide(window, cx);
                     }
-                    "home" if !v.active_html.is_some() && v.script_confirm.is_none() => {
+                    "home" if v.active_html.is_none() => {
                         cx.stop_propagation();
                         v.goto(0, window, cx);
                     }
-                    "end" if !v.active_html.is_some() && v.script_confirm.is_none() => {
+                    "end" if v.active_html.is_none() => {
                         cx.stop_propagation();
                         let last = v.deck.len().saturating_sub(1);
                         v.goto(last, window, cx);
+                    }
+                    "v" | "1" => {
+                        cx.stop_propagation();
+                        v.set_tool(DrawTool::Pointer, window, cx);
+                    }
+                    "h" | "2" => {
+                        cx.stop_propagation();
+                        v.set_tool(DrawTool::Highlighter, window, cx);
+                    }
+                    "p" | "3" => {
+                        cx.stop_propagation();
+                        v.set_tool(DrawTool::Pen, window, cx);
+                    }
+                    "e" | "4" => {
+                        cx.stop_propagation();
+                        v.set_tool(DrawTool::Eraser, window, cx);
+                    }
+                    "n" => {
+                        cx.stop_propagation();
+                        v.toggle_notes(window, cx);
                     }
                     _ => {}
                 }
@@ -1045,18 +1986,28 @@ impl Render for PresentationView {
             }))
             .child(
                 div()
-                    .id("presentation-stage")
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .child(slide_el)
+                    .flex()
+                    .flex_row()
                     .child(
-                        canvas(move |b, _, _| { *clip_ref.borrow_mut() = Some(b); }, |_, _, _, _| {})
-                            .absolute()
-                            .inset_0(),
-                    ),
+                        div()
+                            .id("presentation-stage")
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .child(slide_el)
+                            .child(
+                                canvas(move |b, _, _| { *clip_ref.borrow_mut() = Some(b); }, |_, _, _, _| {})
+                                    .absolute()
+                                    .inset_0(),
+                            ),
+                    )
+                    .children(notes_drawer),
             )
             .child(sync_canvas)
             .child(
@@ -1064,35 +2015,31 @@ impl Render for PresentationView {
                     .h(px(hud_h))
                     .flex_none()
                     .w_full()
-                    .px(px(20.))
+                    .px(px(16.))
                     .border_t_1()
                     .border_color(color::border())
                     .bg(color::muted())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .min_w_0()
-                            .child(div().max_w(px(280.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(title_str))
-                            .child(Button::ghost("pres-restart").sized(ButtonSize::Xs).label(crate::settings::tr("从头开始", "From Start")).on_click(cx.listener(|v, _, window, cx| {
-                                v.goto(0, window, cx);
-                            }))),
-                    )
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(Button::outline("pres-prev").sized(ButtonSize::Sm).disabled(cur == 0).label(crate::settings::tr("上一页", "Previous")).on_click(cx.listener(|v, _, window, cx| {
+                            .min_w_0()
+                            .child(div().max_w(px(190.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(title_str))
+                            .child(Button::ghost("pres-restart").sized(ButtonSize::Xs).label(crate::settings::tr("从头", "Start")).on_click(cx.listener(|v, _, window, cx| {
+                                v.goto(0, window, cx);
+                            })))
+                            .child(Separator::new().vertical().h(px(18.)))
+                            .child(Button::outline("pres-prev").sized(ButtonSize::Xs).disabled(cur == 0).icon("chevron-left").on_click(cx.listener(|v, _, window, cx| {
                                 v.prev_slide(window, cx);
                             })))
                             .child(Badge::primary(format!("{} / {}", cur + 1, total)))
-                            .child(Button::outline("pres-next").sized(ButtonSize::Sm).disabled(cur + 1 >= total).label(crate::settings::tr("下一页", "Next")).on_click(cx.listener(|v, _, window, cx| {
+                            .child(Button::outline("pres-next").sized(ButtonSize::Xs).disabled(cur + 1 >= total).icon("chevron-right").on_click(cx.listener(|v, _, window, cx| {
                                 v.next_slide(window, cx);
                             }))),
                     )
@@ -1100,18 +2047,102 @@ impl Render for PresentationView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(4.))
+                            .child(
+                                Toggle::new("pres-tool-ptr")
+                                    .sized(ToggleSize::Sm)
+                                    .pressed(tool == DrawTool::Pointer)
+                                    .icon("pointer")
+                                    .tip_above(crate::settings::tr("指针 (V)", "Pointer (V)"), None)
+                                    .on_click(cx.listener(|v, _, window, cx| v.set_tool(DrawTool::Pointer, window, cx))),
+                            )
+                            .child(
+                                Toggle::new("pres-tool-hi")
+                                    .sized(ToggleSize::Sm)
+                                    .pressed(tool == DrawTool::Highlighter)
+                                    .icon("palette")
+                                    .label(crate::settings::tr("荧光笔", "Highlight"))
+                                    .tip_above(crate::settings::tr("荧光笔 (H)", "Highlighter (H)"), None)
+                                    .on_click(cx.listener(|v, _, window, cx| v.set_tool(DrawTool::Highlighter, window, cx))),
+                            )
+                            .child(
+                                Toggle::new("pres-tool-pen")
+                                    .sized(ToggleSize::Sm)
+                                    .pressed(tool == DrawTool::Pen)
+                                    .icon("pen-line")
+                                    .label(crate::settings::tr("标注笔", "Pen"))
+                                    .tip_above(crate::settings::tr("标注笔 (P)", "Pen (P)"), None)
+                                    .on_click(cx.listener(|v, _, window, cx| v.set_tool(DrawTool::Pen, window, cx))),
+                            )
+                            .child(
+                                Toggle::new("pres-tool-eraser")
+                                    .sized(ToggleSize::Sm)
+                                    .pressed(tool == DrawTool::Eraser)
+                                    .icon("eraser")
+                                    .tip_above(crate::settings::tr("橡皮擦 (E)", "Eraser (E)"), None)
+                                    .on_click(cx.listener(|v, _, window, cx| v.set_tool(DrawTool::Eraser, window, cx))),
+                            )
+                            .children(color_bar)
+                            .when(can_undo || has_ink, |d| d.child(Separator::new().vertical().h(px(16.)).mx(px(2.))))
+                            .when(can_undo, |d| {
+                                d.child(
+                                    Button::ghost("pres-ink-undo")
+                                        .sized(ButtonSize::Xs)
+                                        .icon("arrow-undo")
+                                        .tip_above(crate::settings::tr("撤销笔迹 (Ctrl+Z)", "Undo stroke (Ctrl+Z)"), None)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            if v.ink.undo(v.current) {
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(has_ink, |d| {
+                                d.child(
+                                    Button::ghost("pres-ink-clear")
+                                        .sized(ButtonSize::Xs)
+                                        .icon("bin")
+                                        .tip_above(crate::settings::tr("清空本页笔迹", "Clear slide ink"), None)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            if v.ink.clear_slide(v.current) {
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Toggle::new("pres-notes-btn")
+                                    .sized(ToggleSize::Sm)
+                                    .outline()
+                                    .pressed(self.notes_open)
+                                    .icon("sticky-note")
+                                    .label(if note_count > 0 {
+                                        format!("{} ({})", crate::settings::tr("笔记", "Notes"), note_count)
+                                    } else {
+                                        crate::settings::tr("笔记", "Notes").to_string()
+                                    })
+                                    .tip_above(crate::settings::tr("开关演示笔记 (N)", "Toggle slide notes (N)"), None)
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.toggle_notes(window, cx);
+                                    })),
+                            )
                             .when(active_is_html, |d| {
-                                d.child(Button::outline("pres-leave-html").sized(ButtonSize::Sm).label(crate::settings::tr("退出网页交互 (Esc)", "Leave HTML (Esc)")).on_click(cx.listener(|v, _, window, cx| {
+                                d.child(Button::outline("pres-leave-html").sized(ButtonSize::Xs).label(crate::settings::tr("退出网页交互", "Leave HTML")).on_click(cx.listener(|v, _, window, cx| {
                                     v.close_webviews(window, cx);
                                 })))
                             })
-                            .child(Button::outline("pres-exit").sized(ButtonSize::Sm).label(crate::settings::tr("退出演示 (Esc)", "Exit (Esc)")).on_click(cx.listener(|v, _, window, cx| {
-                                v.close_webviews(window, cx);
-                                cx.emit(PresentationEvent::Exit);
+                            .child(Button::outline("pres-exit").sized(ButtonSize::Xs).label(crate::settings::tr("退出 (Esc)", "Exit (Esc)")).on_click(cx.listener(|v, _, window, cx| {
+                                v.request_exit(window, cx);
                             }))),
                     ),
             )
             .children(script_modal)
+            .children(exit_modal)
     }
 }

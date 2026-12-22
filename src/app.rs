@@ -3081,10 +3081,16 @@ impl Workspace {
         let was_fullscreen = window.is_fullscreen();
         let saved_sidebar_open = self.sidebar_open;
         let saved_sidebar_auto_hidden = self.sidebar_auto_hidden;
-        let view = cx.new(|cx| crate::presentation::PresentationView::new(&doc, start_slide, cx));
+        let view = cx.new(|cx| crate::presentation::PresentationView::new(&doc, start_slide, window, cx));
         let sub = cx.subscribe_in(&view, window, |w, _, ev: &crate::presentation::PresentationEvent, window, cx| {
             match ev {
                 crate::presentation::PresentationEvent::Exit => w.exit_presentation(window, cx),
+                crate::presentation::PresentationEvent::AppendNotes { blocks, exit_after } => {
+                    w.append_presentation_notes(blocks.clone(), *exit_after, window, cx);
+                }
+                crate::presentation::PresentationEvent::SetHtmlCover { block_id, selector, label } => {
+                    w.set_presentation_html_cover(*block_id, selector.clone(), label.clone(), window, cx);
+                }
             }
         });
         let focus = view.read(cx).focus.clone();
@@ -3120,6 +3126,32 @@ impl Workspace {
             window.focus(&self.focus, cx);
         }
         cx.notify();
+    }
+
+    fn append_presentation_notes(&mut self, blocks: Vec<crate::model::Block>, exit_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !blocks.is_empty()
+            && let Some(ed) = self.editor.clone()
+        {
+            ed.update(cx, |e, cx| e.append_presentation_blocks(blocks, window, cx));
+            self.schedule_save(window, cx);
+        }
+        if exit_after {
+            self.exit_presentation(window, cx);
+        }
+    }
+
+    fn set_presentation_html_cover(
+        &mut self,
+        block_id: crate::model::BlockId,
+        selector: Option<String>,
+        label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = self.editor.clone() {
+            ed.update(cx, |e, cx| e.set_html_cover_from_presentation(block_id, selector, label, window, cx));
+            self.schedule_save(window, cx);
+        }
     }
 }
 

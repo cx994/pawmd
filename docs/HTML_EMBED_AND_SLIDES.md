@@ -22,10 +22,11 @@ Use Windows with the Microsoft Edge WebView2 Runtime for preview and interaction
 - Isolation preserves the original DOM hierarchy, ancestor CSS, and floating external tooltips/overlays (e.g., `role="status"` / `role="tooltip"` / `position: fixed` overlays) by hiding unrelated siblings rather than tearing the node out of its document.
 - If a saved selector no longer matches any element in the HTML file, PawMD shows an explicit error and **never** silently falls back to rendering the entire report.
 
-### Static preview, free frame resize & on-demand interaction
-- By default, each HTML embed renders as a cached static PNG preview (zero persistent browser process per block).
+### Static preview, free frame resize & full-page bookmark interaction
+- By default, each HTML embed renders as a cached static PNG preview isolated to its pinned selector region (zero persistent browser process per block).
 - Drag the **right edge** to adjust width, the **bottom handle** to adjust height, or the **bottom-right corner** to adjust both width and height simultaneously (double-click any handle to reset).
-- Click **交互 (Interact)** (or click the preview) on Windows to activate an in-place sandboxed WebView2 at the exact block position, automatically clipped to the scroll viewport and hidden when occluded by menus or dialogs.
+- Click **交互 (Interact)** (or click the preview) on Windows to activate an in-place sandboxed WebView2 showing the **full HTML document** (all sections and charts stay accessible) while scrolling directly to the pinned bookmark selector.
+- Interactive mode includes a collapsible two-section **书签 (Bookmarks)** sidebar listing all pinned regions for the same HTML file in the current note alongside an auto-extracted document outline (`h1`–`h3`, `figure`, `section`, `table`, `#id` elements). Click any item to jump via zero-JS URL fragment anchors (works even with scripts disabled), or click **设封面 (Pin)** to update the block's static cover region without leaving interactive mode.
 - Press **Esc** or click outside / **退出交互 (Done)** to close the interactive WebView2 and return focus to the editor.
 - On macOS, Linux, and Web (wasm32), HTML embeds preserve full document round-trip data, selector editing, and candidate picking with a safe read-only summary fallback.
 
@@ -69,5 +70,7 @@ Use Windows with the Microsoft Edge WebView2 Runtime for preview and interaction
   - `→` / `↓` / `PageDown` / `Space`: Next slide
   - `←` / `↑` / `PageUp` / `Backspace`: Previous slide
   - `Home` / `End`: First / last slide
-  - `Esc`: Leaves active interactive HTML first (keeping presentation open); pressing `Esc` again exits presentation and restores the original note, window state, and caret/scroll position.
-- Slides group the current live read-only document state; images and embedded HTML figures adapt to available slide height, while long Markdown/DocxXML/HTML tables scroll internally.
+  - `V` / `1`, `H` / `2`, `P` / `3`, `E` / `4`: Switch between Pointer, Highlighter (荧光笔), Pen (标注笔), and Eraser (橡皮擦) — with 5 colors, 3 stroke widths, per-slide `Ctrl+Z` undo, and clear slide ink
+  - `N`: Toggle the right-hand **演示笔记 (Slide Notes)** drawer to capture per-slide bullets or todos (`Enter` adds, `Shift+Enter` newline), copy as Markdown, or append grouped by slide into the source document (undoable via `Ctrl+Z`)
+  - `Esc`: Layered exit — closes dialogs, blurs note input, leaves interactive HTML, returns to Pointer tool, prompts to save unsaved slide notes, and finally exits presentation restoring original window state and caret/scroll position.
+- Slides group the current live read-only document state; images and embedded HTML figures adapt to available slide height, while long Markdown/DocxXML/HTML tables scroll internally. Ink strokes are stored per slide for the active session in slide-content coordinates so annotations scroll with content.
