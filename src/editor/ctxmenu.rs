@@ -188,6 +188,45 @@ impl Editor {
                         .push(fire_row(cx, "ctx-down", "caret-down", crate::settings::text("下移块"), k::MoveBlockDown));
                 }
             }
+            CtxKind::Media { block } => {
+                let source = self.block_source_path(block);
+                if let Some(path) = source.clone() {
+                    let p_open = path.clone();
+                    let p_reveal = path.clone();
+                    let p_copy = path.to_string_lossy().into_owned();
+                    p = p
+                        .push(act_row(cx, "ctx-open-src", "eye-open", crate::settings::tr("打开源文件", "Open Source File"), move |_, _, cx| {
+                            cx.open_with_system(&p_open);
+                        }))
+                        .push(act_row(cx, "ctx-reveal-src", "folder", crate::local_folders::show_in_files(), move |_, _, cx| {
+                            cx.reveal_path(&p_reveal);
+                        }))
+                        .push(act_row(cx, "ctx-copy-src", "copy", crate::settings::tr("复制源文件路径", "Copy Source Path"), move |e, _, cx| {
+                            match crate::clipboard::FAKE_CLIPBOARD.lock().unwrap().as_mut() {
+                                Some(fake) => *fake = crate::clipboard::FakeClipboard { text: p_copy.clone(), ..Default::default() },
+                                None => cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone())),
+                            }
+                            e.toast_kind(crate::editor_ui::ToastKind::Success, crate::settings::tr("已复制源文件路径", "Source path copied"), cx);
+                        }));
+                }
+                if !self.read_only {
+                    if source.is_some() {
+                        p = p.rule();
+                    }
+                    p = p
+                        .push(act_row(cx, "ctx-media-cut", "scissors", crate::settings::text("剪切"), move |e, window, cx| {
+                            e.block_menu_action(block, BlockAct::Cut, window, cx);
+                        }))
+                        .push(act_row(cx, "ctx-media-copy", "copy", crate::settings::text("复制"), move |e, window, cx| {
+                            e.block_menu_action(block, BlockAct::Copy, window, cx);
+                        }))
+                        .push(danger_act(cx, "ctx-media-del", "trash-2", crate::settings::text("删除"), move |e, window, cx| {
+                            e.block_menu_action(block, BlockAct::Delete, window, cx);
+                        }));
+                } else if source.is_none() {
+                    p = p.push(fire_row(cx, "ctx-copy", "copy", crate::settings::text("复制"), k::Copy));
+                }
+            }
             CtxKind::Cell { block, row, col } => {
                 // 合并 needs the cell selection the user made: right-clicking
                 // inside it leaves it alone, so it is still there to merge.

@@ -328,8 +328,8 @@ impl Editor {
         self.callout_zone.borrow_mut().clear();
         let mut out = vec![];
         if self.read_only {
-            // Only the right-click menu's 复制 / 全选.
-            if let Some(Menu::Ctx { pos, kind: kind @ CtxKind::ReadOnly { .. }, sub }) = self.menu.clone() {
+            // Only the right-click menu's 复制 / 全选 and media source file actions.
+            if let Some(Menu::Ctx { pos, kind: kind @ (CtxKind::ReadOnly { .. } | CtxKind::Media { .. }), sub }) = self.menu.clone() {
                 out.extend(self.ctx_menu(pos, kind, sub, cx));
             }
             out.extend(self.touch_layers(window, cx));
@@ -769,8 +769,33 @@ impl Editor {
             m = m.child(row("bm-color", "palette", crate::settings::text("颜色"), true, sub == Some(BlockSub::Color)).on_mouse_move(set_sub(Some(BlockSub::Color))).on_mouse_down(MouseButton::Left, super::touch::tap_sub(cx, BlockSub::Color)));
         }
         let adding = matches!(sub, Some(BlockSub::Add(_)));
+        let source_path = self.block_source_path(block);
         m = m
             .child(separator_h().on_mouse_move(set_sub(None)))
+            .when_some(source_path, |m, path| {
+                let p_open = path.clone();
+                let p_reveal = path;
+                m.child(
+                    row("bm-open-src", "eye-open", crate::settings::tr("打开源文件", "Open Source File"), false, false)
+                        .on_mouse_move(set_sub(None))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, _, cx| {
+                            cx.stop_propagation();
+                            e.menu = None;
+                            cx.open_with_system(&p_open);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    row("bm-reveal-src", "folder", crate::local_folders::show_in_files(), false, false)
+                        .on_mouse_move(set_sub(None))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, _, cx| {
+                            cx.stop_propagation();
+                            e.menu = None;
+                            cx.reveal_path(&p_reveal);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(row("bm-cut", "scissors", crate::settings::text("剪切"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Cut)))
             .child(row("bm-copy", "copy", crate::settings::text("复制"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Copy)))
             .when(menu_downloads(&kind), |m| m.child(row("bm-download", "download", crate::settings::text("下载"), false, false).on_mouse_move(set_sub(None)).on_mouse_down(MouseButton::Left, act(BlockAct::Download))))
@@ -845,8 +870,9 @@ impl Editor {
     /// Top of the 在下方添加 row inside the handle menu (mirrors its layout).
     fn block_menu_add_y(&self, block: BlockId) -> f32 {
         let Some(b) = self.core.block(block) else { return 0. };
-        // 剪切 / 复制 / 删除 (and an attachment's 下载 on the web) sit between two separators.
-        let tail = SEP_H + ROW_H * if menu_downloads(&b.kind) { 4. } else { 3. } + SEP_H;
+        // 剪切 / 复制 / 删除 (plus optional 打开源文件 / 显示目录 and web 下载) sit between two separators.
+        let src_rows = if self.block_source_path(block).is_some() { 2. } else { 0. };
+        let tail = SEP_H + ROW_H * (src_rows + if menu_downloads(&b.kind) { 4. } else { 3. }) + SEP_H;
         if matches!(b.kind, BlockKind::Table(_)) {
             return PAD + ROW_H + tail + ROW_H * 3. + SEP_H;
         }

@@ -105,6 +105,8 @@ pub enum CtxKind {
     ReadOnly { sel: bool },
     /// A table cell, by slot. Right-clicking does not select the cell.
     Cell { block: BlockId, row: usize, col: usize },
+    /// An image or embedded HTML block: open/reveal source file and block actions.
+    Media { block: BlockId },
 }
 
 /// An open submenu of the right-click menu.
@@ -2999,8 +3001,12 @@ impl Editor {
         self.marked = None;
         self.hide_link_card(cx);
         if self.read_only {
-            // Nothing to change, but what is selected can still be copied.
+            // Nothing to change, but images/HTML can open their source file and selections can copy.
             let Some((pos, _)) = self.pos_at(ev.position) else { return cx.notify() };
+            if matches!(self.core.kind_of(pos.block), Some(BlockKind::Image { .. } | BlockKind::HtmlEmbed(_))) {
+                self.menu = Some(Menu::Ctx { pos: self.rel(ev.position), kind: CtxKind::Media { block: pos.block }, sub: None });
+                return cx.notify();
+            }
             let sel = self.core.selection_holds(pos);
             self.menu = Some(Menu::Ctx { pos: self.rel(ev.position), kind: CtxKind::ReadOnly { sel }, sub: None });
             return cx.notify();
@@ -3014,6 +3020,10 @@ impl Editor {
         // click sits inside stays, for 合并单元格).
         if let Some((block, row, col)) = self.core.cell_of(pos.block) {
             self.menu = Some(Menu::Ctx { pos: self.rel(ev.position), kind: CtxKind::Cell { block, row, col }, sub: None });
+            return cx.notify();
+        }
+        if matches!(self.core.kind_of(pos.block), Some(BlockKind::Image { .. } | BlockKind::HtmlEmbed(_))) {
+            self.menu = Some(Menu::Ctx { pos: self.rel(ev.position), kind: CtxKind::Media { block: pos.block }, sub: None });
             return cx.notify();
         }
         // Nothing to put a caret in (image, file, divider, ...): the block menu
@@ -3689,6 +3699,17 @@ pub(super) fn classify_pasted_path_text(text: &str) -> Option<PasteFilesModal> {
 }
 
 impl Editor {
+    /// Local source file on disk for an image or embedded HTML block (linked or library copy).
+    pub(super) fn block_source_path(&self, id: BlockId) -> Option<std::path::PathBuf> {
+        match self.core.kind_of(id)? {
+            BlockKind::Image { src, .. } if !src.starts_with("http://") && !src.starts_with("https://") => {
+                crate::store::image_path(src).filter(|p| p.fs_is_file())
+            }
+            BlockKind::HtmlEmbed(h) => super::html_embed::resolve_embed_path(&h.src).filter(|p| p.fs_is_file()),
+            _ => None,
+        }
+    }
+
     pub fn has_modal(&self) -> bool {
         self.html_embed.has_modal() || self.paste_modal.is_some()
     }
