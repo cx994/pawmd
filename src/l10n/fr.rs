@@ -1707,4 +1707,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("没有匹配的文档", "Aucun document correspondant"),
     ("显示更多文档", "Afficher plus de documents"),
     ("没有匹配的便签", "Aucune note adhésive correspondante"),
+    ("展开内容", "Développer"),
+    ("收起内容", "Réduire"),
+    ("已收起 {} 项", "{} masqués"),
+    ("已收起", "Réduit"),
+    ("{} 行", "{} lignes"),
+    ("本节已收起 {} 项 · 点击展开", "{} éléments réduits · Cliquer pour développer"),
+    ("展开本页内容 (C)", "Développer le contenu de la diapositive (C)"),
+    ("收起本页内容 (C)", "Réduire le contenu de la diapositive (C)"),
 ];

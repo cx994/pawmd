@@ -16,8 +16,10 @@ use crate::store::image_path;
 use fdl_core::editor::core::{ordered_marker, ordered_number};
 use fdl_core::html_embed::PrepareError;
 use fdl_core::slides::{
-    Slide, SlideDeck, SlideNoteEntry, build_presentation_note_blocks, format_presentation_notes_markdown,
-    slide_summary,
+    Slide, SlideDeck, SlideHeader, SlideNoteEntry, build_presentation_note_blocks,
+    collect_initial_folded, count_visible_unfolded_html, foldable_hidden_count,
+    format_presentation_notes_markdown, is_html_body_visible_in_slide, slide_foldable_ids,
+    slide_summary, visible_sibling_indices,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -130,6 +132,8 @@ pub struct PresentationView {
     has_written_notes_header: bool,
     notes_status: Option<String>,
     exit_confirm: bool,
+    // Session-only fold state (seeded from document's `b.folded`, never mutates source doc).
+    folded: HashSet<BlockId>,
 }
 
 impl EventEmitter<PresentationEvent> for PresentationView {}
@@ -143,6 +147,7 @@ impl Focusable for PresentationView {
 impl PresentationView {
     pub fn new(doc: &Document, start_slide: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let deck = SlideDeck::from_document(doc);
+        let folded = collect_initial_folded(&doc.blocks);
         let current = start_slide.min(deck.len().saturating_sub(1));
         let note_field = cx.new(|cx| {
             let mut f = TextField::new(
@@ -198,7 +203,191 @@ impl PresentationView {
             has_written_notes_header: false,
             notes_status: None,
             exit_confirm: false,
+            folded,
         }
+    }
+
+    fn is_folded(&self, id: BlockId) -> bool {
+        self.folded.contains(&id)
+    }
+
+    fn sync_active_html_after_fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_id) = self.active_html.as_ref().map(|a| a.block_id) else {
+            return;
+        };
+        let cur = self.current.min(self.deck.len().saturating_sub(1));
+        if let Some(slide) = self.deck.slides.get(cur)
+            && !is_html_body_visible_in_slide(slide, active_id, &self.folded)
+        {
+            self.close_webviews(window, cx);
+        }
+    }
+
+    fn toggle_fold(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.folded.remove(&id) {
+            self.folded.insert(id);
+        }
+        self.sync_active_html_after_fold(window, cx);
+        cx.notify();
+    }
+
+    fn slide_collapse_state(&self, slide: &Slide) -> (Option<BlockId>, Vec<BlockId>, Vec<BlockId>, bool) {
+        let (header_id, body_ids) = slide_foldable_ids(slide);
+        let targets: Vec<BlockId> = if !body_ids.is_empty() {
+            body_ids.clone()
+        } else if let Some(id) = header_id {
+            vec![id]
+        } else {
+            Vec::new()
+        };
+        let header_collapsed = header_id.is_some_and(|id| self.folded.contains(&id));
+        let all_collapsed = !targets.is_empty()
+            && (header_collapsed || targets.iter().all(|id| self.folded.contains(id)));
+        (header_id, body_ids, targets, all_collapsed)
+    }
+
+    fn toggle_slide_collapse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.current.min(self.deck.len().saturating_sub(1));
+        let Some(slide) = self.deck.slides.get(cur) else {
+            return;
+        };
+        let (header_id, body_ids, targets, all_collapsed) = self.slide_collapse_state(slide);
+        if targets.is_empty() {
+            return;
+        }
+        if all_collapsed {
+            if let Some(id) = header_id {
+                self.folded.remove(&id);
+            }
+            for id in &body_ids {
+                self.folded.remove(id);
+            }
+        } else {
+            for id in targets {
+                self.folded.insert(id);
+            }
+        }
+        self.sync_active_html_after_fold(window, cx);
+        cx.notify();
+    }
+
+    fn render_fold_toggle(&self, id: BlockId, folded: bool, top_px: f32, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id((if folded { "pres-unfold" } else { "pres-fold" }, id.0))
+            .mt(px(top_px))
+            .size(px(22.))
+            .flex_none()
+            .rounded(px(crate::design::R - 2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(folded, |d| d.bg(color::muted()))
+            .hover(|s| s.bg(color::muted()))
+            .child(icon(
+                if folded { "triangle-right" } else { "triangle-down" },
+                14.,
+                if folded { Theme::primary() } else { color::muted_foreground() },
+            ))
+            .tip_above(
+                if folded {
+                    crate::settings::tr("展开内容", "Expand")
+                } else {
+                    crate::settings::tr("收起内容", "Collapse")
+                },
+                None,
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                cx.stop_propagation();
+                v.toggle_fold(id, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_folded_pill(&self, id: BlockId, label: String, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id(("pres-fold-pill", id.0))
+            .flex_none()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(crate::design::R - 2.))
+            .border_1()
+            .border_color(color::border())
+            .bg(color::muted())
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(color::muted_foreground())
+            .cursor_pointer()
+            .hover(|s| s.text_color(Theme::text()).border_color(Theme::primary()))
+            .child(label)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                cx.stop_propagation();
+                v.toggle_fold(id, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_header_h1(&self, slide: &Slide, hdr: &SlideHeader, cx: &mut Context<Self>) -> AnyElement {
+        let own_idx = hdr
+            .block_id
+            .and_then(|id| slide.blocks.iter().position(|b| b.id == id));
+        let (own_id, hidden_count) = match own_idx {
+            Some(idx) => (Some(slide.blocks[idx].id), foldable_hidden_count(&slide.blocks, idx)),
+            None => (None, 0),
+        };
+        let is_primary = own_id.is_some() || (hdr.is_doc_title && slide.show_title);
+        let folded = own_id.is_some_and(|id| self.is_folded(id));
+        let can_fold = own_id.is_some() && hidden_count > 0;
+        let text_size = if is_primary { 28. } else { 20. };
+        let text_weight = if is_primary { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+        let text_color = if is_primary { Theme::text() } else { color::muted_foreground() };
+        let doc_icon = (hdr.is_doc_title && slide.show_title).then(|| self.deck.icon.clone()).flatten();
+
+        let mut bar = div()
+            .id("pres-top-left-h1")
+            .w_full()
+            .flex_none()
+            .px(px(28.))
+            .pt(px(if is_primary { 16. } else { 12. }))
+            .pb(px(if is_primary { 12. } else { 10. }))
+            .border_b_1()
+            .border_color(color::border())
+            .bg(Theme::bg_body())
+            .flex()
+            .items_center()
+            .justify_start()
+            .gap(px(10.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if let Some(id) = own_id.filter(|_| can_fold) {
+            bar = bar.child(self.render_fold_toggle(id, folded, 0., cx));
+        } else {
+            bar = bar.child(
+                div()
+                    .w(px(if is_primary { 4. } else { 3. }))
+                    .h(px(if is_primary { 24. } else { 18. }))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if is_primary { Theme::primary() } else { Theme::primary().opacity(0.6) }),
+            );
+        }
+
+        if let Some(em) = doc_icon {
+            bar = bar.child(div().text_size(px(26.)).flex_none().child(em));
+        }
+
+        bar = bar.child(
+            div()
+                .min_w_0()
+                .child(self.render_rich_text(&hdr.text, text_size, text_weight, text_color)),
+        );
+
+        if let Some(id) = own_id.filter(|_| can_fold && folded) {
+            let label = crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count);
+            bar = bar.child(self.render_folded_pill(id, label, cx));
+        }
+
+        bar.into_any_element()
     }
 
     fn current_color(&self) -> InkColor {
@@ -859,6 +1048,7 @@ impl PresentationView {
 
     fn render_html_block(&self, b: &Block, h: &HtmlEmbed, avail_w: f32, avail_h: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = b.id;
+        let is_folded = self.is_folded(id);
         let frame_w = h.width.map(|w| w.clamp(HtmlEmbed::MIN_WIDTH, avail_w.max(HtmlEmbed::MIN_WIDTH))).unwrap_or(avail_w);
         let frame_h = avail_h.clamp(280., 760.);
         let path = resolve_embed_path(&h.src);
@@ -879,11 +1069,12 @@ impl PresentationView {
             (Some(p), Some(sha)) => html_webview::is_script_trusted(p, sha),
             _ => false,
         };
-        let is_active = self.active_html.as_ref().is_some_and(|a| a.block_id == id);
+        let is_active = !is_folded && self.active_html.as_ref().is_some_and(|a| a.block_id == id);
 
         let preview_state = if let (Some(p), Some(info), None) = (&path, &cached, &sel_err)
             && html_webview::runtime().available()
             && !is_active
+            && !is_folded
         {
             let key = html_webview::cache_key(
                 p,
@@ -957,8 +1148,7 @@ impl PresentationView {
             .w_full()
             .px(px(12.))
             .py(px(6.))
-            .border_b_1()
-            .border_color(color::border())
+            .when(!is_folded, |d| d.border_b_1().border_color(color::border()))
             .bg(color::muted())
             .flex()
             .items_center()
@@ -970,6 +1160,7 @@ impl PresentationView {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
+                    .child(self.render_fold_toggle(id, is_folded, 0., cx))
                     .when(is_active, |d| {
                         d.child(
                             Button::ghost(("pres-html-bm", id.0))
@@ -992,6 +1183,7 @@ impl PresentationView {
                     .child(icon("braces", 14., Theme::primary()))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(header_title))
                     .when_some(sel_badge, |d, s| d.child(Badge::outline(s)))
+                    .when(is_folded, |d| d.child(self.render_folded_pill(id, crate::settings::tr("已收起", "Collapsed").to_string(), cx)))
                     .when(has_scripts, |d| {
                         let lbl = if scripts_allowed {
                             crate::settings::tr("受限脚本已授权", "Restricted scripts on")
@@ -1006,7 +1198,7 @@ impl PresentationView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .when(can_interact && has_scripts && p_for_js.is_some() && sha_for_js.is_some(), |r| {
+                    .when(!is_folded && can_interact && has_scripts && p_for_js.is_some() && sha_for_js.is_some(), |r| {
                         let p = p_for_js.unwrap();
                         let sha = sha_for_js.unwrap().to_string();
                         if scripts_allowed {
@@ -1027,7 +1219,7 @@ impl PresentationView {
                             })))
                         }
                     })
-                    .when(can_interact, |r| {
+                    .when(!is_folded && can_interact, |r| {
                         if is_active {
                             r.child(Button::primary(("pres-html-done", id.0)).sized(ButtonSize::Xs).label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)")).on_click(cx.listener(|v, _, window, cx| {
                                 v.close_webviews(window, cx);
@@ -1111,17 +1303,19 @@ impl PresentationView {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(bar)
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(frame_h))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_row()
-                    .children(bookmark_sidebar)
-                    .child(div().relative().flex_1().min_w_0().h_full().overflow_hidden().child(body).child(recorder)),
-            );
+            .when(!is_folded, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(frame_h))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .children(bookmark_sidebar)
+                        .child(div().relative().flex_1().min_w_0().h_full().overflow_hidden().child(body).child(recorder)),
+                )
+            });
         div()
             .w_full()
             .flex()
@@ -1134,78 +1328,322 @@ impl PresentationView {
             .into_any_element()
     }
 
+    fn block_summary_text(blocks: &[Block]) -> String {
+        for b in blocks {
+            let t = b.text.text.trim();
+            if !t.is_empty() {
+                return t.lines().next().unwrap_or(t).to_string();
+            }
+            let sub = Self::block_summary_text(&b.children);
+            if !sub.is_empty() {
+                return sub;
+            }
+        }
+        String::new()
+    }
+
     fn render_block(&self, (siblings, index): (&[Block], usize), depth: usize, avail_w: f32, avail_h: f32, html_h: f32, cx: &mut Context<Self>) -> AnyElement {
         if depth > 12 {
             return div().into_any_element();
         }
         let b = &siblings[index];
+        let is_folded = self.is_folded(b.id);
+        let hidden_count = foldable_hidden_count(siblings, index);
+        let has_kids = !b.children.is_empty();
         let mut node = match &b.kind {
-            BlockKind::Text => div().child(self.render_rich_text(&b.text, 20., FontWeight::NORMAL, Theme::text())),
+            BlockKind::Text => {
+                if has_kids {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(self.render_fold_toggle(b.id, is_folded, 4., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(self.render_rich_text(&b.text, 20., FontWeight::NORMAL, Theme::text()))
+                                .when(is_folded, |d| {
+                                    d.child(self.render_folded_pill(
+                                        b.id,
+                                        crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                        cx,
+                                    ))
+                                }),
+                        )
+                } else {
+                    div().child(self.render_rich_text(&b.text, 20., FontWeight::NORMAL, Theme::text()))
+                }
+            }
             BlockKind::Heading { level, .. } => {
-                let sz = match level {
+                let sz: f32 = match level {
                     1 => 36.,
                     2 => 28.,
                     3 => 23.,
                     _ => 20.,
                 };
-                div().pt(px(if *level <= 2 { 6. } else { 2. })).child(self.render_rich_text(&b.text, sz, FontWeight::BOLD, Theme::text()))
+                let toggle_top = ((sz * 1.5 - 22.) * 0.5).max(0.);
+                let heading_text = self.render_rich_text(&b.text, sz, FontWeight::BOLD, Theme::text());
+                if hidden_count > 0 {
+                    div()
+                        .pt(px(if *level <= 2 { 6. } else { 2. }))
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(self.render_fold_toggle(b.id, is_folded, toggle_top, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(10.))
+                                .child(heading_text)
+                                .when(is_folded, |d| {
+                                    d.child(self.render_folded_pill(
+                                        b.id,
+                                        crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                        cx,
+                                    ))
+                                }),
+                        )
+                } else {
+                    div().pt(px(if *level <= 2 { 6. } else { 2. })).child(heading_text)
+                }
             }
-            BlockKind::Bullet => div().flex().items_start().gap(px(10.))
+            BlockKind::Bullet => div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3., cx)))
                 .child(div().mt(px(11.)).size(px(7.)).rounded_full().bg(Theme::primary()).flex_none())
-                .child(div().flex_1().min_w_0().child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, Theme::text()))),
-            BlockKind::Ordered { .. } => div().flex().items_start().gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, Theme::text()))
+                        .when(has_kids && is_folded, |d| {
+                            d.child(self.render_folded_pill(
+                                b.id,
+                                crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                cx,
+                            ))
+                        }),
+                ),
+            BlockKind::Ordered { .. } => div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3., cx)))
                 .child(div().text_size(px(19.)).line_height(px(28.5)).font_weight(FontWeight::MEDIUM).text_color(Theme::primary()).child(ordered_marker(ordered_number(siblings, index), depth)))
-                .child(div().flex_1().min_w_0().child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, Theme::text()))),
-            BlockKind::Todo { done } => div().flex().items_start().gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, Theme::text()))
+                        .when(has_kids && is_folded, |d| {
+                            d.child(self.render_folded_pill(
+                                b.id,
+                                crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                cx,
+                            ))
+                        }),
+                ),
+            BlockKind::Todo { done } => div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3., cx)))
                 .child(div().mt(px(5.)).size(px(18.)).rounded(px(4.)).border_1().border_color(if *done { Theme::primary() } else { color::border() }).when(*done, |d| d.bg(Theme::primary())).flex().items_center().justify_center().when(*done, |d| d.child(icon("check", 12., gpui::white()))))
-                .child(div().flex_1().min_w_0().child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, if *done { color::muted_foreground() } else { Theme::text() }))),
-            BlockKind::Code { lang, .. } => {
-                let spans = crate::highlight::spans(lang, &b.text.text);
-                let mut code_runs = vec![];
-                let mut pos = 0;
-                for (r, c, italic) in spans {
-                    if r.start > pos {
-                        code_runs.push(TextRun { len: r.start - pos, font: font(theme::MONO_FONT), color: Theme::text_code(), background_color: None, underline: None, strikethrough: None });
-                    }
-                    let mut f = font(theme::MONO_FONT);
-                    if italic { f.style = FontStyle::Italic; }
-                    code_runs.push(TextRun { len: r.len(), font: f, color: c, background_color: None, underline: None, strikethrough: None });
-                    pos = r.end;
-                }
-                if pos < b.text.text.len() {
-                    code_runs.push(TextRun { len: b.text.text.len() - pos, font: font(theme::MONO_FONT), color: Theme::text_code(), background_color: None, underline: None, strikethrough: None });
-                }
-                return div()
-                    .id(("pres-code", b.id.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, if *done { color::muted_foreground() } else { Theme::text() }))
+                        .when(has_kids && is_folded, |d| {
+                            d.child(self.render_folded_pill(
+                                b.id,
+                                crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                cx,
+                            ))
+                        }),
+                ),
+            BlockKind::Code { lang, caption, .. } => {
+                let id = b.id;
+                let line_count = b.text.text.lines().count().max(1);
+                let lang_label = if lang.trim().is_empty() { "Code".to_string() } else { lang.clone() };
+                let header = div()
+                    .id(("pres-code-hdr", id.0))
                     .w_full()
-                    .max_h(px((avail_h * 0.65).max(200.)))
-                    .p(px(16.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .when(!is_folded, |d| d.border_b_1().border_color(color::border()))
+                    .bg(color::muted())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
+                        cx.stop_propagation();
+                        v.toggle_fold(id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(self.render_fold_toggle(id, is_folded, 0., cx))
+                            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(lang_label))
+                            .when_some(caption.as_ref().filter(|c| !c.trim().is_empty()), |d, cap| {
+                                d.child(div().text_size(px(12.5)).text_color(color::muted_foreground()).child(cap.clone()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(color::muted_foreground())
+                                    .child(crate::localized_format!("{} 行", "{} lines", line_count)),
+                            )
+                            .when(is_folded, |d| d.child(Badge::outline(crate::settings::tr("已收起", "Collapsed")))),
+                    );
+                let mut card = div()
+                    .w_full()
                     .rounded(px(crate::design::R))
                     .border_1()
                     .border_color(color::border())
                     .bg(Theme::code_bg())
-                    .overflow_scroll()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(15.))
-                    .line_height(px(23.))
-                    .child(if b.text.text.is_empty() { StyledText::new(" ") } else { StyledText::new(b.text.text.clone()).with_runs(code_runs) })
-                    .into_any_element()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(header);
+                if !is_folded {
+                    let spans = crate::highlight::spans(lang, &b.text.text);
+                    let mut code_runs = vec![];
+                    let mut pos = 0;
+                    for (r, c, italic) in spans {
+                        if r.start > pos {
+                            code_runs.push(TextRun { len: r.start - pos, font: font(theme::MONO_FONT), color: Theme::text_code(), background_color: None, underline: None, strikethrough: None });
+                        }
+                        let mut f = font(theme::MONO_FONT);
+                        if italic { f.style = FontStyle::Italic; }
+                        code_runs.push(TextRun { len: r.len(), font: f, color: c, background_color: None, underline: None, strikethrough: None });
+                        pos = r.end;
+                    }
+                    if pos < b.text.text.len() {
+                        code_runs.push(TextRun { len: b.text.text.len() - pos, font: font(theme::MONO_FONT), color: Theme::text_code(), background_color: None, underline: None, strikethrough: None });
+                    }
+                    card = card.child(
+                        div()
+                            .id(("pres-code", id.0))
+                            .w_full()
+                            .max_h(px((avail_h * 0.65).max(200.)))
+                            .p(px(16.))
+                            .overflow_scroll()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(15.))
+                            .line_height(px(23.))
+                            .child(if b.text.text.is_empty() { StyledText::new(" ") } else { StyledText::new(b.text.text.clone()).with_runs(code_runs) }),
+                    );
+                }
+                return card.into_any_element();
             }
             BlockKind::Quote => {
-                let mut col = div().pl(px(16.)).py(px(4.)).border_l_4().border_color(Theme::primary()).flex().flex_col().gap(px(8.));
-                for i in 0..b.children.len() {
-                    col = col.child(self.render_block((&b.children, i), depth + 1, avail_w - 24., avail_h, html_h, cx));
+                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(8.));
+                if has_kids && is_folded {
+                    let sum = Self::block_summary_text(&b.children);
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .when(!sum.is_empty(), |d| {
+                                d.child(div().text_size(px(17.)).text_color(color::muted_foreground()).child(sum))
+                            })
+                            .child(self.render_folded_pill(
+                                b.id,
+                                crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                cx,
+                            )),
+                    );
+                } else {
+                    for i in visible_sibling_indices(&b.children, &self.folded) {
+                        body = body.child(self.render_block((&b.children, i), depth + 1, avail_w - 48., avail_h, html_h, cx));
+                    }
                 }
-                return col.into_any_element();
+                return div()
+                    .pl(px(14.))
+                    .py(px(4.))
+                    .border_l_4()
+                    .border_color(Theme::primary())
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 2., cx)))
+                    .child(body)
+                    .into_any_element();
             }
             BlockKind::Callout { emoji, bg, border, .. } => {
                 let fill = bg.as_ref().and_then(|c| theme::callout_bg(&c.0)).unwrap_or_else(color::muted);
                 let rim = border.as_ref().and_then(|c| theme::callout_border(&c.0)).unwrap_or_else(color::border);
                 let mut col = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
-                for i in 0..b.children.len() {
-                    col = col.child(self.render_block((&b.children, i), depth + 1, avail_w - 56., avail_h, html_h, cx));
+                if has_kids && is_folded {
+                    let sum = Self::block_summary_text(&b.children);
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .when(!sum.is_empty(), |d| {
+                                d.child(div().text_size(px(17.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(sum))
+                            })
+                            .child(self.render_folded_pill(
+                                b.id,
+                                crate::localized_format!("已收起 {} 项", "{} hidden", hidden_count),
+                                cx,
+                            )),
+                    );
+                } else {
+                    for i in visible_sibling_indices(&b.children, &self.folded) {
+                        col = col.child(self.render_block((&b.children, i), depth + 1, avail_w - 76., avail_h, html_h, cx));
+                    }
                 }
-                return div().w_full().p(px(14.)).rounded(px(crate::design::R)).border_1().border_color(rim).bg(fill).flex().items_start().gap(px(12.))
+                return div()
+                    .w_full()
+                    .p(px(14.))
+                    .rounded(px(crate::design::R))
+                    .border_1()
+                    .border_color(rim)
+                    .bg(fill)
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 4., cx)))
                     .child(div().text_size(px(22.)).child(emoji.clone()))
                     .child(col)
                     .into_any_element();
@@ -1232,7 +1670,7 @@ impl PresentationView {
                 let ncols = b.children.len().max(1) as f32;
                 for col in &b.children {
                     let mut cdiv = div().flex_1().min_w_0().flex().flex_col().gap(px(10.));
-                    for i in 0..col.children.len() {
+                    for i in visible_sibling_indices(&col.children, &self.folded) {
                         cdiv = cdiv.child(self.render_block((&col.children, i), depth + 1, avail_w / ncols, avail_h, html_h, cx));
                     }
                     row = row.child(cdiv);
@@ -1241,7 +1679,7 @@ impl PresentationView {
             }
             BlockKind::Column { .. } => {
                 let mut col = div().flex().flex_col().gap(px(10.));
-                for i in 0..b.children.len() {
+                for i in visible_sibling_indices(&b.children, &self.folded) {
                     col = col.child(self.render_block((&b.children, i), depth + 1, avail_w, avail_h, html_h, cx));
                 }
                 return col.into_any_element();
@@ -1270,10 +1708,10 @@ impl PresentationView {
             }
             BlockKind::Countdown(_) | BlockKind::SubPageList | BlockKind::Raw { .. } => div(),
         };
-        if !b.children.is_empty() && !b.kind.is_container() {
-            let mut kids = div().pl(px(24.)).mt(px(6.)).flex().flex_col().gap(px(8.));
-            for i in 0..b.children.len() {
-                kids = kids.child(self.render_block((&b.children, i), depth + 1, (avail_w - 24.).max(200.), avail_h, html_h, cx));
+        if has_kids && !b.kind.is_container() && !is_folded {
+            let mut kids = div().pl(px(28.)).mt(px(6.)).flex().flex_col().gap(px(8.));
+            for i in visible_sibling_indices(&b.children, &self.folded) {
+                kids = kids.child(self.render_block((&b.children, i), depth + 1, (avail_w - 28.).max(200.), avail_h, html_h, cx));
             }
             node = div().flex().flex_col().child(node).child(kids);
         }
@@ -1281,9 +1719,22 @@ impl PresentationView {
     }
 
     fn render_slide(&self, slide: &Slide, avail_w: f32, avail_h: f32, cx: &mut Context<Self>) -> AnyElement {
-        let html_count = slide.blocks.iter().filter(|b| matches!(b.kind, BlockKind::HtmlEmbed(_))).count();
-        let non_html_count = slide.blocks.len().saturating_sub(html_count);
-        let reserved_for_text = (non_html_count as f32 * 44.).min(avail_h * 0.38) + if slide.show_title && !self.deck.title.is_empty() { 72. } else { 0. };
+        let promoted_h1_id = slide.header_h1.as_ref().and_then(|h| h.block_id);
+        let promoted_h1_idx = promoted_h1_id
+            .and_then(|id| slide.blocks.iter().position(|b| b.id == id));
+        let title_shown_in_header = slide.header_h1.as_ref().is_some_and(|h| {
+            h.is_doc_title || (self.deck.icon.is_none() && h.text.text.trim() == self.deck.title.text.trim())
+        });
+        let show_doc_title = slide.show_title && !self.deck.title.is_empty() && !title_shown_in_header;
+
+        let visible_indices = visible_sibling_indices(&slide.blocks, &self.folded);
+        let html_count = count_visible_unfolded_html(slide, &self.folded);
+        let visible_body_count = visible_indices
+            .iter()
+            .filter(|&&i| Some(i) != promoted_h1_idx)
+            .count();
+        let non_html_count = visible_body_count.saturating_sub(html_count);
+        let reserved_for_text = (non_html_count as f32 * 44.).min(avail_h * 0.38) + if show_doc_title { 72. } else { 0. };
         let html_h = if html_count > 0 {
             ((avail_h - reserved_for_text - 64.) / html_count as f32).clamp(280., 760.)
         } else {
@@ -1297,12 +1748,12 @@ impl PresentationView {
             .min_h(px(avail_h))
             .mx_auto()
             .px(px(48.))
-            .py(px(36.))
+            .py(px(if slide.header_h1.is_some() { 24. } else { 36. }))
             .flex()
             .flex_col()
             .gap(px(16.));
 
-        if slide.show_title && !self.deck.title.is_empty() {
+        if show_doc_title {
             col = col.child(
                 div()
                     .pb(px(12.))
@@ -1316,19 +1767,59 @@ impl PresentationView {
             );
         }
 
-        if slide.blocks.is_empty() && !(slide.show_title && !self.deck.title.is_empty()) {
-            col = col.child(
-                div()
-                    .py(px(48.))
-                    .text_center()
-                    .text_size(px(18.))
-                    .text_color(color::muted_foreground())
-                    .child(crate::settings::tr("（空白页）", "(Empty slide)")),
-            );
-        } else {
-            let content_w = avail_w.min(1304.);
-            for i in 0..slide.blocks.len() {
-                col = col.child(self.render_block((&slide.blocks, i), 0, content_w, avail_h, html_h, cx));
+        let content_w = avail_w.min(1304.);
+        let mut rendered_body = 0usize;
+        let mut promoted_folded_info: Option<(BlockId, usize)> = None;
+        for i in visible_indices {
+            if let Some(h1_idx) = promoted_h1_idx {
+                if i < h1_idx {
+                    let b = &slide.blocks[i];
+                    if matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty() {
+                        continue;
+                    }
+                }
+                if i == h1_idx {
+                    let h1 = &slide.blocks[i];
+                    if self.is_folded(h1.id) {
+                        let cnt = foldable_hidden_count(&slide.blocks, i);
+                        if cnt > 0 {
+                            promoted_folded_info = Some((h1.id, cnt));
+                        }
+                    } else if !h1.children.is_empty() {
+                        for ci in visible_sibling_indices(&h1.children, &self.folded) {
+                            col = col.child(self.render_block((&h1.children, ci), 0, content_w, avail_h, html_h, cx));
+                            rendered_body += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+            col = col.child(self.render_block((&slide.blocks, i), 0, content_w, avail_h, html_h, cx));
+            rendered_body += 1;
+        }
+
+        if rendered_body == 0 {
+            if let Some((h1_id, cnt)) = promoted_folded_info {
+                col = col.child(
+                    div()
+                        .py(px(36.))
+                        .flex()
+                        .justify_center()
+                        .child(self.render_folded_pill(
+                            h1_id,
+                            crate::localized_format!("本节已收起 {} 项 · 点击展开", "{} items collapsed · Click to expand", cnt),
+                            cx,
+                        )),
+                );
+            } else if !show_doc_title && slide.header_h1.is_none() {
+                col = col.child(
+                    div()
+                        .py(px(48.))
+                        .text_center()
+                        .text_size(px(18.))
+                        .text_color(color::muted_foreground())
+                        .child(crate::settings::tr("（空白页）", "(Empty slide)")),
+                );
             }
         }
 
@@ -1739,11 +2230,18 @@ impl Render for PresentationView {
         let vp = window.viewport_size();
         let hud_h = 54.;
         let drawer_w = if self.notes_open { 340. } else { 0. };
-        let avail_w = (f32::from(vp.width) - drawer_w - 96.).max(360.);
-        let avail_h = (f32::from(vp.height) - hud_h - 32.).max(300.);
         let total = self.deck.len().max(1);
         let cur = self.current.min(total - 1);
         let slide = self.deck.slides[cur].clone();
+        let header_h = match &slide.header_h1 {
+            Some(h) if h.block_id.is_some() || (h.is_doc_title && slide.show_title) => 68.,
+            Some(_) => 52.,
+            None => 0.,
+        };
+        let avail_w = (f32::from(vp.width) - drawer_w - 96.).max(360.);
+        let avail_h = (f32::from(vp.height) - hud_h - header_h - 32.).max(260.);
+        let (_, _, collapse_targets, all_collapsed) = self.slide_collapse_state(&slide);
+        let has_foldable = !collapse_targets.is_empty();
         let clip_ref = self.slide_clip.clone();
         let title_str = crate::model::display_title(&self.deck.title.text);
         let active_is_html = self.active_html.is_some();
@@ -1756,6 +2254,10 @@ impl Render for PresentationView {
 
         // Build slide elements FIRST so static HTML previews are enqueued, then
         // immediately pump the worker on this frame (zero idle hang).
+        let header_h1_el = slide
+            .header_h1
+            .as_ref()
+            .map(|hdr| self.render_header_h1(&slide, hdr, cx));
         let slide_el = self.render_slide(&slide, avail_w, avail_h, cx);
         let notes_drawer = self.notes_open.then(|| self.render_notes_drawer(window, cx));
         self.sync_webviews(window, cx);
@@ -1986,6 +2488,10 @@ impl Render for PresentationView {
                         cx.stop_propagation();
                         v.toggle_notes(window, cx);
                     }
+                    "c" if v.active_html.is_none() => {
+                        cx.stop_propagation();
+                        v.toggle_slide_collapse(window, cx);
+                    }
                     _ => {}
                 }
             }))
@@ -2005,18 +2511,28 @@ impl Render for PresentationView {
                     .flex_row()
                     .child(
                         div()
-                            .id("presentation-stage")
-                            .relative()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .h_full()
-                            .overflow_y_scroll()
-                            .child(slide_el)
+                            .flex()
+                            .flex_col()
+                            .children(header_h1_el)
                             .child(
-                                canvas(move |b, _, _| { *clip_ref.borrow_mut() = Some(b); }, |_, _, _, _| {})
-                                    .absolute()
-                                    .inset_0(),
+                                div()
+                                    .id("presentation-stage")
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .child(slide_el)
+                                    .child(
+                                        canvas(move |b, _, _| { *clip_ref.borrow_mut() = Some(b); }, |_, _, _, _| {})
+                                            .absolute()
+                                            .inset_0(),
+                                    ),
                             ),
                     )
                     .children(notes_drawer),
@@ -2128,6 +2644,30 @@ impl Render for PresentationView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .when(has_foldable, |d| {
+                                d.child(
+                                    Button::ghost("pres-collapse-all")
+                                        .sized(ButtonSize::Xs)
+                                        .icon("chevrons-up-down")
+                                        .selected(all_collapsed)
+                                        .label(if all_collapsed {
+                                            crate::settings::tr("展开内容", "Expand")
+                                        } else {
+                                            crate::settings::tr("收起内容", "Collapse")
+                                        })
+                                        .tip_above(
+                                            if all_collapsed {
+                                                crate::settings::tr("展开本页内容 (C)", "Expand slide content (C)")
+                                            } else {
+                                                crate::settings::tr("收起本页内容 (C)", "Collapse slide content (C)")
+                                            },
+                                            None,
+                                        )
+                                        .on_click(cx.listener(|v, _, window, cx| {
+                                            v.toggle_slide_collapse(window, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Toggle::new("pres-notes-btn")
                                     .sized(ToggleSize::Sm)

@@ -1706,4 +1706,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("没有匹配的文档", "Eşleşen belge yok"),
     ("显示更多文档", "Daha fazla belge göster"),
     ("没有匹配的便签", "Eşleşen yapışkan not yok"),
+    ("展开内容", "Genişlet"),
+    ("收起内容", "Daralt"),
+    ("已收起 {} 项", "{} gizli"),
+    ("已收起", "Daraltıldı"),
+    ("{} 行", "{} satır"),
+    ("本节已收起 {} 项 · 点击展开", "{} öğe daraltıldı · Genişletmek için tıklayın"),
+    ("展开本页内容 (C)", "Slayt içeriğini genişlet (C)"),
+    ("收起本页内容 (C)", "Slayt içeriğini daralt (C)"),
 ];

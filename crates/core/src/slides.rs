@@ -3,12 +3,27 @@
 //! (never by regular `BlockKind::Divider` / `---` horizontal rules).
 
 use crate::model::{Block, BlockId, BlockKind, Document, RichText};
+use std::collections::HashSet;
+
+/// The heading displayed in the top-left corner of a slide.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlideHeader {
+    /// `Some(id)` when promoted from a leading H1 block on this slide (so the slide
+    /// body avoids duplicating it and folding it hides its section); `None` when
+    /// synced from a mid-slide H1, inherited from an earlier slide's H1, or falling
+    /// back to the document title.
+    pub block_id: Option<BlockId>,
+    pub text: RichText,
+    /// `true` when falling back to `Document::title` because no H1 has appeared yet.
+    pub is_doc_title: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slide {
     pub index: usize,
     pub blocks: Vec<Block>,
     pub show_title: bool,
+    pub header_h1: Option<SlideHeader>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,21 +33,51 @@ pub struct SlideDeck {
     pub slides: Vec<Slide>,
 }
 
+fn is_blank_placeholder(b: &Block) -> bool {
+    matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty()
+}
+
+fn is_non_empty_h1(b: &Block) -> bool {
+    matches!(b.kind, BlockKind::Heading { level: 1, .. }) && !b.text.text.trim().is_empty()
+}
+
+fn build_slide(idx: usize, blocks: Vec<Block>, doc_title: &RichText, running_h1: &mut Option<RichText>) -> Slide {
+    let first_non_blank = blocks.iter().find(|b| !is_blank_placeholder(b));
+    let header_h1 = if let Some(b) = first_non_blank.filter(|b| is_non_empty_h1(b)) {
+        Some(SlideHeader { block_id: Some(b.id), text: b.text.clone(), is_doc_title: false })
+    } else if let Some(b) = blocks.iter().find(|b| is_non_empty_h1(b)) {
+        Some(SlideHeader { block_id: None, text: b.text.clone(), is_doc_title: false })
+    } else if let Some(text) = running_h1.clone() {
+        Some(SlideHeader { block_id: None, text, is_doc_title: false })
+    } else if !doc_title.text.trim().is_empty() {
+        Some(SlideHeader { block_id: None, text: doc_title.clone(), is_doc_title: true })
+    } else {
+        None
+    };
+    for b in &blocks {
+        if is_non_empty_h1(b) {
+            *running_h1 = Some(b.text.clone());
+        }
+    }
+    Slide { index: idx, blocks, show_title: idx == 0, header_h1 }
+}
+
 impl SlideDeck {
     /// Group the document's top-level blocks into slides separated by `BlockKind::SlideBreak`.
     pub fn from_document(doc: &Document) -> Self {
         let mut slides = vec![];
         let mut cur = vec![];
+        let mut running_h1 = None;
         for b in &doc.blocks {
             if matches!(b.kind, BlockKind::SlideBreak) {
                 let idx = slides.len();
-                slides.push(Slide { index: idx, blocks: std::mem::take(&mut cur), show_title: idx == 0 });
+                slides.push(build_slide(idx, std::mem::take(&mut cur), &doc.title, &mut running_h1));
             } else {
                 cur.push(b.clone());
             }
         }
         let idx = slides.len();
-        slides.push(Slide { index: idx, blocks: cur, show_title: idx == 0 });
+        slides.push(build_slide(idx, cur, &doc.title, &mut running_h1));
         SlideDeck {
             title: doc.title.clone(),
             icon: doc.icon.clone(),
@@ -42,6 +87,150 @@ impl SlideDeck {
 
     pub fn len(&self) -> usize { self.slides.len() }
     pub fn is_empty(&self) -> bool { self.slides.is_empty() }
+}
+
+/// Collect block IDs that are already folded in the source document so presentation
+/// mode starts from the same fold state without mutating the document.
+pub fn collect_initial_folded(blocks: &[Block]) -> HashSet<BlockId> {
+    let mut out = HashSet::new();
+    fn walk(blocks: &[Block], out: &mut HashSet<BlockId>) {
+        for b in blocks {
+            if b.folded {
+                out.insert(b.id);
+            }
+            walk(&b.children, out);
+        }
+    }
+    walk(blocks, &mut out);
+    out
+}
+
+/// Visible indices in a sibling slice under presentation-mode heading folding:
+/// a folded heading hides following siblings until the next heading of the same
+/// or higher level.
+pub fn visible_sibling_indices(siblings: &[Block], folded: &HashSet<BlockId>) -> Vec<usize> {
+    let mut out = Vec::with_capacity(siblings.len());
+    let mut hide_below: Option<u8> = None;
+    for (i, b) in siblings.iter().enumerate() {
+        if let Some(level) = hide_below {
+            match b.kind {
+                BlockKind::Heading { level: l, .. } if l <= level => hide_below = None,
+                _ => continue,
+            }
+        }
+        out.push(i);
+        if let BlockKind::Heading { level, .. } = b.kind
+            && folded.contains(&b.id)
+        {
+            hide_below = Some(level);
+        }
+    }
+    out
+}
+
+/// How many non-blank direct children / following section blocks would be hidden when `siblings[index]` is folded.
+pub fn foldable_hidden_count(siblings: &[Block], index: usize) -> usize {
+    let Some(b) = siblings.get(index) else { return 0 };
+    match &b.kind {
+        BlockKind::Heading { level, .. } => {
+            let following = siblings[index + 1..]
+                .iter()
+                .take_while(|s| !matches!(s.kind, BlockKind::Heading { level: l, .. } if l <= *level))
+                .filter(|s| !is_blank_placeholder(s))
+                .count();
+            let kids = b.children.iter().filter(|c| !is_blank_placeholder(c)).count();
+            kids + following
+        }
+        BlockKind::Text | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }
+        | BlockKind::Callout { .. } | BlockKind::Quote => {
+            b.children.iter().filter(|c| !is_blank_placeholder(c)).count()
+        }
+        _ => 0,
+    }
+}
+
+/// Whether `siblings[index]` supports collapsing/expanding in presentation mode.
+pub fn block_can_fold(siblings: &[Block], index: usize) -> bool {
+    let Some(b) = siblings.get(index) else { return false };
+    match &b.kind {
+        BlockKind::Code { .. } | BlockKind::HtmlEmbed(_) => true,
+        _ => foldable_hidden_count(siblings, index) > 0,
+    }
+}
+
+/// Return `(header_h1_fold_id, body_fold_ids)` for all foldable blocks on `slide`.
+pub fn slide_foldable_ids(slide: &Slide) -> (Option<BlockId>, Vec<BlockId>) {
+    let header_id = slide.header_h1.as_ref().and_then(|h| h.block_id);
+    let mut header_foldable = None;
+    let mut body = Vec::new();
+    fn walk(list: &[Block], header_id: Option<BlockId>, header_foldable: &mut Option<BlockId>, body: &mut Vec<BlockId>) {
+        for i in 0..list.len() {
+            let b = &list[i];
+            if block_can_fold(list, i) {
+                if Some(b.id) == header_id {
+                    *header_foldable = Some(b.id);
+                } else {
+                    body.push(b.id);
+                }
+            }
+            if matches!(b.kind, BlockKind::Grid) {
+                for col in &b.children {
+                    walk(&col.children, header_id, header_foldable, body);
+                }
+            } else {
+                walk(&b.children, header_id, header_foldable, body);
+            }
+        }
+    }
+    walk(&slide.blocks, header_id, &mut header_foldable, &mut body);
+    (header_foldable, body)
+}
+
+/// Whether the interactive body of an `HtmlEmbed` block `target` is currently visible
+/// (neither hidden by an ancestor/heading fold nor collapsed itself).
+pub fn is_html_body_visible_in_slide(slide: &Slide, target: BlockId, folded: &HashSet<BlockId>) -> bool {
+    fn walk(list: &[Block], target: BlockId, folded: &HashSet<BlockId>) -> bool {
+        for idx in visible_sibling_indices(list, folded) {
+            let b = &list[idx];
+            if b.id == target {
+                return !folded.contains(&b.id);
+            }
+            if matches!(b.kind, BlockKind::Grid) {
+                for col in &b.children {
+                    if walk(&col.children, target, folded) {
+                        return true;
+                    }
+                }
+            } else if !folded.contains(&b.id) && walk(&b.children, target, folded) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(&slide.blocks, target, folded)
+}
+
+/// Count visible and expanded `HtmlEmbed` blocks on `slide` for dynamic slide height sizing.
+pub fn count_visible_unfolded_html(slide: &Slide, folded: &HashSet<BlockId>) -> usize {
+    fn walk(list: &[Block], folded: &HashSet<BlockId>) -> usize {
+        let mut count = 0;
+        for idx in visible_sibling_indices(list, folded) {
+            let b = &list[idx];
+            if matches!(b.kind, BlockKind::HtmlEmbed(_)) {
+                if !folded.contains(&b.id) {
+                    count += 1;
+                }
+            } else if matches!(b.kind, BlockKind::Grid) {
+                for col in &b.children {
+                    count += walk(&col.children, folded);
+                }
+            } else if !folded.contains(&b.id) {
+                count += walk(&b.children, folded);
+            }
+        }
+        count
+    }
+    walk(&slide.blocks, folded)
 }
 
 /// A note or action item captured on a specific slide during presentation mode.
@@ -294,5 +483,124 @@ mod tests {
         assert!(md.contains("- Clarify baseline"));
         assert!(md.contains("- [ ] Check learning rate"));
         assert!(md.contains("  Try 1e-4"));
+    }
+
+    #[test]
+    fn promotes_leading_h1_and_inherits_across_slides() {
+        let mut doc = Document::default();
+        let blank = Block::text("   ");
+        let h1_a = Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Chapter 1"));
+        let h1_a_id = h1_a.id;
+        let p1 = Block::text("Intro");
+        let brk1 = Block::new(BlockKind::SlideBreak, RichText::default());
+        let h2 = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("Details"));
+        let brk2 = Block::new(BlockKind::SlideBreak, RichText::default());
+        let h1_b = Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Chapter 2"));
+        let h1_b_id = h1_b.id;
+        let p2 = Block::text("Results");
+        doc.blocks = vec![blank, h1_a, p1, brk1, h2, brk2, h1_b, p2];
+
+        let deck = SlideDeck::from_document(&doc);
+        assert_eq!(deck.len(), 3);
+        let s0 = deck.slides[0].header_h1.as_ref().expect("slide 0 header");
+        assert_eq!(s0.block_id, Some(h1_a_id));
+        assert_eq!(s0.text.text, "Chapter 1");
+
+        let s1 = deck.slides[1].header_h1.as_ref().expect("slide 1 inherited header");
+        assert_eq!(s1.block_id, None);
+        assert_eq!(s1.text.text, "Chapter 1");
+
+        let s2 = deck.slides[2].header_h1.as_ref().expect("slide 2 header");
+        assert_eq!(s2.block_id, Some(h1_b_id));
+        assert_eq!(s2.text.text, "Chapter 2");
+        assert!(!s2.is_doc_title);
+
+        // Mid-slide H1 syncs to top-left without hiding it in body; doc title acts as fallback before any H1
+        let mut doc2 = Document::default();
+        doc2.title = RichText::plain("Weekly Deck");
+        doc2.blocks = vec![
+            Block::text("Overview"),
+            Block::new(BlockKind::SlideBreak, RichText::default()),
+            Block::text("Lead-in"),
+            Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Mid H1")),
+            Block::new(BlockKind::SlideBreak, RichText::default()),
+            Block::text("After"),
+        ];
+        let deck2 = SlideDeck::from_document(&doc2);
+        let d0 = deck2.slides[0].header_h1.as_ref().expect("doc title fallback");
+        assert_eq!(d0.block_id, None);
+        assert_eq!(d0.text.text, "Weekly Deck");
+        assert!(d0.is_doc_title);
+
+        let d1 = deck2.slides[1].header_h1.as_ref().expect("mid-slide H1 synced");
+        assert_eq!(d1.block_id, None);
+        assert_eq!(d1.text.text, "Mid H1");
+        assert!(!d1.is_doc_title);
+
+        let d2 = deck2.slides[2].header_h1.as_ref().expect("inherits mid-slide H1");
+        assert_eq!(d2.block_id, None);
+        assert_eq!(d2.text.text, "Mid H1");
+        assert!(!d2.is_doc_title);
+    }
+
+    #[test]
+    fn fold_visibility_and_html_tracking() {
+        let mut doc = Document::default();
+        let h1 = Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Top"));
+        let h1_id = h1.id;
+        let mut h2 = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("Sub"));
+        h2.folded = true;
+        let h2_id = h2.id;
+        let html = Block::new(
+            BlockKind::HtmlEmbed(crate::model::HtmlEmbed {
+                src: ".assets/files/u1/a.html".into(),
+                name: "a.html".into(),
+                selector: None,
+                label: None,
+                width: None,
+                height: None,
+            }),
+            RichText::default(),
+        );
+        let html_id = html.id;
+        let h2_next = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("Next"));
+        let mut bullet = Block::new(BlockKind::Bullet, RichText::plain("Item"));
+        bullet.children.push(Block::text("Nested"));
+        let bullet_id = bullet.id;
+        doc.blocks = vec![h1, h2, html, h2_next, bullet];
+
+        let deck = SlideDeck::from_document(&doc);
+        let slide = &deck.slides[0];
+        let mut folded = collect_initial_folded(&doc.blocks);
+        assert!(folded.contains(&h2_id));
+        // h2 is folded so html is hidden, h2_next and bullet remain visible
+        assert_eq!(visible_sibling_indices(&slide.blocks, &folded), vec![0, 1, 3, 4]);
+        assert!(!is_html_body_visible_in_slide(slide, html_id, &folded));
+        assert_eq!(count_visible_unfolded_html(slide, &folded), 0);
+
+        // Unfold h2 -> html becomes visible; collapse html itself -> body hidden again
+        folded.remove(&h2_id);
+        assert!(is_html_body_visible_in_slide(slide, html_id, &folded));
+        assert_eq!(count_visible_unfolded_html(slide, &folded), 1);
+
+        folded.insert(html_id);
+        assert!(!is_html_body_visible_in_slide(slide, html_id, &folded));
+        assert_eq!(count_visible_unfolded_html(slide, &folded), 0);
+
+        let (hdr_id, body_ids) = slide_foldable_ids(slide);
+        assert_eq!(hdr_id, Some(h1_id));
+        assert!(body_ids.contains(&h2_id));
+        assert!(body_ids.contains(&html_id));
+        assert!(body_ids.contains(&bullet_id));
+
+        // Trailing blank placeholder alone should not make a title-only slide foldable
+        let mut cover_doc = Document::default();
+        cover_doc.blocks = vec![
+            Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Cover")),
+            Block::text("   "),
+        ];
+        let cover_deck = SlideDeck::from_document(&cover_doc);
+        assert_eq!(foldable_hidden_count(&cover_deck.slides[0].blocks, 0), 0);
+        assert_eq!(slide_foldable_ids(&cover_deck.slides[0]), (None, vec![]));
     }
 }

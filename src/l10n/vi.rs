@@ -1706,4 +1706,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("没有匹配的文档", "Không có tài liệu phù hợp"),
     ("显示更多文档", "Hiện thêm tài liệu"),
     ("没有匹配的便签", "Không có ghi chú dán phù hợp"),
+    ("展开内容", "Mở rộng"),
+    ("收起内容", "Thu gọn"),
+    ("已收起 {} 项", "Đã ẩn {}"),
+    ("已收起", "Đã thu gọn"),
+    ("{} 行", "{} dòng"),
+    ("本节已收起 {} 项 · 点击展开", "Đã thu gọn {} mục · Nhấn để mở rộng"),
+    ("展开本页内容 (C)", "Mở rộng nội dung trang chiếu (C)"),
+    ("收起本页内容 (C)", "Thu gọn nội dung trang chiếu (C)"),
 ];
