@@ -18,7 +18,7 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 const NOTES: &[(&str, &[(&str, &str)])] = &[
     ("0.2.13", &[
         ("Markdown 笔记新增双图并排与分栏持久化：支持拖图并排、/分栏 与 HTML 选区并排双列，以 <!-- paw:columns --> 注释标记保存并在外部 Markdown 编辑器中优雅退化为竖排", "Added persistent side-by-side images and columns in Markdown notes via drag-beside, /columns, and 2-column HTML region picking, serialized with <!-- paw:columns --> comments that degrade cleanly in external Markdown editors."),
-        ("支持引用源目录本地 HTML 文件：/html 弹窗可切换「创建库内副本 / 引用源目录文件」，外链 HTML 保持严格无脚本隔离沙箱，卡片提供「引用」标记及刷新原文件、打开原文件、定位文件夹与一键转为库内副本", "Added linked source-directory HTML embeds via /html (Copy into Library vs Link Original File), keeping the strict no-script sandbox with a Linked badge and Reload, Open Original, Reveal in Folder, and Copy into Library card actions."),
+        ("支持引用源目录本地 HTML 文件：/html 弹窗可切换「创建库内副本 / 引用源目录文件」，外链 HTML 保持严格无脚本隔离沙箱，卡片提供「引用」标记及刷新原文件、打开原文件、定位文件夹与一键转为库内副本；图片与 HTML 块支持右键直接打开源文件、定位目录与复制路径", "Added linked source-directory HTML embeds via /html (Copy into Library vs Link Original File) with the strict no-script sandbox, Linked badge, and card actions (Reload, Open Original, Reveal in Folder, Copy into Library); right-clicking any image or HTML block now opens the source file, reveals its folder, or copies its path."),
         ("Ctrl+C / Ctrl+V 粘贴本地图片或 HTML 文件（含资源管理器复制与复制路径文本）时自动弹窗询问「创建副本」或「引用原文件」；剪贴板截图继续直接存入库内，不打断原有流程", "Pasting local image or HTML files via Ctrl+C / Ctrl+V (from Explorer/Finder or copied path text) now prompts whether to Create Copy or Link Original, while clipboard screenshots continue saving directly into .assets/."),
     ]),
     ("0.2.12", &[
