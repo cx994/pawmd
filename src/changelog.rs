@@ -16,6 +16,11 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.13", &[
+        ("Markdown 笔记新增双图并排与分栏持久化：支持拖图并排、/分栏 与 HTML 选区并排双列，以 <!-- paw:columns --> 注释标记保存并在外部 Markdown 编辑器中优雅退化为竖排", "Added persistent side-by-side images and columns in Markdown notes via drag-beside, /columns, and 2-column HTML region picking, serialized with <!-- paw:columns --> comments that degrade cleanly in external Markdown editors."),
+        ("支持引用源目录本地 HTML 文件：/html 弹窗可切换「创建库内副本 / 引用源目录文件」，外链 HTML 保持严格无脚本隔离沙箱，卡片提供「引用」标记及刷新原文件、打开原文件、定位文件夹与一键转为库内副本", "Added linked source-directory HTML embeds via /html (Copy into Library vs Link Original File), keeping the strict no-script sandbox with a Linked badge and Reload, Open Original, Reveal in Folder, and Copy into Library card actions."),
+        ("Ctrl+C / Ctrl+V 粘贴本地图片或 HTML 文件（含资源管理器复制与复制路径文本）时自动弹窗询问「创建副本」或「引用原文件」；剪贴板截图继续直接存入库内，不打断原有流程", "Pasting local image or HTML files via Ctrl+C / Ctrl+V (from Explorer/Finder or copied path text) now prompts whether to Create Copy or Link Original, while clipboard screenshots continue saving directly into .assets/."),
+    ]),
     ("0.2.12", &[
         ("新增引用本地图片（/引用图片 或右键「插入 → 引用图片」）：以 file:// 原地引用磁盘原图而不复制到库内，支持批量多选；选中图片工具栏支持一键打开原图、定位原图目录、刷新更新后的原图预览，以及一键转为库内副本", "Added linked local images (/ref-image or right-click Insert → Linked image) referencing original files on disk via file:// without duplicating them into .assets/; the image toolbar now offers Open Original, Reveal in Folder, Reload Original, and Copy into Library."),
         ("HTML 嵌入升级多区域展示与自由缩放画框：卡片新增「+ 添加区域」，选区弹窗支持「+ 加入列表」一次挑选同一 HTML 中的多个区域（支持纵向逐块或并排双列）；拖曳卡片右边缘、底边或右下角可自由调整宽/高（双击重置）", "Upgraded HTML embeds with multi-region batch picking (+ Region on cards, + Add to List queue with Stack or 2-Column layout) and free width/height/corner resizing with double-click reset."),
