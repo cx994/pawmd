@@ -16,6 +16,10 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.16", &[
+        ("演示模式新增左上角固定 1 级标题栏：页首 1 级标题自动提升至舞台左上角避免正文重复，正文中间 1 级标题与跨页章节同步显示，无 1 级标题时自动以文档标题兜底", "Pinned the active level-1 heading in the top-left corner during fullscreen presentation: promotes leading H1s without duplicating them, syncs mid-slide and inherited section H1s across slides, and falls back to the document title before any H1."),
+        ("演示模式支持收起与展开内容：初始沿用原文档折叠状态且不改动源文件，支持标题、嵌套列表/待办/段落、代码块、高亮块、引用与 HTML 嵌入卡片单块收起展开，并新增底部「收起内容 / 展开内容」按钮与快捷键 C", "Added collapsible content in presentation mode: initializes from the document's fold state without mutating it, supports collapsing headings, nested lists/todos/paragraphs, code blocks, callouts, quotes, and HTML embeds individually, plus a Collapse/Expand button and shortcut C."),
+    ]),
     ("0.2.15", &[
         ("优化 HTML 交互模式书签侧栏：进入交互默认收起侧栏直接满宽展示整页，侧栏开关移至卡片标题栏最左侧并在侧栏顶部新增收起按钮；修复演示模式点击侧栏按钮误退出交互的问题，并精简书签列表行样式与目录标签", "Polished the interactive HTML Bookmarks sidebar: starts collapsed by default for full-width viewing, moves the sidebar toggle to the top-left with an in-sidebar collapse button, fixes presentation-mode clicks closing interactive view, and streamlines bookmark rows and outline labels."),
     ]),
