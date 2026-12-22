@@ -16,6 +16,9 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.15", &[
+        ("优化 HTML 交互模式书签侧栏：进入交互默认收起侧栏直接满宽展示整页，侧栏开关移至卡片标题栏最左侧并在侧栏顶部新增收起按钮；修复演示模式点击侧栏按钮误退出交互的问题，并精简书签列表行样式与目录标签", "Polished the interactive HTML Bookmarks sidebar: starts collapsed by default for full-width viewing, moves the sidebar toggle to the top-left with an in-sidebar collapse button, fixes presentation-mode clicks closing interactive view, and streamlines bookmark rows and outline labels."),
+    ]),
     ("0.2.14", &[
         ("演示模式新增荧光笔、标注笔与橡皮擦（快捷键 V/H/P/E）：支持 5 色独立记忆、3 档粗细、按页撤销与清空，笔迹锚定幻灯片内容坐标并随页面滚动保持对齐", "Added Highlighter, Pen, and Eraser tools in presentation mode (shortcuts V/H/P/E) with 5 remembered colors, 3 widths, per-slide undo/clear, and slide-anchored coordinates that stay aligned while scrolling."),
         ("演示模式新增右侧可折叠「演示笔记」抽屉（快捷键 N）：按页快速记录要点与待办（Enter 添加、Shift+Enter 换行），支持一键复制 Markdown 或按页分组写回原文档末尾（支持单步撤销），退出前自动提醒未保存笔记", "Added a collapsible Slide Notes drawer in presentation mode (shortcut N) to jot down per-slide bullets and todos, copy as Markdown, or append grouped by slide into the source document (with single-step undo and unsaved-note exit guard)."),
