@@ -16,6 +16,11 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.14", &[
+        ("演示模式新增荧光笔、标注笔与橡皮擦（快捷键 V/H/P/E）：支持 5 色独立记忆、3 档粗细、按页撤销与清空，笔迹锚定幻灯片内容坐标并随页面滚动保持对齐", "Added Highlighter, Pen, and Eraser tools in presentation mode (shortcuts V/H/P/E) with 5 remembered colors, 3 widths, per-slide undo/clear, and slide-anchored coordinates that stay aligned while scrolling."),
+        ("演示模式新增右侧可折叠「演示笔记」抽屉（快捷键 N）：按页快速记录要点与待办（Enter 添加、Shift+Enter 换行），支持一键复制 Markdown 或按页分组写回原文档末尾（支持单步撤销），退出前自动提醒未保存笔记", "Added a collapsible Slide Notes drawer in presentation mode (shortcut N) to jot down per-slide bullets and todos, copy as Markdown, or append grouped by slide into the source document (with single-step undo and unsaved-note exit guard)."),
+        ("重构 HTML 嵌入选区与交互模式逻辑：静态预览继续定格所选区域，进入交互模式后完整保留整页 HTML 信息并自动滚动定位到选区；新增可折叠两段式「书签」侧栏（聚合本笔记同文件所有已选区域 + 自动提取结构目录），支持无脚本锚点跳转与一键设回静态封面", "Refined HTML embed region semantics: static previews stay pinned to the selected region while interactive mode now keeps the full HTML page intact and scrolls directly to the bookmark, adding a collapsible two-section Bookmarks sidebar (pinned note regions + auto-extracted outline) with zero-JS fragment jumps and one-click Pin as Cover."),
+    ]),
     ("0.2.13", &[
         ("Markdown 笔记新增双图并排与分栏持久化：支持拖图并排、/分栏 与 HTML 选区并排双列，以 <!-- paw:columns --> 注释标记保存并在外部 Markdown 编辑器中优雅退化为竖排", "Added persistent side-by-side images and columns in Markdown notes via drag-beside, /columns, and 2-column HTML region picking, serialized with <!-- paw:columns --> comments that degrade cleanly in external Markdown editors."),
         ("支持引用源目录本地 HTML 文件：/html 弹窗可切换「创建库内副本 / 引用源目录文件」，外链 HTML 保持严格无脚本隔离沙箱，卡片提供「引用」标记及刷新原文件、打开原文件、定位文件夹与一键转为库内副本；图片与 HTML 块支持右键直接打开源文件、定位目录与复制路径", "Added linked source-directory HTML embeds via /html (Copy into Library vs Link Original File) with the strict no-script sandbox, Linked badge, and card actions (Reload, Open Original, Reveal in Folder, Copy into Library); right-clicking any image or HTML block now opens the source file, reveals its folder, or copies its path."),
