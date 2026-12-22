@@ -427,6 +427,7 @@ impl R<'_> {
         };
         let show_sel_badge = sel_badge_text != header_title;
 
+        let sidebar_open = ed.html_embed.active.as_ref().is_some_and(|a| a.block_id == id && a.sidebar_open);
         let header = div()
             .w_full()
             .px(px(10.))
@@ -445,6 +446,25 @@ impl R<'_> {
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .when(!self.ghost && is_active, |d| {
+                        d.child(
+                            Button::ghost(("html-bm-toggle", id.0))
+                                .sized(ButtonSize::Xs)
+                                .icon("sidebar")
+                                .selected(sidebar_open)
+                                .tip_above(
+                                    if sidebar_open {
+                                        crate::settings::tr("收起书签栏", "Hide bookmarks")
+                                    } else {
+                                        crate::settings::tr("展开书签栏", "Show bookmarks")
+                                    },
+                                    None,
+                                )
+                                .on_click(cx.listener(|e, _, window, cx| {
+                                    e.toggle_html_bookmark_sidebar(window, cx);
+                                })),
+                        )
+                    })
                     .child(icon("braces", 14., Theme::primary()))
                     .child(
                         div()
@@ -472,7 +492,6 @@ impl R<'_> {
             )
             .when(!self.ghost, |d| {
                 let can_interact = path.is_some() && cached.is_some() && runtime.available();
-                let sidebar_open = ed.html_embed.active.as_ref().is_some_and(|a| a.block_id == id && a.sidebar_open);
                 let path_for_script = path.clone();
                 let sha_for_script = sha256.clone();
                 let name_for_script = h.name.clone();
@@ -569,15 +588,6 @@ impl R<'_> {
                         .when(can_interact, |row| {
                             if is_active {
                                 row.child(
-                                    Button::ghost(("html-bm-toggle", id.0))
-                                        .sized(ButtonSize::Xs)
-                                        .selected(sidebar_open)
-                                        .label(crate::settings::tr("书签", "Bookmarks"))
-                                        .on_click(cx.listener(|e, _, window, cx| {
-                                            e.toggle_html_bookmark_sidebar(window, cx);
-                                        })),
-                                )
-                                .child(
                                     Button::primary(("html-leave", id.0))
                                         .sized(ButtonSize::Xs)
                                         .label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)"))
@@ -844,15 +854,16 @@ impl R<'_> {
         });
 
         let bookmark_sidebar = if is_active
-            && frame_w >= 380.
             && let Some(active) = ed.html_embed.active.as_ref().filter(|a| a.block_id == id && a.sidebar_open)
         {
+            let sw = if frame_w < 460. { 156. } else { 196. };
             Some(html_webview::render_bookmark_sidebar(
                 "html-bm-sidebar",
                 id,
-                212.,
+                sw,
                 &active.bookmarks,
                 active.active_bookmark.as_deref(),
+                |e: &mut Editor, window, cx| e.toggle_html_bookmark_sidebar(window, cx),
                 |e: &mut Editor, sel, window, cx| e.jump_html_bookmark(sel, window, cx),
                 move |e: &mut Editor, sel, lbl, window, cx| e.pin_html_bookmark_as_cover(id, sel, lbl, window, cx),
                 cx,
@@ -1194,7 +1205,7 @@ impl Editor {
             &raw_html,
         );
         let bookmark_selectors: Vec<String> = bookmarks.iter().filter_map(|b| b.selector.clone()).collect();
-        let sidebar_open = bookmarks.len() > 1;
+        let sidebar_open = false;
         let allow_scripts = html_webview::is_script_trusted(&path, &info.sha256);
         let parent_hwnd = crate::printing::parent_of(window);
         let epoch = self.html_embed.epoch;

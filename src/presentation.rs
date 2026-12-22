@@ -556,7 +556,7 @@ impl PresentationView {
             &raw_html,
         );
         let bookmark_selectors: Vec<String> = bookmarks.iter().filter_map(|b| b.selector.clone()).collect();
-        let sidebar_open = bookmarks.len() > 1;
+        let sidebar_open = false;
         let allow_scripts = html_webview::is_script_trusted(&path, &info.sha256);
         let parent_hwnd = crate::printing::parent_of(window);
         let epoch = self.epoch;
@@ -970,6 +970,25 @@ impl PresentationView {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
+                    .when(is_active, |d| {
+                        d.child(
+                            Button::ghost(("pres-html-bm", id.0))
+                                .sized(ButtonSize::Xs)
+                                .icon("sidebar")
+                                .selected(sidebar_open)
+                                .tip_above(
+                                    if sidebar_open {
+                                        crate::settings::tr("收起书签栏", "Hide bookmarks")
+                                    } else {
+                                        crate::settings::tr("展开书签栏", "Show bookmarks")
+                                    },
+                                    None,
+                                )
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.toggle_html_sidebar(window, cx);
+                                })),
+                        )
+                    })
                     .child(icon("braces", 14., Theme::primary()))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(header_title))
                     .when_some(sel_badge, |d, s| d.child(Badge::outline(s)))
@@ -1010,16 +1029,7 @@ impl PresentationView {
                     })
                     .when(can_interact, |r| {
                         if is_active {
-                            r.child(
-                                Button::ghost(("pres-html-bm", id.0))
-                                    .sized(ButtonSize::Xs)
-                                    .selected(sidebar_open)
-                                    .label(crate::settings::tr("书签", "Bookmarks"))
-                                    .on_click(cx.listener(|v, _, window, cx| {
-                                        v.toggle_html_sidebar(window, cx);
-                                    })),
-                            )
-                            .child(Button::primary(("pres-html-done", id.0)).sized(ButtonSize::Xs).label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)")).on_click(cx.listener(|v, _, window, cx| {
+                            r.child(Button::primary(("pres-html-done", id.0)).sized(ButtonSize::Xs).label(crate::settings::tr("退出交互 (Esc)", "Done (Esc)")).on_click(cx.listener(|v, _, window, cx| {
                                 v.close_webviews(window, cx);
                             })))
                         } else {
@@ -1072,15 +1082,16 @@ impl PresentationView {
         };
 
         let bookmark_sidebar = if is_active
-            && frame_w >= 420.
             && let Some(active) = self.active_html.as_ref().filter(|a| a.block_id == id && a.sidebar_open)
         {
+            let sw = if frame_w < 480. { 164. } else { 210. };
             Some(html_webview::render_bookmark_sidebar(
                 "pres-bm-sidebar",
                 id,
-                228.,
+                sw,
                 &active.bookmarks,
                 active.active_bookmark.as_deref(),
+                |v: &mut PresentationView, window, cx| v.toggle_html_sidebar(window, cx),
                 |v: &mut PresentationView, sel, window, cx| v.jump_html_bookmark(sel, window, cx),
                 move |v: &mut PresentationView, sel, lbl, window, cx| v.pin_html_bookmark_as_cover(id, sel, lbl, window, cx),
                 cx,
@@ -1098,6 +1109,7 @@ impl PresentationView {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(bar)
             .child(
                 div()

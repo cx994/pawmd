@@ -469,9 +469,16 @@ pub fn collect_html_bookmarks(
         if sel.is_empty() || !seen.insert(sel.to_string()) {
             continue;
         }
+        let clean_label = cand
+            .label
+            .strip_prefix('<')
+            .and_then(|rest| rest.split_once("> "))
+            .map(|(_, txt)| txt.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cand.label);
         items.push(HtmlBookmarkItem {
             selector: Some(sel.to_string()),
-            label: cand.label,
+            label: clean_label,
             pinned: false,
             is_current_cover: false,
         });
@@ -479,7 +486,7 @@ pub fn collect_html_bookmarks(
     items
 }
 
-/// Shared two-section bookmark sidebar for interactive full-page HTML mode
+/// Shared collapsible two-section bookmark sidebar for interactive full-page HTML mode
 /// (used by both Editor and PresentationView).
 #[allow(clippy::too_many_arguments)]
 pub fn render_bookmark_sidebar<V: 'static>(
@@ -488,28 +495,28 @@ pub fn render_bookmark_sidebar<V: 'static>(
     width: f32,
     bookmarks: &[HtmlBookmarkItem],
     active_bookmark: Option<&str>,
+    on_close: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_jump: impl Fn(&mut V, Option<String>, &mut Window, &mut Context<V>) + Clone + 'static,
     on_pin: impl Fn(&mut V, Option<String>, Option<String>, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    use crate::design::{Badge, Button, ButtonSize, color};
+    use crate::design::{Button, ButtonSize, color};
     use crate::editor_theme::Theme;
+    use crate::editor_ui::{TipExt, icon};
 
     let pinned_items: Vec<(usize, &HtmlBookmarkItem)> = bookmarks.iter().enumerate().filter(|(_, it)| it.pinned).collect();
     let outline_items: Vec<(usize, &HtmlBookmarkItem)> = bookmarks.iter().enumerate().filter(|(_, it)| !it.pinned).collect();
-    let mut list = div()
+    let mut scroll = div()
         .id((id_prefix, block_id.0))
-        .w(px(width))
-        .flex_none()
-        .h_full()
-        .border_r_1()
-        .border_color(color::border())
-        .bg(color::muted())
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .overflow_y_scroll()
-        .p(px(8.))
+        .px(px(6.))
+        .py(px(6.))
         .flex()
         .flex_col()
-        .gap(px(4.));
+        .gap(px(2.));
 
     let add_row = |list: Stateful<Div>, idx: usize, item: &HtmlBookmarkItem, subtle: bool, cx: &mut Context<V>| {
         let is_cur = active_bookmark == item.selector.as_deref();
@@ -531,16 +538,16 @@ pub fn render_bookmark_sidebar<V: 'static>(
             div()
                 .id((if subtle { "bm-out" } else { "bm-pin" }, row_key))
                 .w_full()
-                .px(px(7.))
-                .py(px(if subtle { 4. } else { 5. }))
+                .h(px(28.))
+                .px(px(8.))
                 .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(4.))
+                .gap(px(6.))
                 .cursor_pointer()
-                .when(is_cur, |d| d.bg(Theme::bg_body()).border_1().border_color(Theme::primary()))
-                .when(!is_cur, |d| d.hover(|s| s.bg(Theme::bg_body())))
+                .when(is_cur, |d| d.bg(color::muted()))
+                .when(!is_cur, |d| d.hover(|s| s.bg(color::muted())))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, window, cx| {
                     cx.stop_propagation();
                     jump_cb(v, sel_click.clone(), window, cx);
@@ -552,60 +559,118 @@ pub fn render_bookmark_sidebar<V: 'static>(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(if subtle { 11.5 } else { 12. }))
+                        .text_size(px(12.))
+                        .font_weight(if is_cur { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                         .text_color(text_col)
                         .child(item.label.clone()),
                 )
-                .child(if is_cover {
-                    Badge::primary(crate::settings::tr("封面", "Cover")).into_any_element()
-                } else {
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::ghost((if subtle { "bm-set-o" } else { "bm-set-p" }, row_key))
-                                .sized(ButtonSize::Xs)
-                                .label(crate::settings::tr("设封面", "Pin"))
-                                .on_click(cx.listener(move |v, _, window, cx| {
-                                    pin_cb(v, sel_pin.clone(), lbl_pin.clone(), window, cx);
-                                })),
-                        )
-                        .into_any_element()
+                .when(is_cover, |d| {
+                    d.child(
+                        div()
+                            .id(("bm-cover-mark", row_key))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .tip_above(crate::settings::tr("当前静态封面", "Current static cover"), None)
+                            .child(icon("pin-filled", 12., Theme::primary())),
+                    )
+                })
+                .when(!is_cover && is_cur, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::ghost((if subtle { "bm-set-o" } else { "bm-set-p" }, row_key))
+                                    .sized(ButtonSize::Xs)
+                                    .icon("pin")
+                                    .tip_above(crate::settings::tr("设为静态封面", "Pin as static cover"), None)
+                                    .on_click(cx.listener(move |v, _, window, cx| {
+                                        pin_cb(v, sel_pin.clone(), lbl_pin.clone(), window, cx);
+                                    })),
+                            ),
+                    )
                 }),
         )
     };
 
-    list = list.child(
+    scroll = scroll.child(
         div()
-            .px(px(6.))
-            .py(px(2.))
-            .text_size(px(11.))
+            .px(px(8.))
+            .pt(px(2.))
+            .pb(px(3.))
+            .text_size(px(10.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color::muted_foreground())
-            .child(crate::settings::tr("已固定选区", "Pinned Bookmarks")),
+            .child(crate::settings::tr("已固定选区", "Pinned")),
     );
     for (idx, item) in pinned_items {
-        list = add_row(list, idx, item, false, cx);
+        scroll = add_row(scroll, idx, item, false, cx);
     }
 
     if !outline_items.is_empty() {
-        list = list.child(
+        scroll = scroll.child(
             div()
                 .mt(px(6.))
-                .pt(px(6.))
+                .pt(px(8.))
                 .border_t_1()
                 .border_color(color::border())
-                .px(px(6.))
-                .py(px(2.))
-                .text_size(px(11.))
+                .px(px(8.))
+                .pb(px(3.))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color::muted_foreground())
-                .child(crate::settings::tr("文档结构目录", "Document Outline")),
+                .child(crate::settings::tr("文档目录", "Outline")),
         );
         for (idx, item) in outline_items {
-            list = add_row(list, idx, item, true, cx);
+            scroll = add_row(scroll, idx, item, true, cx);
         }
     }
-    list.into_any_element()
+
+    div()
+        .w(px(width))
+        .flex_none()
+        .h_full()
+        .border_r_1()
+        .border_color(color::border())
+        .bg(Theme::bg_body())
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .h(px(32.))
+                .flex_none()
+                .px(px(10.))
+                .border_b_1()
+                .border_color(color::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::text())
+                        .child(icon("sidebar", 13., color::muted_foreground()))
+                        .child(crate::settings::tr("书签导航", "Bookmarks")),
+                )
+                .child(
+                    Button::ghost(("bm-sidebar-close", block_id.0))
+                        .sized(ButtonSize::Xs)
+                        .icon("chevron-left")
+                        .tip_above(crate::settings::tr("收起侧栏", "Collapse sidebar"), None)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            on_close(v, window, cx);
+                        })),
+                ),
+        )
+        .child(scroll)
+        .into_any_element()
 }
 
 /// Element node in the ancestor chain returned by the visual region picker.
