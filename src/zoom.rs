@@ -18,9 +18,32 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Convert a `Ctrl + wheel` scroll delta into discrete/fractional zoom steps
+/// (positive = zoom in, negative = zoom out). A standard discrete mouse notch
+/// maps to 1 crisp step regardless of OS scroll-lines multiplier; finer
+/// sub-line deltas and trackpad pixel deltas accumulate smoothly.
+pub fn wheel_zoom_steps(delta: ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(l) => {
+            if l.y == 0. {
+                0.
+            } else if l.y.abs() >= 1. {
+                l.y.signum()
+            } else {
+                l.y
+            }
+        }
+        ScrollDelta::Pixels(p) => f32::from(p.y) / 60.,
+    }
+}
+
 impl Workspace {
     /// One step up (`Some(true)`), down (`Some(false)`) or back to the theme's size (`None`).
     pub fn zoom_text(&mut self, up: Option<bool>, cx: &mut Context<Self>) {
+        if let Some(pres) = &self.presentation {
+            pres.view.update(cx, |v, cx| v.zoom_step(up, cx));
+            return;
+        }
         let body = themes::active().num("page.size");
         let pt = themes::doc_size_pt(&crate::settings::prefs().doc_size, body);
         let next = match up { Some(up) => themes::doc_zoom_step(pt, body, up), None => body };
@@ -35,5 +58,21 @@ impl Workspace {
             Some(ed) => ed.update(cx, |e, cx| e.show_zoom_badge(pct, cx)),
             None => self.show_toast(&format!("{pct}%"), cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_zoom_steps;
+    use gpui::{ScrollDelta, point, px};
+
+    #[test]
+    fn wheel_zoom_maps_discrete_notches_to_single_steps() {
+        assert_eq!(wheel_zoom_steps(ScrollDelta::Lines(point(0., 3.))), 1.);
+        assert_eq!(wheel_zoom_steps(ScrollDelta::Lines(point(0., -3.))), -1.);
+        assert_eq!(wheel_zoom_steps(ScrollDelta::Lines(point(0., 0.25))), 0.25);
+        assert_eq!(wheel_zoom_steps(ScrollDelta::Lines(point(2., 0.))), 0.);
+        assert!((wheel_zoom_steps(ScrollDelta::Pixels(point(px(0.), px(60.)))) - 1.).abs() < 1e-5);
+        assert!((wheel_zoom_steps(ScrollDelta::Pixels(point(px(0.), px(-30.)))) + 0.5).abs() < 1e-5);
     }
 }

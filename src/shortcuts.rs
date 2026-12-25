@@ -448,6 +448,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "InsertSlideBreak" => (4, "演示分页线", "Slide break"),
         "InsertHtmlEmbed" => (4, "嵌入 HTML", "Embed HTML"),
         "InsertLinkedImage" => (4, "引用图片", "Linked image"),
+        "InsertFileLink" => (4, "文件链接", "File link"),
         "InsertTable" => (4, "插入表格", "Insert table"),
         "AlignLeft" => (4, "左对齐", "Align left"),
         "AlignCenter" => (4, "居中对齐", "Align center"),

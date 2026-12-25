@@ -2601,6 +2601,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "视频或文件" => "Video or file",
         "引用图片" => "Linked image",
         "文件夹" => "Folder",
+        "文件链接" => "File link",
         "清除格式" => "Clear formatting",
         "转换为" => "Turn into",
         "向上插入" => "Insert above",

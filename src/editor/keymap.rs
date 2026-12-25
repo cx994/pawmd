@@ -74,6 +74,7 @@ actions!(
         InsertSlideBreak,
         InsertHtmlEmbed,
         InsertLinkedImage,
+        InsertFileLink,
         InsertTable,
         AlignLeft,
         AlignCenter,

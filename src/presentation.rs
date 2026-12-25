@@ -31,6 +31,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_SLIDE_PREVIEWS: usize = 64;
+const PRES_ZOOM_MIN: f32 = 0.6;
+const PRES_ZOOM_MAX: f32 = 2.0;
+const PRES_ZOOM_STEP: f32 = 0.1;
+const PRES_ZOOM_BADGE_SECS: f32 = 1.0;
+
+fn step_presentation_zoom(cur: f32, up: Option<bool>) -> f32 {
+    let next = match up {
+        Some(true) => cur + PRES_ZOOM_STEP,
+        Some(false) => cur - PRES_ZOOM_STEP,
+        None => 1.0,
+    };
+    ((next * 10.).round() / 10.).clamp(PRES_ZOOM_MIN, PRES_ZOOM_MAX)
+}
 
 #[derive(Clone, Debug)]
 pub enum PresentationEvent {
@@ -44,6 +57,27 @@ pub enum PresentationEvent {
         selector: Option<String>,
         label: Option<String>,
     },
+    ResizeHtml {
+        block_id: BlockId,
+        width: Option<Option<f32>>,
+        height: Option<Option<f32>>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct SlideHtmlResizeDrag {
+    block_id: BlockId,
+    axis_x: bool,
+    axis_y: bool,
+    start_x: f32,
+    start_y: f32,
+    start_w: f32,
+    start_h: f32,
+    default_w: f32,
+    max_w: f32,
+    mul_x: f32,
+    current_w: f32,
+    current_h: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +143,7 @@ pub struct PresentationView {
     worker_running: bool,
     epoch: u64,
     active_html: Option<SlideInteractive>,
+    html_resize: Option<SlideHtmlResizeDrag>,
     html_boxes: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
     slide_clip: Rc<RefCell<Option<Bounds<Pixels>>>>,
     script_confirm: Option<SlideScriptConfirm>,
@@ -134,6 +169,10 @@ pub struct PresentationView {
     exit_confirm: bool,
     // Session-only fold state (seeded from document's `b.folded`, never mutates source doc).
     folded: HashSet<BlockId>,
+    // Session-only slide zoom scale (Ctrl+wheel, pinch, Ctrl+±/0).
+    zoom: f32,
+    zoom_acc: f32,
+    zoom_badge: Option<(u32, web_time::Instant)>,
 }
 
 impl EventEmitter<PresentationEvent> for PresentationView {}
@@ -182,6 +221,7 @@ impl PresentationView {
             worker_running: false,
             epoch: 0,
             active_html: None,
+            html_resize: None,
             html_boxes: Rc::default(),
             slide_clip: Rc::default(),
             script_confirm: None,
@@ -204,7 +244,55 @@ impl PresentationView {
             notes_status: None,
             exit_confirm: false,
             folded,
+            zoom: 1.0,
+            zoom_acc: 0.0,
+            zoom_badge: None,
         }
+    }
+
+    pub fn zoom_step(&mut self, up: Option<bool>, cx: &mut Context<Self>) {
+        self.zoom = step_presentation_zoom(self.zoom, up);
+        let pct = (self.zoom * 100.).round() as u32;
+        self.zoom_badge = Some((pct, web_time::Instant::now()));
+        cx.notify();
+    }
+
+    fn zoom_gesture(&mut self, amount: f32, cx: &mut Context<Self>) {
+        if amount == 0. {
+            return;
+        }
+        if amount.signum() != self.zoom_acc.signum() {
+            self.zoom_acc = 0.;
+        }
+        self.zoom_acc += amount;
+        while self.zoom_acc.abs() >= 1. {
+            let up = self.zoom_acc > 0.;
+            self.zoom_acc -= self.zoom_acc.signum();
+            self.zoom_step(Some(up), cx);
+        }
+    }
+
+    fn zoom_badge_el(&self, bottom_px: f32, right_px: f32, window: &mut Window) -> Option<AnyElement> {
+        let (pct, t0) = self.zoom_badge.as_ref()?;
+        let elapsed = t0.elapsed().as_secs_f32();
+        if elapsed >= PRES_ZOOM_BADGE_SECS + 0.2 {
+            return None;
+        }
+        window.request_animation_frame();
+        let alpha = if elapsed > PRES_ZOOM_BADGE_SECS {
+            (PRES_ZOOM_BADGE_SECS + 0.2 - elapsed) / 0.2
+        } else {
+            1.
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(px(bottom_px))
+                .right(px(right_px))
+                .opacity(alpha)
+                .child(Badge::new(format!("{pct}%")))
+                .into_any_element(),
+        )
     }
 
     fn is_folded(&self, id: BlockId) -> bool {
@@ -338,7 +426,8 @@ impl PresentationView {
         let is_primary = own_id.is_some() || (hdr.is_doc_title && slide.show_title);
         let folded = own_id.is_some_and(|id| self.is_folded(id));
         let can_fold = own_id.is_some() && hidden_count > 0;
-        let text_size = if is_primary { 28. } else { 20. };
+        let z = self.zoom;
+        let text_size = (if is_primary { 28. } else { 20. }) * z;
         let text_weight = if is_primary { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
         let text_color = if is_primary { Theme::text() } else { color::muted_foreground() };
         let doc_icon = (hdr.is_doc_title && slide.show_title).then(|| self.deck.icon.clone()).flatten();
@@ -365,7 +454,7 @@ impl PresentationView {
             bar = bar.child(
                 div()
                     .w(px(if is_primary { 4. } else { 3. }))
-                    .h(px(if is_primary { 24. } else { 18. }))
+                    .h(px((if is_primary { 24. } else { 18. }) * z))
                     .flex_none()
                     .rounded_full()
                     .bg(if is_primary { Theme::primary() } else { Theme::primary().opacity(0.6) }),
@@ -373,7 +462,7 @@ impl PresentationView {
         }
 
         if let Some(em) = doc_icon {
-            bar = bar.child(div().text_size(px(26.)).flex_none().child(em));
+            bar = bar.child(div().text_size(px(26. * z)).flex_none().child(em));
         }
 
         bar = bar.child(
@@ -575,6 +664,70 @@ impl PresentationView {
         }
     }
 
+    fn update_embed_size_in_blocks(blocks: &mut [Block], target: BlockId, width: Option<Option<f32>>, height: Option<Option<f32>>) {
+        for b in blocks {
+            if b.id == target && let BlockKind::HtmlEmbed(h) = &mut b.kind {
+                if let Some(w) = width { h.width = w; }
+                if let Some(ht) = height { h.height = ht; }
+            }
+            Self::update_embed_size_in_blocks(&mut b.children, target, width, height);
+        }
+    }
+
+    fn drag_html_resize(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(r) = self.html_resize.as_mut() else { return };
+        if r.axis_x {
+            let max_w = r.max_w.max(HtmlEmbed::MIN_WIDTH);
+            r.current_w = (r.start_w + (x - r.start_x) * r.mul_x).clamp(HtmlEmbed::MIN_WIDTH, max_w);
+        }
+        if r.axis_y {
+            r.current_h = (r.start_h + (y - r.start_y)).clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT);
+        }
+        cx.notify();
+    }
+
+    fn end_html_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.html_resize.take() else { return };
+        let z = self.zoom.max(0.1);
+        let new_w = if r.axis_x && (r.current_w - r.start_w).abs() >= 2. {
+            Some(if (r.current_w - r.default_w).abs() <= 6. {
+                None
+            } else {
+                Some((r.current_w / z).clamp(HtmlEmbed::MIN_WIDTH, HtmlEmbed::MAX_WIDTH).round())
+            })
+        } else {
+            None
+        };
+        let new_h = if r.axis_y && (r.current_h - r.start_h).abs() >= 2. {
+            Some(Some((r.current_h / z).clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT).round()))
+        } else {
+            None
+        };
+        if new_w.is_none() && new_h.is_none() {
+            cx.notify();
+            window.refresh();
+            return;
+        }
+        self.set_html_size(r.block_id, new_w, new_h, window, cx);
+    }
+
+    fn set_html_size(
+        &mut self,
+        block_id: BlockId,
+        width: Option<Option<f32>>,
+        height: Option<Option<f32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for s in &mut self.deck.slides {
+            Self::update_embed_size_in_blocks(&mut s.blocks, block_id, width, height);
+        }
+        Self::update_embed_size_in_blocks(&mut self.doc_blocks, block_id, width, height);
+        cx.emit(PresentationEvent::ResizeHtml { block_id, width, height });
+        cx.notify();
+        window.refresh();
+    }
+
     fn update_embed_in_blocks(blocks: &mut [Block], target: BlockId, sel: &Option<String>, lbl: &Option<String>) {
         for b in blocks {
             if b.id == target && let BlockKind::HtmlEmbed(h) = &mut b.kind {
@@ -673,6 +826,7 @@ impl PresentationView {
         if next != self.current {
             self.ink.cancel_active();
             self.erasing = false;
+            self.html_resize = None;
             self.close_webviews(window, cx);
             self.script_confirm = None;
             self.current = next;
@@ -865,7 +1019,7 @@ impl PresentationView {
             }
         }
 
-        let occluded = self.script_confirm.is_some() || self.exit_confirm;
+        let occluded = self.script_confirm.is_some() || self.exit_confirm || self.html_resize.is_some();
         let mut close_active = false;
         if let Some(active) = &self.active_html {
             if active.allow_scripts && !html_webview::is_script_trusted(&active.path, &active.sha256) {
@@ -986,7 +1140,8 @@ impl PresentationView {
     }
 
     fn render_table(&self, id: BlockId, t: &Table, avail_h: f32) -> AnyElement {
-        let max_h = (avail_h * 0.68).clamp(220., 680.);
+        let z = self.zoom;
+        let max_h = (avail_h * 0.68 * z).clamp(220., 1200.);
         let mut rows_el = div().flex().flex_col().w_full();
         for (r, row) in t.rows.iter().enumerate() {
             let is_hdr = r < t.header_rows;
@@ -1001,21 +1156,21 @@ impl PresentationView {
                     continue;
                 }
                 let cell_hdr = is_hdr || (t.header_col && c == 0);
-                let w = t.col_widths.get(c).copied().unwrap_or(140.).max(90.);
+                let w = t.col_widths.get(c).copied().unwrap_or(140.).max(90.) * z;
                 let mut col = div()
                     .min_w(px(w))
                     .flex_1()
-                    .px(px(12.))
-                    .py(px(8.))
+                    .px(px(12. * z))
+                    .py(px(8. * z))
                     .border_r_1()
                     .border_color(color::border())
                     .flex()
                     .flex_col()
-                    .gap(px(4.));
+                    .gap(px(4. * z));
                 for cb in &cell.blocks {
                     col = col.child(self.render_rich_text(
                         &cb.text,
-                        15.,
+                        15. * z,
                         if cell_hdr { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
                         Theme::text(),
                     ));
@@ -1030,7 +1185,7 @@ impl PresentationView {
             .flex_col()
             .gap(px(6.))
             .when_some(t.caption.as_ref().filter(|c| !c.is_empty()), |d, cap| {
-                d.child(div().text_size(px(14.)).text_color(color::muted_foreground()).child(cap.clone()))
+                d.child(div().text_size(px(14. * z)).text_color(color::muted_foreground()).child(cap.clone()))
             })
             .child(
                 div()
@@ -1048,9 +1203,21 @@ impl PresentationView {
 
     fn render_html_block(&self, b: &Block, h: &HtmlEmbed, avail_w: f32, avail_h: f32, cx: &mut Context<Self>) -> AnyElement {
         let id = b.id;
+        let z = self.zoom;
         let is_folded = self.is_folded(id);
-        let frame_w = h.width.map(|w| w.clamp(HtmlEmbed::MIN_WIDTH, avail_w.max(HtmlEmbed::MIN_WIDTH))).unwrap_or(avail_w);
-        let frame_h = avail_h.clamp(280., 760.);
+        let max_w = avail_w.clamp(HtmlEmbed::MIN_WIDTH, HtmlEmbed::MAX_WIDTH);
+        let drag = self.html_resize.filter(|r| r.block_id == id);
+        let base_w = h.width.map(|w| w * z).unwrap_or(avail_w);
+        let base_h = h.height.unwrap_or(avail_h) * z;
+        let frame_w = drag
+            .map(|r| r.current_w)
+            .unwrap_or(base_w)
+            .clamp(HtmlEmbed::MIN_WIDTH, max_w);
+        let frame_h = drag
+            .map(|r| r.current_h)
+            .unwrap_or(base_h)
+            .clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT);
+        let mul_x = if b.align == crate::model::Align::Center { 2. } else { 1. };
         let path = resolve_embed_path(&h.src);
         let inspected = path
             .as_deref()
@@ -1142,7 +1309,13 @@ impl PresentationView {
         let sha_for_js = sha256.clone();
         let name_for_js = h.name.clone();
         let header_title = h.header_title();
-        let sel_badge = h.selector.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != header_title).map(str::to_string);
+        let sel_parts = h.selector.as_deref().map(fdl_core::html_embed::split_selector_list).unwrap_or_default();
+        let sel_badge = match sel_parts.len() {
+            0 => None,
+            1 if sel_parts[0] != header_title => Some(sel_parts[0].clone()),
+            1 => None,
+            n => Some(crate::localized_format!("{} 个选区", "{} regions", n)),
+        };
 
         let bar = div()
             .w_full()
@@ -1183,6 +1356,7 @@ impl PresentationView {
                     .child(icon("braces", 14., Theme::primary()))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(header_title))
                     .when_some(sel_badge, |d, s| d.child(Badge::outline(s)))
+                    .when(drag.is_some(), |d| d.child(Badge::primary(format!("{:.0} × {:.0}", frame_w, frame_h))))
                     .when(is_folded, |d| d.child(self.render_folded_pill(id, crate::settings::tr("已收起", "Collapsed").to_string(), cx)))
                     .when(has_scripts, |d| {
                         let lbl = if scripts_allowed {
@@ -1239,7 +1413,11 @@ impl PresentationView {
         } else if is_active {
             let err = self.active_html.as_ref().and_then(|a| a.error.clone());
             div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(if err.is_some() { Theme::danger() } else { color::muted_foreground() })
-                .child(err.unwrap_or_else(|| crate::settings::tr("交互网页已启用 · 按 Esc 返回放映", "Interactive HTML active · Press Esc to return to slides").into()))
+                .child(if drag.is_some() {
+                    crate::localized_format!("调整尺寸中… {:.0} × {:.0}", "Resizing… {:.0} × {:.0}", frame_w, frame_h)
+                } else {
+                    err.unwrap_or_else(|| crate::settings::tr("交互网页已启用 · 按 Esc 返回放映", "Interactive HTML active · Press Esc to return to slides").into())
+                })
                 .into_any_element()
         } else if let Some(err) = &sel_err {
             let msg = match err {
@@ -1292,11 +1470,133 @@ impl PresentationView {
             None
         };
 
+        let right_resize_edge = (!is_folded).then(|| {
+            div()
+                .id(("pres-html-resize-w", id.0))
+                .flex_none()
+                .w(px(7.))
+                .h_full()
+                .border_l_1()
+                .border_color(color::border().opacity(0.45))
+                .bg(color::muted().opacity(0.35))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|s| s.bg(theme::ca(crate::theme::craft::N1000, 0.08)))
+                .child(div().w(px(2.5)).h(px(28.)).rounded_full().bg(color::border()))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if ev.click_count >= 2 {
+                        v.set_html_size(id, Some(None), None, window, cx);
+                        return;
+                    }
+                    v.html_resize = Some(SlideHtmlResizeDrag {
+                        block_id: id,
+                        axis_x: true,
+                        axis_y: false,
+                        start_x: f32::from(ev.position.x),
+                        start_y: f32::from(ev.position.y),
+                        start_w: frame_w,
+                        start_h: frame_h,
+                        default_w: avail_w,
+                        max_w,
+                        mul_x,
+                        current_w: frame_w,
+                        current_h: frame_h,
+                    });
+                    cx.notify();
+                }))
+        });
+
+        let resize_bar = (!is_folded).then(|| {
+            div()
+                .w_full()
+                .h(px(10.))
+                .flex()
+                .items_center()
+                .border_t_1()
+                .border_color(color::border())
+                .bg(color::muted())
+                .child(
+                    div()
+                        .id(("pres-html-resize-h", id.0))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(color::border()))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if ev.click_count >= 2 {
+                                v.set_html_size(id, None, Some(None), window, cx);
+                                return;
+                            }
+                            v.html_resize = Some(SlideHtmlResizeDrag {
+                                block_id: id,
+                                axis_x: false,
+                                axis_y: true,
+                                start_x: f32::from(ev.position.x),
+                                start_y: f32::from(ev.position.y),
+                                start_w: frame_w,
+                                start_h: frame_h,
+                                default_w: avail_w,
+                                max_w,
+                                mul_x,
+                                current_w: frame_w,
+                                current_h: frame_h,
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id(("pres-html-resize-c", id.0))
+                        .w(px(16.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        .hover(|s| s.bg(theme::ca(crate::theme::craft::N1000, 0.08)))
+                        .child(div().size(px(5.)).rounded(px(1.5)).bg(Theme::primary()))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if ev.click_count >= 2 {
+                                v.set_html_size(id, Some(None), Some(None), window, cx);
+                                return;
+                            }
+                            v.html_resize = Some(SlideHtmlResizeDrag {
+                                block_id: id,
+                                axis_x: true,
+                                axis_y: true,
+                                start_x: f32::from(ev.position.x),
+                                start_y: f32::from(ev.position.y),
+                                start_w: frame_w,
+                                start_h: frame_h,
+                                default_w: avail_w,
+                                max_w,
+                                mul_x,
+                                current_w: frame_w,
+                                current_h: frame_h,
+                            });
+                            cx.notify();
+                        })),
+                )
+        });
+
         let card = div()
+            .relative()
+            .flex_none()
             .w(px(frame_w))
             .rounded(px(crate::design::R))
             .border_1()
-            .border_color(if is_active { Theme::primary() } else { color::border() })
+            .border_color(if is_active || drag.is_some() { Theme::primary() } else { color::border() })
             .bg(Theme::bg_body())
             .overflow_hidden()
             .flex()
@@ -1313,7 +1613,31 @@ impl PresentationView {
                         .flex()
                         .flex_row()
                         .children(bookmark_sidebar)
-                        .child(div().relative().flex_1().min_w_0().h_full().overflow_hidden().child(body).child(recorder)),
+                        .child(div().relative().flex_1().min_w_0().h_full().overflow_hidden().child(body).child(recorder))
+                        .children(right_resize_edge),
+                )
+            })
+            .children(resize_bar)
+            .when(drag.is_some(), |d| {
+                let (a, b) = (cx.weak_entity(), cx.weak_entity());
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ = a.update(cx, |v, cx| v.drag_html_resize(f32::from(ev.position.x), f32::from(ev.position.y), cx));
+                                }
+                            });
+                            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ = b.update(cx, |v, cx| v.end_html_resize(window, cx));
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
                 )
             });
         div()
@@ -1347,6 +1671,7 @@ impl PresentationView {
             return div().into_any_element();
         }
         let b = &siblings[index];
+        let z = self.zoom;
         let is_folded = self.is_folded(b.id);
         let hidden_count = foldable_hidden_count(siblings, index);
         let has_kids = !b.children.is_empty();
@@ -1357,7 +1682,7 @@ impl PresentationView {
                         .flex()
                         .items_start()
                         .gap(px(6.))
-                        .child(self.render_fold_toggle(b.id, is_folded, 4., cx))
+                        .child(self.render_fold_toggle(b.id, is_folded, 4. * z, cx))
                         .child(
                             div()
                                 .flex_1()
@@ -1366,7 +1691,7 @@ impl PresentationView {
                                 .items_center()
                                 .flex_wrap()
                                 .gap(px(8.))
-                                .child(self.render_rich_text(&b.text, 20., FontWeight::NORMAL, Theme::text()))
+                                .child(self.render_rich_text(&b.text, 20. * z, FontWeight::NORMAL, Theme::text()))
                                 .when(is_folded, |d| {
                                     d.child(self.render_folded_pill(
                                         b.id,
@@ -1376,7 +1701,7 @@ impl PresentationView {
                                 }),
                         )
                 } else {
-                    div().child(self.render_rich_text(&b.text, 20., FontWeight::NORMAL, Theme::text()))
+                    div().child(self.render_rich_text(&b.text, 20. * z, FontWeight::NORMAL, Theme::text()))
                 }
             }
             BlockKind::Heading { level, .. } => {
@@ -1385,7 +1710,7 @@ impl PresentationView {
                     2 => 28.,
                     3 => 23.,
                     _ => 20.,
-                };
+                } * z;
                 let toggle_top = ((sz * 1.5 - 22.) * 0.5).max(0.);
                 let heading_text = self.render_rich_text(&b.text, sz, FontWeight::BOLD, Theme::text());
                 if hidden_count > 0 {
@@ -1420,8 +1745,8 @@ impl PresentationView {
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3., cx)))
-                .child(div().mt(px(11.)).size(px(7.)).rounded_full().bg(Theme::primary()).flex_none())
+                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3. * z, cx)))
+                .child(div().mt(px(11. * z)).size(px((7. * z).clamp(5., 12.))).rounded_full().bg(Theme::primary()).flex_none())
                 .child(
                     div()
                         .flex_1()
@@ -1430,7 +1755,7 @@ impl PresentationView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(8.))
-                        .child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, Theme::text()))
+                        .child(self.render_rich_text(&b.text, 19. * z, FontWeight::NORMAL, Theme::text()))
                         .when(has_kids && is_folded, |d| {
                             d.child(self.render_folded_pill(
                                 b.id,
@@ -1443,8 +1768,8 @@ impl PresentationView {
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3., cx)))
-                .child(div().text_size(px(19.)).line_height(px(28.5)).font_weight(FontWeight::MEDIUM).text_color(Theme::primary()).child(ordered_marker(ordered_number(siblings, index), depth)))
+                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3. * z, cx)))
+                .child(div().text_size(px(19. * z)).line_height(px(28.5 * z)).font_weight(FontWeight::MEDIUM).text_color(Theme::primary()).child(ordered_marker(ordered_number(siblings, index), depth)))
                 .child(
                     div()
                         .flex_1()
@@ -1453,7 +1778,7 @@ impl PresentationView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(8.))
-                        .child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, Theme::text()))
+                        .child(self.render_rich_text(&b.text, 19. * z, FontWeight::NORMAL, Theme::text()))
                         .when(has_kids && is_folded, |d| {
                             d.child(self.render_folded_pill(
                                 b.id,
@@ -1466,8 +1791,8 @@ impl PresentationView {
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3., cx)))
-                .child(div().mt(px(5.)).size(px(18.)).rounded(px(4.)).border_1().border_color(if *done { Theme::primary() } else { color::border() }).when(*done, |d| d.bg(Theme::primary())).flex().items_center().justify_center().when(*done, |d| d.child(icon("check", 12., gpui::white()))))
+                .when(has_kids, |d| d.child(self.render_fold_toggle(b.id, is_folded, 3. * z, cx)))
+                .child(div().mt(px(5. * z)).size(px((18. * z).clamp(14., 28.))).rounded(px(4.)).border_1().border_color(if *done { Theme::primary() } else { color::border() }).when(*done, |d| d.bg(Theme::primary())).flex().items_center().justify_center().when(*done, |d| d.child(icon("check", (12. * z).clamp(10., 18.), gpui::white()))))
                 .child(
                     div()
                         .flex_1()
@@ -1476,7 +1801,7 @@ impl PresentationView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(8.))
-                        .child(self.render_rich_text(&b.text, 19., FontWeight::NORMAL, if *done { color::muted_foreground() } else { Theme::text() }))
+                        .child(self.render_rich_text(&b.text, 19. * z, FontWeight::NORMAL, if *done { color::muted_foreground() } else { Theme::text() }))
                         .when(has_kids && is_folded, |d| {
                             d.child(self.render_folded_pill(
                                 b.id,
@@ -1560,12 +1885,12 @@ impl PresentationView {
                         div()
                             .id(("pres-code", id.0))
                             .w_full()
-                            .max_h(px((avail_h * 0.65).max(200.)))
-                            .p(px(16.))
+                            .max_h(px((avail_h * 0.65 * z).max(200.)))
+                            .p(px(16. * z))
                             .overflow_scroll()
                             .font_family(theme::MONO_FONT)
-                            .text_size(px(15.))
-                            .line_height(px(23.))
+                            .text_size(px(15. * z))
+                            .line_height(px(23. * z))
                             .child(if b.text.text.is_empty() { StyledText::new(" ") } else { StyledText::new(b.text.text.clone()).with_runs(code_runs) }),
                     );
                 }
@@ -1650,17 +1975,17 @@ impl PresentationView {
             }
             BlockKind::Divider | BlockKind::SlideBreak => div().w_full().my(px(8.)).h(px(1.)).bg(color::border()),
             BlockKind::Image { src, caption, .. } => {
-                let max_h = (avail_h * 0.72).clamp(220., 680.);
+                let max_h = (avail_h * 0.72 * z).clamp(180., 1200.);
                 let media = match image_path(src).filter(|p| p.is_file()) {
                     Some(p) => div().w_full().max_h(px(max_h)).flex().justify_center()
                         .child(img(p).max_h(px(max_h)).max_w_full().object_fit(ObjectFit::Contain))
                         .into_any_element(),
-                    None => div().py(px(20.)).text_size(px(14.)).text_color(color::muted_foreground()).child(crate::settings::tr("图片不可用", "Image unavailable")).into_any_element(),
+                    None => div().py(px(20.)).text_size(px(14. * z)).text_color(color::muted_foreground()).child(crate::settings::tr("图片不可用", "Image unavailable")).into_any_element(),
                 };
                 div().w_full().flex().flex_col().items_center().gap(px(8.))
                     .child(media)
                     .when_some(caption.as_ref().filter(|c| !c.is_empty()), |d, cap| {
-                        d.child(div().text_size(px(14.)).text_color(color::muted_foreground()).child(cap.clone()))
+                        d.child(div().text_size(px(14. * z)).text_color(color::muted_foreground()).child(cap.clone()))
                     })
             }
             BlockKind::Table(t) => return self.render_table(b.id, t, avail_h),
@@ -1685,16 +2010,16 @@ impl PresentationView {
                 return col.into_any_element();
             }
             BlockKind::File(f) => div().px(px(14.)).py(px(10.)).rounded(px(crate::design::R)).border_1().border_color(color::border()).bg(color::muted()).flex().items_center().gap(px(8.))
-                .child(icon("paperclip", 16., Theme::icon()))
-                .child(div().text_size(px(15.)).child(f.name.clone())),
+                .child(icon("paperclip", 16. * z, Theme::icon()))
+                .child(div().text_size(px(15. * z)).child(f.name.clone())),
             BlockKind::DataTable(t) => {
                 let grid = fdl_core::table::block_grid(&crate::store::Store::active_dir(), t);
-                let max_h = (avail_h * 0.65).clamp(220., 620.);
+                let max_h = (avail_h * 0.65 * z).clamp(220., 1200.);
                 let mut rows_el = div().flex().flex_col().w_full();
                 for (i, row) in grid.iter().enumerate() {
                     let mut r_el = div().flex().w_full().border_b_1().border_color(color::border()).when(i == 0, |d| d.bg(color::muted()));
                     for cell in row {
-                        r_el = r_el.child(div().min_w(px(110.)).flex_1().px(px(10.)).py(px(6.)).border_r_1().border_color(color::border()).text_size(px(14.)).child(cell.clone()));
+                        r_el = r_el.child(div().min_w(px(110. * z)).flex_1().px(px(10. * z)).py(px(6. * z)).border_r_1().border_color(color::border()).text_size(px(14. * z)).child(cell.clone()));
                     }
                     rows_el = rows_el.child(r_el);
                 }
@@ -1702,14 +2027,14 @@ impl PresentationView {
             }
             BlockKind::Board(bd) => {
                 let board = bd.clone();
-                let h = bd.height.clamp(220., (avail_h * 0.72).max(240.));
+                let h = (bd.height * z).clamp(180., (avail_h * 0.72 * z).max(240.));
                 div().w_full().h(px(h)).rounded(px(crate::design::R)).border_1().border_color(color::border()).bg(crate::board::render::canvas_color(bd)).overflow_hidden()
                     .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| crate::board::render::paint_card(&board, bounds, window, cx)).size_full())
             }
             BlockKind::Countdown(_) | BlockKind::SubPageList | BlockKind::Raw { .. } => div(),
         };
         if has_kids && !b.kind.is_container() && !is_folded {
-            let mut kids = div().pl(px(28.)).mt(px(6.)).flex().flex_col().gap(px(8.));
+            let mut kids = div().pl(px(28. * z)).mt(px(6. * z)).flex().flex_col().gap(px(8. * z));
             for i in visible_sibling_indices(&b.children, &self.folded) {
                 kids = kids.child(self.render_block((&b.children, i), depth + 1, (avail_w - 28.).max(200.), avail_h, html_h, cx));
             }
@@ -1736,11 +2061,12 @@ impl PresentationView {
         let non_html_count = visible_body_count.saturating_sub(html_count);
         let reserved_for_text = (non_html_count as f32 * 44.).min(avail_h * 0.38) + if show_doc_title { 72. } else { 0. };
         let html_h = if html_count > 0 {
-            ((avail_h - reserved_for_text - 64.) / html_count as f32).clamp(280., 760.)
+            ((avail_h - reserved_for_text - 64.) / html_count as f32).clamp(340., 800.)
         } else {
-            420.
+            460.
         };
 
+        let z = self.zoom;
         let mut col = div()
             .relative()
             .w_full()
@@ -1751,19 +2077,19 @@ impl PresentationView {
             .py(px(if slide.header_h1.is_some() { 24. } else { 36. }))
             .flex()
             .flex_col()
-            .gap(px(16.));
+            .gap(px(16. * z));
 
         if show_doc_title {
             col = col.child(
                 div()
-                    .pb(px(12.))
+                    .pb(px(12. * z))
                     .border_b_1()
                     .border_color(color::border())
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .when_some(self.deck.icon.clone(), |d, em| d.child(div().text_size(px(34.)).child(em)))
-                    .child(self.render_rich_text(&self.deck.title, 40., FontWeight::BOLD, Theme::text())),
+                    .when_some(self.deck.icon.clone(), |d, em| d.child(div().text_size(px(34. * z)).child(em)))
+                    .child(self.render_rich_text(&self.deck.title, 40. * z, FontWeight::BOLD, Theme::text())),
             );
         }
 
@@ -2263,10 +2589,59 @@ impl Render for PresentationView {
         self.sync_webviews(window, cx);
 
         let entity = cx.entity();
+        let stage_clip_zoom = self.slide_clip.clone();
+        let zoom_badge = self.zoom_badge_el(hud_h + 14., drawer_w + 20., window);
+        let zoom_pct = (self.zoom * 100.).round() as u32;
+        let zoom_modified = (self.zoom - 1.0).abs() > 0.001;
         let sync_canvas = canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
                 entity.update(cx, |v, cx| v.sync_webviews(window, cx));
+                let e_scroll = entity.clone();
+                let clip_scroll = stage_clip_zoom.clone();
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !ev.modifiers.control || ev.modifiers.alt {
+                        return;
+                    }
+                    let steps = crate::zoom::wheel_zoom_steps(ev.delta);
+                    if steps == 0. {
+                        return;
+                    }
+                    let over_stage = clip_scroll.borrow().is_none_or(|b| b.contains(&ev.position));
+                    if !over_stage {
+                        return;
+                    }
+                    let blocked = {
+                        let v = e_scroll.read(cx);
+                        v.script_confirm.is_some() || v.exit_confirm
+                    };
+                    if blocked {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    e_scroll.update(cx, |v, cx| v.zoom_gesture(steps, cx));
+                });
+                const PINCH_STEP: f32 = 0.08;
+                let e_pinch = entity.clone();
+                let clip_pinch = stage_clip_zoom.clone();
+                window.on_mouse_event(move |ev: &PinchEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if !clip_pinch.borrow().is_none_or(|b| b.contains(&ev.position)) {
+                        return;
+                    }
+                    let blocked = {
+                        let v = e_pinch.read(cx);
+                        v.script_confirm.is_some() || v.exit_confirm
+                    };
+                    if blocked {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    e_pinch.update(cx, |v, cx| v.zoom_gesture(ev.delta / PINCH_STEP, cx));
+                });
             },
         )
         .absolute()
@@ -2644,6 +3019,17 @@ impl Render for PresentationView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .when(zoom_modified, |d| {
+                                d.child(
+                                    Button::ghost("pres-zoom-reset")
+                                        .sized(ButtonSize::Xs)
+                                        .label(format!("{zoom_pct}%"))
+                                        .tip_above(crate::settings::tr("重置缩放 (Ctrl+0)", "Reset zoom (Ctrl+0)"), None)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.zoom_step(None, cx);
+                                        })),
+                                )
+                            })
                             .when(has_foldable, |d| {
                                 d.child(
                                     Button::ghost("pres-collapse-all")
@@ -2694,7 +3080,22 @@ impl Render for PresentationView {
                             }))),
                     ),
             )
+            .children(zoom_badge)
             .children(script_modal)
             .children(exit_modal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PRES_ZOOM_MAX, PRES_ZOOM_MIN, step_presentation_zoom};
+
+    #[test]
+    fn presentation_zoom_steps_clamp_and_reset() {
+        assert_eq!(step_presentation_zoom(1.0, Some(true)), 1.1);
+        assert_eq!(step_presentation_zoom(1.0, Some(false)), 0.9);
+        assert_eq!(step_presentation_zoom(PRES_ZOOM_MAX, Some(true)), PRES_ZOOM_MAX);
+        assert_eq!(step_presentation_zoom(PRES_ZOOM_MIN, Some(false)), PRES_ZOOM_MIN);
+        assert_eq!(step_presentation_zoom(1.5, None), 1.0);
     }
 }

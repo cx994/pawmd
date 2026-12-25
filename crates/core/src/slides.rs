@@ -221,9 +221,8 @@ pub fn count_visible_unfolded_html(slide: &Slide, folded: &HashSet<BlockId>) -> 
                     count += 1;
                 }
             } else if matches!(b.kind, BlockKind::Grid) {
-                for col in &b.children {
-                    count += walk(&col.children, folded);
-                }
+                let max_col = b.children.iter().map(|col| walk(&col.children, folded)).max().unwrap_or(0);
+                count += max_col;
             } else if !folded.contains(&b.id) {
                 count += walk(&b.children, folded);
             }

@@ -513,7 +513,7 @@ pub struct Workspace {
     /// 专注模式 (the 「…」 menu, ⌘.): the document alone in the window; not remembered.
     pub focus_mode: crate::focus::Focus,
     /// Fullscreen slide presentation session (preserves original editor and scroll state).
-    presentation: Option<PresentationSession>,
+    pub(crate) presentation: Option<PresentationSession>,
     /// Last-frame bounds of the open submenu (clicks there keep the menu open).
     pub doc_sub_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub doc_info: Option<DocInfo>,
@@ -3043,8 +3043,8 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
     }
 }
 
-struct PresentationSession {
-    view: Entity<crate::presentation::PresentationView>,
+pub(crate) struct PresentationSession {
+    pub(crate) view: Entity<crate::presentation::PresentationView>,
     _sub: Subscription,
     was_fullscreen: bool,
     saved_sidebar_open: bool,
@@ -3090,6 +3090,9 @@ impl Workspace {
                 }
                 crate::presentation::PresentationEvent::SetHtmlCover { block_id, selector, label } => {
                     w.set_presentation_html_cover(*block_id, selector.clone(), label.clone(), window, cx);
+                }
+                crate::presentation::PresentationEvent::ResizeHtml { block_id, width, height } => {
+                    w.set_presentation_html_size(*block_id, *width, *height, window, cx);
                 }
             }
         });
@@ -3151,6 +3154,26 @@ impl Workspace {
         if let Some(ed) = self.editor.clone() {
             ed.update(cx, |e, cx| e.set_html_cover_from_presentation(block_id, selector, label, window, cx));
             self.schedule_save(window, cx);
+        }
+    }
+
+    fn set_presentation_html_size(
+        &mut self,
+        block_id: crate::model::BlockId,
+        width: Option<Option<f32>>,
+        height: Option<Option<f32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = self.editor.clone() {
+            let mut changed = false;
+            ed.update(cx, |e, cx| {
+                changed = !e.read_only;
+                e.set_html_size_from_presentation(block_id, width, height, window, cx);
+            });
+            if changed {
+                self.schedule_save(window, cx);
+            }
         }
     }
 }

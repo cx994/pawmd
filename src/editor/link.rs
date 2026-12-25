@@ -134,12 +134,37 @@ pub(crate) fn local_path_input(s: &str) -> Option<PathBuf> {
     (!s.contains("://") && (Path::new(s).fs_is_absolute() || fdl_core::paths::is_absolute_anywhere(s))).then(|| PathBuf::from(s))
 }
 
+#[cfg(test)]
 pub(crate) fn local_folder_path(s: &str) -> Option<PathBuf> {
     local_path_input(s).filter(|p| p.fs_is_dir())
 }
 
+#[cfg(test)]
+pub(crate) fn local_file_path(s: &str) -> Option<PathBuf> {
+    local_path_input(s).filter(|p| p.fs_is_file())
+}
+
+pub(crate) fn local_existing_path(s: &str) -> Option<PathBuf> {
+    local_path_input(s).filter(|p| p.fs_exists())
+}
+
 pub(crate) fn folder_link_pair(p: &Path) -> Option<(String, String)> {
     Some((clean_shown_path(p), crate::markdown::to_file_url(p)?))
+}
+
+pub(crate) fn file_link_pair(p: &Path) -> Option<(String, String)> {
+    let url = crate::markdown::to_file_url(p)?;
+    let label = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| clean_shown_path(p));
+    Some((label, url))
+}
+
+pub(crate) fn local_link_pair(p: &Path) -> Option<(String, String)> {
+    if p.fs_is_dir() { folder_link_pair(p) } else { file_link_pair(p) }
 }
 
 fn is_bundle_program_dir(p: &Path) -> bool {
@@ -298,6 +323,104 @@ impl Editor {
             || (!cfg!(target_family = "wasm") && local_path_input(link).and_then(|p| crate::markdown::to_file_url(&p)).is_some())
     }
 
+    fn pick_link_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(target_family = "wasm") { return }
+        let picked = crate::devtools::take_pick();
+        let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(crate::settings::tr("选择文件", "Choose file").into()),
+            extensions: None,
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            let file = match rx {
+                Some(rx) => rx.await.ok().and_then(Result::ok).flatten(),
+                None => picked,
+            }.and_then(|p| p.into_iter().next());
+            let Some(file) = file else { return };
+            let _ = this.update_in(cx, |e, window, cx| {
+                if !matches!(e.menu, Some(Menu::Link { .. })) { return }
+                let shown = clean_shown_path(&file);
+                let label = file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| shown.clone());
+                let prev_link = e.link_field.read(cx).text.clone();
+                let prev_name = Path::new(&prev_link).file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+                let cur_text = e.link_text_field.read(cx).text.clone();
+                let only_link = matches!(e.menu, Some(Menu::Link { only_link: true, .. }));
+                if !only_link && (cur_text.trim().is_empty() || cur_text == prev_link || (!prev_name.is_empty() && cur_text == prev_name)) {
+                    e.link_text_field.update(cx, |f, cx| f.set_text(&label, cx));
+                }
+                e.link_field.update(cx, |f, cx| f.set_text(&shown, cx));
+                let fh = e.link_field.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_file_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(target_family = "wasm") { return }
+        let picked = crate::devtools::take_pick();
+        let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(crate::settings::tr("插入文件超链接", "Insert file hyperlink").into()),
+            extensions: None,
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match rx {
+                Some(rx) => rx.await.ok().and_then(Result::ok).flatten(),
+                None => picked,
+            };
+            let Some(paths) = paths.filter(|p| !p.is_empty()) else { return };
+            let _ = this.update_in(cx, |e, window, cx| { e.insert_file_links(&paths, None, window, cx); });
+        })
+        .detach();
+    }
+
+    pub(super) fn file_link_blocks(paths: &[PathBuf]) -> Vec<Block> {
+        paths.iter().filter_map(|p| {
+            let (shown, url) = file_link_pair(p)?;
+            let mut t = RichText::default();
+            t.push(&shown, Marks { link: Some(url), ..Default::default() });
+            Some(Block::new(BlockKind::Text, t))
+        }).collect()
+    }
+
+    pub(super) fn local_link_blocks(paths: &[PathBuf]) -> Vec<Block> {
+        paths.iter().filter_map(|p| {
+            let (shown, url) = local_link_pair(p)?;
+            let mut t = RichText::default();
+            t.push(&shown, Marks { link: Some(url), ..Default::default() });
+            Some(Block::new(BlockKind::Text, t))
+        }).collect()
+    }
+
+    pub(super) fn insert_file_links(&mut self, paths: &[PathBuf], target: Option<(BlockId, DropPlace)>, window: &mut Window, cx: &mut Context<Self>) -> Option<BlockId> {
+        let blocks = Self::file_link_blocks(paths);
+        let last = blocks.last().map(|b| b.id)?;
+        self.core.clear_block_sel();
+        self.core.cell_sel = None;
+        match target.filter(|(t, _)| self.core.block(*t).is_some()) {
+            Some((t, place)) => {
+                let end = blocks.last().map(|b| b.text.len()).unwrap_or(0);
+                self.core.insert_blocks_at(blocks, t, place);
+                self.core.sel = Selection::caret(Pos::new(last, end));
+            }
+            None => self.core.paste_blocks(blocks),
+        }
+        window.focus(&self.focus, cx);
+        self.changed(window, cx);
+        Some(self.core.sel.head.block)
+    }
+
     fn pick_link_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cfg!(target_family = "wasm") { return }
         let picked = crate::devtools::take_pick();
@@ -433,7 +556,11 @@ impl Editor {
             text = if let Some(h) = &heading {
                 h.1.clone()
             } else if let Some(p) = &local {
-                clean_shown_path(p)
+                if p.fs_is_file() {
+                    file_link_pair(p).map(|(label, _)| label).unwrap_or_else(|| clean_shown_path(p))
+                } else {
+                    clean_shown_path(p)
+                }
             } else {
                 link.clone()
             };
@@ -497,16 +624,24 @@ impl Editor {
         let label = |t: &'static str| div().h(px(32.)).mr(px(8.)).flex().items_center().child(t);
         let ok = self.link_input_ok(cx);
         let candidates = self.anchor_candidates(cx);
-        let can_pick_folder = !cfg!(target_family = "wasm");
-        let folder_btn = can_pick_folder.then(|| {
+        let can_pick_local = !cfg!(target_family = "wasm");
+        let file_btn = can_pick_local.then(|| {
+            Button::ghost("link-pick-file")
+                .sized(ButtonSize::Sm)
+                .icon("file-text")
+                .ml(px(6.))
+                .tip_above(crate::settings::tr("选择文件", "Choose file"), None)
+                .on_click(cx.listener(|e, _, window, cx| e.pick_link_file(window, cx)))
+        });
+        let folder_btn = can_pick_local.then(|| {
             Button::ghost("link-pick-folder")
                 .sized(ButtonSize::Sm)
                 .icon("folder")
-                .ml(px(6.))
+                .ml(px(2.))
                 .tip_above(crate::settings::tr("选择文件夹", "Choose folder"), None)
                 .on_click(cx.listener(|e, _, window, cx| e.pick_link_folder(window, cx)))
         });
-        let button = Button::primary("link-ok").sized(ButtonSize::Sm).label(crate::settings::text("确认")).ml(px(if can_pick_folder { 8. } else { 16. })).min_w(px(72.)).disabled(!ok)
+        let button = Button::primary("link-ok").sized(ButtonSize::Sm).label(crate::settings::text("确认")).ml(px(if can_pick_local { 8. } else { 16. })).min_w(px(72.)).disabled(!ok)
             .when(ok, |d| d.on_click(cx.listener(|e, _, window, cx| e.submit_link(window, cx))));
         let rows = if only_link {
             div().child(input("link-url-input", &self.link_field))
@@ -533,7 +668,7 @@ impl Editor {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().p(px(16.)).flex().items_end().child(rows).children(folder_btn).child(button))
+            .child(div().p(px(16.)).flex().items_end().child(rows).children(file_btn).children(folder_btn).child(button))
             .children(anchors);
         Some(at(self.rel(point(x, bottom)), Anchor::TopLeft, el))
     }
@@ -625,14 +760,16 @@ impl Editor {
     pub(super) fn link_held(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lr = self.link_ui.held.clone()?;
         let url = self.link_url(&lr)?;
-        let local_shown = crate::markdown::file_url(&url).map(|p| clean_shown_path(&p));
+        let local_path = crate::markdown::file_url(&url).map(|p| PathBuf::from(clean_shown_path(&p)));
+        let local_shown = local_path.as_deref().map(clean_shown_path);
         let vp = window.viewport_size();
         let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
         let label = self.core.text_of(lr.0).and_then(|t| t.text.get(lr.1.clone()).map(str::to_string)).unwrap_or_default();
         let host = local_shown.clone().unwrap_or_else(|| url.split("://").nth(1).unwrap_or(&url).split(['/', '?', '#']).next().unwrap_or_default().to_string());
         let subtitle = local_shown.clone().unwrap_or_else(|| url.clone());
-        let lead_icon = if local_shown.is_some() { "folder-input" } else { "globe" };
-        let open_icon = if local_shown.is_some() { "folder" } else { "globe" };
+        let is_local_file = local_path.as_deref().is_some_and(|p| p.fs_is_file());
+        let lead_icon = if is_local_file { "file-text" } else if local_shown.is_some() { "folder-input" } else { "globe" };
+        let open_icon = if is_local_file { "file-text" } else if local_shown.is_some() { "folder" } else { "globe" };
         let is_local = local_shown.is_some();
         let row = |id: &'static str, glyph: &'static str, label: &'static str| MenuItem::new(id).icon(glyph).label(label);
         let (go, copy, edit, remove) = (url.clone(), subtitle.clone(), lr.clone(), lr.clone());
@@ -733,10 +870,14 @@ impl Editor {
         let edit = lr.clone();
         let remove = lr.clone();
         let more = self.link_ui.more;
-        let local_shown = crate::markdown::file_url(&url).map(|p| clean_shown_path(&p));
+        let local_path = crate::markdown::file_url(&url).map(|p| PathBuf::from(clean_shown_path(&p)));
+        let local_shown = local_path.as_deref().map(clean_shown_path);
         let card_text = local_shown.clone().unwrap_or_else(|| url.clone());
         let submenu = more.then(|| {
             let is_local = local_shown.is_some();
+            let is_local_file = local_path.as_deref().is_some_and(|p| p.fs_is_file());
+            let open_url = url.clone();
+            let reveal_target = local_path.clone().filter(|p| p.fs_exists());
             let copied = local_shown.unwrap_or_else(|| url.clone());
             Popover::new("link-card-more")
                 .menu()
@@ -746,6 +887,32 @@ impl Editor {
                 .w(px(SUBMENU_W))
                 .on_hover(cx.listener(|e, h: &bool, _, cx| e.card_over(2, *h, cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(is_local, |d| {
+                    d.child(
+                        menu_item(
+                            "lc-open-local",
+                            if is_local_file { "file-text" } else { "folder" },
+                            if is_local_file { crate::settings::tr("打开文件", "Open File") } else { crate::settings::tr("打开文件夹", "Open Folder") },
+                        )
+                        .on_click(cx.listener(move |e, _, _, cx| {
+                            e.link_ui.more = false;
+                            e.open_local_url(&open_url, cx);
+                        })),
+                    )
+                })
+                .when_some(reveal_target, |d, p| {
+                    d.child(
+                        menu_item("lc-reveal-local", "folder-open", crate::local_folders::show_in_files())
+                            .on_click(cx.listener(move |e, _, _, cx| {
+                                e.link_ui.more = false;
+                                if crate::devtools::scripted() {
+                                    eprintln!("reveal-local {}", p.display());
+                                } else {
+                                    cx.reveal_path(&p);
+                                }
+                            })),
+                    )
+                })
                 .child(menu_item("lc-copy", if is_local { "copy" } else { "globe" }, if is_local { crate::settings::tr("复制路径", "Copy Path") } else { crate::settings::text("复制原始网页链接") }).on_click(cx.listener(move |e, _, _, cx| {
                     write_clipboard_string(copied.clone(), cx);
                     e.link_ui.more = false;
@@ -920,7 +1087,7 @@ use crate::input::TextField;
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_shown_path, contains_url, folder_link_pair, is_bundle_program_dir, is_link_input, link_at, local_folder_path, local_path_input, normalize, openable};
+    use super::{clean_shown_path, contains_url, file_link_pair, folder_link_pair, is_bundle_program_dir, is_link_input, link_at, local_existing_path, local_file_path, local_folder_path, local_link_pair, local_path_input, normalize, openable};
     use crate::model::{Marks, RichText};
     use std::path::Path;
 
@@ -993,10 +1160,19 @@ mod tests {
 
         let dir = fdl_core::vfs::temp_dir().join(format!("pawmd-folder-link-{}", uuid::Uuid::new_v4()));
         fdl_core::vfs::create_dir_all(&dir).unwrap();
-        let file = dir.join("sample.csv");
+        let file = dir.join("sample (v1).csv");
         fdl_core::vfs::write(&file, b"a,b\n1,2\n").unwrap();
         assert_eq!(local_folder_path(&format!("\"{}\"", dir.display())), Some(dir.clone()));
         assert_eq!(local_folder_path(&file.to_string_lossy()), None);
+        assert_eq!(local_file_path(&format!("\"{}\"", file.display())), Some(file.clone()));
+        assert_eq!(local_file_path(&dir.to_string_lossy()), None);
+        assert_eq!(local_existing_path(&file.to_string_lossy()), Some(file.clone()));
+        assert_eq!(local_existing_path(&dir.to_string_lossy()), Some(dir.clone()));
+        let (flabel, furl) = file_link_pair(&file).unwrap();
+        assert_eq!(flabel, "sample (v1).csv");
+        assert!(furl.starts_with("file:///") && furl.ends_with("sample%20%28v1%29.csv"), "{furl}");
+        assert_eq!(local_link_pair(&file).unwrap().0, "sample (v1).csv");
+        assert_eq!(local_link_pair(&dir).unwrap().0, clean_shown_path(&dir));
         let _ = fdl_core::vfs::remove_dir_all(&dir);
     }
 }

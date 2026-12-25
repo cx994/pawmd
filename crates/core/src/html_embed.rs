@@ -261,21 +261,29 @@ pub fn prepare_html(raw: &str, opts: &PrepareOptions<'_>) -> Result<PreparedHtml
     let mut has_figure_fit = false;
 
     if let (Some(raw_sel), Some(sel_list)) = (selector, parsed_sel.as_ref()) {
-        let Some(target) = find_first_match(&dom.0.document, sel_list) else {
-            return Err(PrepareError::SelectorNotFound(raw_sel.to_string()));
-        };
-        let t_tag = tag_name(&target).unwrap_or_default();
-        let t_id = get_attr(&target, "id");
-        matched_summary = Some(match t_id {
-            Some(id) if !id.is_empty() => format!("{t_tag}#{id}"),
-            _ => t_tag,
-        });
+        let raw_parts = split_selector_list(raw_sel);
+        let targets = find_targets_for_list(&dom.0.document, sel_list, &raw_parts)?;
+        matched_summary = Some(summarize_targets(&targets));
 
         let style_text = collect_style_text(&dom.0.document);
         let overlay_hints = extract_fixed_overlay_selectors(&style_text);
-        mark_isolation_tree(&target, &overlay_hints);
-        has_figure_fit = mark_visual_figure_fit(&target);
+        for target in &targets {
+            mark_isolation_tree(target, &overlay_hints);
+        }
+        if targets.len() == 1 {
+            has_figure_fit = mark_visual_figure_fit(&targets[0]);
+        } else {
+            if let Some(body) = find_tag(&dom.0.document, "body") {
+                set_attr(&body, "data-paw-embed-multi", "1");
+            }
+            for target in &targets {
+                normalize_target_svgs(target);
+            }
+        }
         extra_css.push_str(ISOLATION_CSS);
+        if targets.len() > 1 {
+            extra_css.push_str(MULTI_TARGET_CSS);
+        }
     } else {
         extra_css.push_str(FULL_PAGE_CSS);
         if let Some(body) = find_tag(&dom.0.document, "body") {
@@ -403,18 +411,95 @@ pub fn check_selector(raw: &str, selector: Option<&str>) -> Result<Option<String
     match_selector_in_dom(&dom.0.document, selector)
 }
 
+/// Split a comma-separated CSS selector list at top-level commas (respecting quotes/brackets/parens).
+pub fn split_selector_list(input: &str) -> Vec<String> {
+    split_top_level(input, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn match_selector_in_dom(doc: &Handle, selector: Option<&str>) -> Result<Option<String>, PrepareError> {
     match selector.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             let sel = parse_selector_list(s).ok_or_else(|| PrepareError::InvalidSelector(s.to_string()))?;
-            let target = find_first_match(doc, &sel).ok_or_else(|| PrepareError::SelectorNotFound(s.to_string()))?;
-            let t = tag_name(&target).unwrap_or_default();
-            Ok(Some(match get_attr(&target, "id").filter(|id| !id.is_empty()) {
-                Some(id) => format!("{t}#{id}"),
-                None => t,
-            }))
+            let raw_parts = split_selector_list(s);
+            let targets = find_targets_for_list(doc, &sel, &raw_parts)?;
+            Ok(Some(summarize_targets(&targets)))
         }
         None => Ok(None),
+    }
+}
+
+fn summarize_targets(targets: &[Handle]) -> String {
+    let first = &targets[0];
+    let t = tag_name(first).unwrap_or_default();
+    let head = match get_attr(first, "id").filter(|id| !id.is_empty()) {
+        Some(id) => format!("{t}#{id}"),
+        None => t,
+    };
+    if targets.len() > 1 {
+        format!("{head} (+{} more)", targets.len() - 1)
+    } else {
+        head
+    }
+}
+
+fn is_strict_descendant(node: &Handle, ancestor: &Handle) -> bool {
+    let mut cur = parent_of(node);
+    while let Some(p) = cur {
+        if std::rc::Rc::ptr_eq(&p, ancestor) {
+            return true;
+        }
+        cur = parent_of(&p);
+    }
+    false
+}
+
+fn find_targets_for_list(root: &Handle, sels: &[ComplexSelector], raw_parts: &[String]) -> Result<Vec<Handle>, PrepareError> {
+    let mut matched = Vec::with_capacity(sels.len());
+    for (idx, sel) in sels.iter().enumerate() {
+        let Some(node) = find_first_match(root, std::slice::from_ref(sel)) else {
+            let label = raw_parts.get(idx).cloned().unwrap_or_default();
+            return Err(PrepareError::SelectorNotFound(label));
+        };
+        if !matched.iter().any(|m| std::rc::Rc::ptr_eq(m, &node)) {
+            matched.push(node);
+        }
+    }
+    if matched.len() <= 1 {
+        return Ok(matched);
+    }
+    // Drop redundant targets already contained inside another selected target so
+    // ancestor isolation never hides sibling children inside the outer target.
+    let kept: Vec<Handle> = matched
+        .iter()
+        .enumerate()
+        .filter(|(i, node)| {
+            !matched
+                .iter()
+                .enumerate()
+                .any(|(j, other)| *i != j && is_strict_descendant(node, other))
+        })
+        .map(|(_, node)| node.clone())
+        .collect();
+    Ok(kept)
+}
+
+fn normalize_target_svgs(root: &Handle) {
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        if tag_name(&node).as_deref() == Some("svg") {
+            if !is_tiny_icon_graphic(&node) {
+                normalize_svg_for_fit(&node);
+            }
+            continue;
+        }
+        for c in node.children.borrow().iter().rev() {
+            stack.push(c.clone());
+        }
     }
 }
 
@@ -469,6 +554,19 @@ body { padding: 12px 18px !important; box-sizing: border-box !important; }\
   margin: 0 auto !important;\
   max-width: 100% !important;\
   box-sizing: border-box !important;\
+}\
+";
+
+const MULTI_TARGET_CSS: &str = "\
+body[data-paw-embed-multi=\"1\"] [data-paw-embed-target] {\
+  margin: 0 auto 16px auto !important;\
+  max-width: 100% !important;\
+  box-sizing: border-box !important;\
+}\
+body[data-paw-embed-multi=\"1\"] [data-paw-embed-target] svg,\
+body[data-paw-embed-multi=\"1\"] [data-paw-embed-target] img,\
+body[data-paw-embed-multi=\"1\"] [data-paw-embed-target] canvas {\
+  max-width: 100% !important;\
 }\
 ";
 

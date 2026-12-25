@@ -206,6 +206,28 @@ fn html_isolation_keeps_tooltip_and_rejects_missing_selector() {
     let tbl_body = tbl_iso.html.split("<body").nth(1).unwrap_or("");
     assert!(!tbl_body.contains("data-paw-embed-fit=\"figure\""), "table section must not get figure-fit attribute");
     assert!(tbl_iso.html.contains("overflow: auto !important;"));
+
+    // Multi-selector isolation merges multiple regions into one document with one frame.
+    let multi = prepare_html(html, &PrepareOptions { selector: Some("#fig-chart, #sec-tbl"), allow_scripts: false, presentation_fit: false }).unwrap();
+    assert!(multi.html.contains("data-paw-embed-multi=\"1\""));
+    assert_eq!(multi.html.matches("data-paw-embed-target=\"1\"").count(), 2);
+    assert!(multi.html.contains("data-paw-embed-overlay=\"1\""));
+    assert!(multi.matched_summary.as_deref() == Some("figure#fig-chart (+1 more)"));
+
+    // Nested ancestor+descendant pair collapses to the outer target so its siblings stay visible.
+    let nested = prepare_html(html, &PrepareOptions { selector: Some("#sec-tbl, #sec-tbl table"), allow_scripts: false, presentation_fit: false }).unwrap();
+    assert_eq!(nested.html.matches("data-paw-embed-target=\"1\"").count(), 1);
+    assert!(!nested.html.contains("data-paw-embed-multi=\"1\""));
+
+    // Partial missing selector in comma list MUST fail closed.
+    let partial_err = prepare_html(html, &PrepareOptions { selector: Some("#fig-chart, #does-not-exist"), allow_scripts: false, presentation_fit: false }).unwrap_err();
+    assert_eq!(partial_err, PrepareError::SelectorNotFound("#does-not-exist".into()));
+
+    // Selector splitter respects commas inside attribute values.
+    assert_eq!(
+        fdl_core::html_embed::split_selector_list(r#"[data-k="a,b"], #fig-chart , #sec-tbl"#),
+        vec![r#"[data-k="a,b"]"#.to_string(), "#fig-chart".to_string(), "#sec-tbl".to_string()]
+    );
 }
 
 #[test]

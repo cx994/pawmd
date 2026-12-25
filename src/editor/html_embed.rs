@@ -87,6 +87,16 @@ pub(super) struct PickedRegion {
     pub label: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickerMultiLayout {
+    /// Merge all picked regions into one single HTML card (one border & header).
+    SingleFrame,
+    /// Insert each picked region as its own stacked HTML card.
+    Stack,
+    /// Arrange picked regions side-by-side in 2 columns.
+    TwoCol,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct HtmlResizeDrag {
     pub block_id: BlockId,
@@ -96,6 +106,7 @@ pub(super) struct HtmlResizeDrag {
     pub start_y: f32,
     pub start_w: f32,
     pub start_h: f32,
+    pub default_w: f32,
     pub max_w: f32,
     pub mul_x: f32,
     pub current_w: f32,
@@ -113,7 +124,7 @@ pub(super) struct RegionPickerModal {
     pub chain_idx: usize,
     pub candidates: Vec<HtmlCandidate>,
     pub queued: Vec<PickedRegion>,
-    pub two_col: bool,
+    pub multi_layout: PickerMultiLayout,
     pub can_two_col: bool,
     pub view: Option<PickerView>,
     pub visual_requested: bool,
@@ -142,6 +153,8 @@ pub(super) struct HtmlEmbedUi {
     pub(super) viewport: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// Active width/height/corner resize drag on an HTML embed frame.
     pub(super) resize: Option<HtmlResizeDrag>,
+    /// View-only size overrides used while reading mode is active (never mutates read-only doc).
+    pub(super) session_sizes: HashMap<BlockId, (Option<f32>, Option<f32>)>,
     pub(super) insert_modal: Option<InsertHtmlModal>,
     pub(super) picker_modal: Option<RegionPickerModal>,
     pub(super) script_confirm: Option<ScriptConfirmModal>,
@@ -309,18 +322,36 @@ impl R<'_> {
         let ed = self.ed;
         let id = b.id;
         let container_w = if env.width > 0. { env.width } else { ed.content_width() };
-        let max_w = container_w.max(HtmlEmbed::MIN_WIDTH);
+        let (bl, br) = if env.root { ed.bleed() } else { (0., 0.) };
+        let max_w = match b.align {
+            Align::Center => (container_w + 2. * bl.min(br)).max(container_w),
+            _ => (container_w + bl + br).max(container_w),
+        }
+        .clamp(HtmlEmbed::MIN_WIDTH, HtmlEmbed::MAX_WIDTH);
         let drag = ed.html_embed.resize.filter(|r| r.block_id == id);
+        let session_sz = ed.read_only.then(|| ed.html_embed.session_sizes.get(&id).copied()).flatten();
+        let saved_w = session_sz.map(|(w, _)| w).unwrap_or(h.width);
+        let saved_h = session_sz.map(|(_, ht)| ht).unwrap_or(h.height);
         let frame_w = drag
             .map(|r| r.current_w)
-            .or(h.width)
+            .or(saved_w)
             .unwrap_or(container_w)
             .clamp(HtmlEmbed::MIN_WIDTH, max_w);
         let frame_h = drag
             .map(|r| r.current_h)
-            .or(h.height)
+            .or(saved_h)
             .unwrap_or(HtmlEmbed::DEFAULT_HEIGHT)
             .clamp(HtmlEmbed::MIN_HEIGHT, HtmlEmbed::MAX_HEIGHT);
+        let card_ml = if frame_w > container_w {
+            let over = frame_w - container_w;
+            match b.align {
+                Align::Center => -(over / 2.),
+                Align::Right => -(over.min(bl)),
+                Align::Left | Align::Justify => -(over - over.min(br)).min(bl),
+            }
+        } else {
+            0.
+        };
         let width = frame_w;
         let mul_x = if b.align == Align::Center { 2. } else { 1. };
         let is_active = !self.ghost && ed.html_embed.active.as_ref().is_some_and(|a| a.block_id == id);
@@ -421,9 +452,11 @@ impl R<'_> {
         });
 
         let header_title = h.header_title();
-        let sel_badge_text = match h.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => s.to_string(),
-            None => crate::settings::tr("整页", "Full page").to_string(),
+        let sel_parts = h.selector.as_deref().map(fdl_core::html_embed::split_selector_list).unwrap_or_default();
+        let sel_badge_text = match sel_parts.len() {
+            0 => crate::settings::tr("整页", "Full page").to_string(),
+            1 => sel_parts[0].clone(),
+            n => crate::localized_format!("{} 个选区", "{} regions", n),
         };
         let show_sel_badge = sel_badge_text != header_title;
 
@@ -644,9 +677,13 @@ impl R<'_> {
                 .bg(Theme::bg_body())
                 .text_size(px(12.5))
                 .text_color(if err_msg.is_some() { Theme::danger() } else { Theme::text_caption() })
-                .child(err_msg.unwrap_or_else(|| {
-                    crate::settings::tr("交互网页加载中… 按 Esc 退出交互", "Loading interactive HTML… Press Esc to leave").into()
-                }))
+                .child(if drag.is_some() {
+                    crate::localized_format!("调整尺寸中… {:.0} × {:.0}", "Resizing… {:.0} × {:.0}", frame_w, frame_h)
+                } else {
+                    err_msg.unwrap_or_else(|| {
+                        crate::settings::tr("交互网页加载中… 按 Esc 退出交互", "Loading interactive HTML… Press Esc to leave").into()
+                    })
+                })
                 .into_any_element()
         } else if let Some(err) = &prepare_err {
             let msg = match err {
@@ -731,16 +768,17 @@ impl R<'_> {
         let right_resize_edge = (!self.ghost).then(|| {
             div()
                 .id(("html-resize-w", id.0))
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
+                .flex_none()
                 .w(px(7.))
+                .h_full()
+                .border_l_1()
+                .border_color(color::border().opacity(0.45))
+                .bg(color::muted().opacity(0.35))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(|s| s.bg(theme::ca(crate::theme::craft::N1000, 0.06)))
+                .hover(|s| s.bg(theme::ca(crate::theme::craft::N1000, 0.08)))
                 .child(div().w(px(2.5)).h(px(28.)).rounded_full().bg(color::border()))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |e, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -748,9 +786,6 @@ impl R<'_> {
                     if ev.click_count >= 2 {
                         e.set_html_embed_size(id, Some(None), None, window, cx);
                         return;
-                    }
-                    if e.html_embed.active.is_some() {
-                        e.deactivate_html_embed(window, cx);
                     }
                     e.html_embed.resize = Some(HtmlResizeDrag {
                         block_id: id,
@@ -760,6 +795,7 @@ impl R<'_> {
                         start_y: f32::from(ev.position.y),
                         start_w: frame_w,
                         start_h: frame_h,
+                        default_w: container_w,
                         max_w,
                         mul_x,
                         current_w: frame_w,
@@ -795,9 +831,6 @@ impl R<'_> {
                                 e.set_html_embed_size(id, None, Some(None), window, cx);
                                 return;
                             }
-                            if e.html_embed.active.is_some() {
-                                e.deactivate_html_embed(window, cx);
-                            }
                             e.html_embed.resize = Some(HtmlResizeDrag {
                                 block_id: id,
                                 axis_x: false,
@@ -806,6 +839,7 @@ impl R<'_> {
                                 start_y: f32::from(ev.position.y),
                                 start_w: frame_w,
                                 start_h: frame_h,
+                                default_w: container_w,
                                 max_w,
                                 mul_x,
                                 current_w: frame_w,
@@ -832,9 +866,6 @@ impl R<'_> {
                                 e.set_html_embed_size(id, Some(None), Some(None), window, cx);
                                 return;
                             }
-                            if e.html_embed.active.is_some() {
-                                e.deactivate_html_embed(window, cx);
-                            }
                             e.html_embed.resize = Some(HtmlResizeDrag {
                                 block_id: id,
                                 axis_x: true,
@@ -843,6 +874,7 @@ impl R<'_> {
                                 start_y: f32::from(ev.position.y),
                                 start_w: frame_w,
                                 start_h: frame_h,
+                                default_w: container_w,
                                 max_w,
                                 mul_x,
                                 current_w: frame_w,
@@ -875,7 +907,9 @@ impl R<'_> {
         let card = div()
             .id(("html-embed-card", id.0))
             .relative()
+            .flex_none()
             .w(px(frame_w))
+            .when(card_ml != 0., |d| d.ml(px(card_ml)))
             .rounded(px(crate::design::R))
             .border_1()
             .border_color(border)
@@ -902,9 +936,9 @@ impl R<'_> {
                             .h_full()
                             .overflow_hidden()
                             .child(body)
-                            .children(content_recorder)
-                            .children(right_resize_edge),
-                    ),
+                            .children(content_recorder),
+                    )
+                    .children(right_resize_edge),
             )
             .children(resize_bar)
             .when(drag.is_some(), |d| {
@@ -934,7 +968,7 @@ impl R<'_> {
             .w_full()
             .flex()
             .font_family(theme::DOC_UI_FONT)
-            .map(|d| match b.align {
+            .when(frame_w <= container_w, |d| match b.align {
                 Align::Left | Align::Justify => d.justify_start(),
                 Align::Center => d.justify_center(),
                 Align::Right => d.justify_end(),
@@ -1011,6 +1045,7 @@ impl Editor {
             || self.slash.is_some()
             || self.find.is_some()
             || self.has_modal()
+            || self.html_embed.resize.is_some()
             || self.board_block_open()
             || self.table_block_open();
         let mut stale_reason: Option<&'static str> = None;
@@ -1159,6 +1194,18 @@ impl Editor {
             self.core.insert_blocks(blocks);
         }
         self.changed_preserving_viewport(window, cx);
+    }
+
+    /// Apply an HTML embed size change made during fullscreen presentation mode.
+    pub fn set_html_size_from_presentation(
+        &mut self,
+        block_id: BlockId,
+        width: Option<Option<f32>>,
+        height: Option<Option<f32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_html_embed_size(block_id, width, height, window, cx);
     }
 
     /// Apply a static cover selector update made from PresentationView's bookmark sidebar.
@@ -1362,8 +1409,8 @@ impl Editor {
     fn end_html_embed_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.html_embed.resize.take() else { return };
         let new_w = if r.axis_x && (r.current_w - r.start_w).abs() >= 2. {
-            // Snapping near the full column width clears explicit width back to auto-fill.
-            Some(if r.current_w >= r.max_w - 6. { None } else { Some(r.current_w.round()) })
+            // Snapping near the default column width clears explicit width back to auto-fill.
+            Some(if (r.current_w - r.default_w).abs() <= 6. { None } else { Some(r.current_w.round()) })
         } else {
             None
         };
@@ -1374,6 +1421,7 @@ impl Editor {
         };
         if new_w.is_none() && new_h.is_none() {
             cx.notify();
+            window.refresh();
             return;
         }
         self.set_html_embed_size(r.block_id, new_w, new_h, window, cx);
@@ -1388,12 +1436,21 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let Some(BlockKind::HtmlEmbed(mut h)) = self.core.kind_of(id).cloned() else { return };
+        if self.read_only {
+            let entry = self.html_embed.session_sizes.entry(id).or_insert((h.width, h.height));
+            if let Some(w) = width { entry.0 = w; }
+            if let Some(ht) = height { entry.1 = ht; }
+            cx.notify();
+            window.refresh();
+            return;
+        }
         if let Some(w) = width { h.width = w; }
         if let Some(ht) = height { h.height = ht; }
         if self.core.set_html_embed(id, h) {
             self.changed_preserving_viewport(window, cx);
         }
         cx.notify();
+        window.refresh();
     }
 
     // ---- Script Authorization (content-hash bound) ----
@@ -1614,7 +1671,32 @@ impl Editor {
         let raw = String::from_utf8_lossy(&info.bytes);
         let candidates = extract_candidates(&raw);
         let is_append = matches!(mode, PickerMode::AppendAfter(_));
-        let init_sel = if is_append { String::new() } else { embed.selector.clone().unwrap_or_default() };
+        let existing_parts: Vec<String> = if is_append {
+            vec![]
+        } else {
+            embed.selector.as_deref().map(fdl_core::html_embed::split_selector_list).unwrap_or_default()
+        };
+        let init_queued: Vec<PickedRegion> = if existing_parts.len() >= 2 {
+            existing_parts
+                .iter()
+                .map(|sel| {
+                    let lbl = candidates
+                        .iter()
+                        .find(|c| c.selector.trim() == sel.as_str())
+                        .map(|c| c.label.clone());
+                    PickedRegion { selector: sel.clone(), label: lbl }
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let init_sel = if is_append {
+            String::new()
+        } else if existing_parts.len() >= 2 {
+            existing_parts[0].clone()
+        } else {
+            embed.selector.clone().unwrap_or_default()
+        };
         let init_lbl = if is_append { String::new() } else { embed.label.clone().unwrap_or_default() };
         let selector_field = cx.new(|cx| {
             let mut f = TextField::new(crate::settings::tr("CSS 选择器（留空 = 整页）", "CSS selector (empty = full page)"), cx);
@@ -1649,8 +1731,8 @@ impl Editor {
             chain: vec![],
             chain_idx: 0,
             candidates,
-            queued: vec![],
-            two_col: false,
+            queued: init_queued,
+            multi_layout: PickerMultiLayout::SingleFrame,
             can_two_col,
             view: None,
             visual_requested: html_webview::runtime().available(),
@@ -1780,13 +1862,14 @@ impl Editor {
     }
 
     fn commit_html_region_picker(&mut self, whole_page: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, mode, path, queued, two_col, cur_sel, cur_lbl)) = self.html_embed.picker_modal.as_ref().map(|p| {
+        let Some((id, mode, path, queued, multi_layout, can_two_col, cur_sel, cur_lbl)) = self.html_embed.picker_modal.as_ref().map(|p| {
             (
                 p.block_id,
                 p.mode,
                 p.path.clone(),
                 p.queued.clone(),
-                p.two_col && p.can_two_col,
+                p.multi_layout,
+                p.can_two_col,
                 p.selector_field.read(cx).text.trim().to_string(),
                 p.label_field.read(cx).text.trim().to_string(),
             )
@@ -1795,11 +1878,11 @@ impl Editor {
         };
 
         let regions: Vec<PickedRegion> = if whole_page {
-            vec![PickedRegion { selector: String::new(), label: (!cur_lbl.is_empty()).then_some(cur_lbl) }]
+            vec![PickedRegion { selector: String::new(), label: (!cur_lbl.is_empty()).then_some(cur_lbl.clone()) }]
         } else if !queued.is_empty() {
             queued
         } else {
-            vec![PickedRegion { selector: cur_sel, label: (!cur_lbl.is_empty()).then_some(cur_lbl) }]
+            vec![PickedRegion { selector: cur_sel, label: (!cur_lbl.is_empty()).then_some(cur_lbl.clone()) }]
         };
 
         if let Ok(info) = html_webview::inspect_cached(&path, None) {
@@ -1836,6 +1919,42 @@ impl Editor {
             h
         };
 
+        let make_merged_embed = |items: &[PickedRegion], keep_size: bool| {
+            let mut h = HtmlEmbed::new(base.src.clone(), base.name.clone());
+            let mut merged_sels: Vec<String> = Vec::new();
+            let mut has_whole = false;
+            for r in items {
+                let parts = fdl_core::html_embed::split_selector_list(&r.selector);
+                if parts.is_empty() {
+                    has_whole = true;
+                    break;
+                }
+                for part in parts {
+                    if !merged_sels.contains(&part) {
+                        merged_sels.push(part);
+                    }
+                }
+            }
+            h.selector = (!has_whole && !merged_sels.is_empty()).then(|| merged_sels.join(", "));
+            h.label = if !cur_lbl.is_empty() {
+                Some(cur_lbl.clone())
+            } else if items.len() == 1 {
+                items[0].label.clone()
+            } else {
+                None
+            };
+            if keep_size {
+                h.width = base.width;
+                h.height = base.height;
+            } else {
+                h.height = base.height;
+            }
+            h
+        };
+
+        let two_col = multi_layout == PickerMultiLayout::TwoCol && can_two_col;
+        let single_frame = multi_layout == PickerMultiLayout::SingleFrame;
+
         let pack_blocks = |items: &[PickedRegion], grid: bool| -> Vec<Block> {
             if grid && items.len() >= 2 {
                 items
@@ -1865,8 +1984,8 @@ impl Editor {
 
         let changed = match mode {
             PickerMode::Replace(target_id) => {
-                if regions.len() == 1 {
-                    let h = make_embed(&regions[0], true);
+                if regions.len() == 1 || single_frame {
+                    let h = make_merged_embed(&regions, true);
                     self.core.set_html_embed(target_id, h)
                 } else if two_col {
                     let blocks = pack_blocks(&regions, true);
@@ -1894,7 +2013,11 @@ impl Editor {
                 }
             }
             PickerMode::AppendAfter(target_id) => {
-                let blocks = pack_blocks(&regions, two_col);
+                let blocks = if single_frame {
+                    vec![Block::new(BlockKind::HtmlEmbed(make_merged_embed(&regions, false)), RichText::default())]
+                } else {
+                    pack_blocks(&regions, two_col)
+                };
                 let last = blocks.last().map(|b| b.id);
                 self.core.begin_group();
                 self.core.insert_blocks_at(blocks, target_id, DropPlace::After);
@@ -1912,11 +2035,12 @@ impl Editor {
                 self.deactivate_html_embed(window, cx);
             }
             if regions.len() > 1 {
-                self.toast_kind(
-                    ToastKind::Success,
-                    &crate::localized_format!("已添加 {} 个 HTML 区域", "Inserted {} HTML regions", regions.len()),
-                    cx,
-                );
+                let msg = if single_frame {
+                    crate::localized_format!("已合并展示 {} 个 HTML 选区", "Merged {} HTML regions into one frame", regions.len())
+                } else {
+                    crate::localized_format!("已添加 {} 个 HTML 区域", "Inserted {} HTML regions", regions.len())
+                };
+                self.toast_kind(ToastKind::Success, &msg, cx);
             }
             self.changed_preserving_viewport(window, cx);
         }
@@ -2174,7 +2298,7 @@ impl Editor {
             let can_down = p.chain_idx > 0;
             let is_append = matches!(p.mode, PickerMode::AppendAfter(_));
             let queued_len = p.queued.len();
-            let two_col = p.two_col && p.can_two_col;
+            let multi_layout = p.multi_layout;
             let picked_summary = p.chain.get(p.chain_idx).map(|n| format!("{} ({:.0}×{:.0})", n.label, n.width, n.height));
             let title = if is_append {
                 crate::settings::tr("从同一 HTML 添加更多区域", "Add More Regions from This HTML")
@@ -2182,10 +2306,16 @@ impl Editor {
                 crate::settings::tr("可视化选择 HTML 区域", "Pick HTML Region")
             };
             let desc = crate::settings::tr(
-                "在下方页面直接点击图、表或容器（脚本已禁用），可点「+ 加入列表」一次挑选多个不同区域，也可在文档中拖曳右边缘/底边/右下角调整画框大小。",
-                "Click any chart, table, or container below (scripts disabled). Click + Add to List to pick multiple regions in one pass, and drag the card edges or corner to resize.",
+                "在下方页面直接点击图、表或容器（脚本已禁用），可点「+ 加入列表」多选多个区域合并展示在同一画框内，也可拖曳画框边缘或右下角自由调整大小。",
+                "Click any chart, table, or container below (scripts disabled). Click + Add to List to merge multiple regions into one frame, and drag the card edges or corner to resize.",
             );
-            let apply_label: SharedString = if queued_len > 0 {
+            let apply_label: SharedString = if queued_len >= 2 && multi_layout == PickerMultiLayout::SingleFrame {
+                if is_append {
+                    crate::localized_format!("合并插入 {} 个选区", "Insert {} Regions in One Frame", queued_len).into()
+                } else {
+                    crate::localized_format!("合并应用 {} 个选区", "Apply {} Regions in One Frame", queued_len).into()
+                }
+            } else if queued_len > 0 {
                 if is_append {
                     crate::localized_format!("插入 {} 个区域", "Insert {} Regions", queued_len).into()
                 } else {
@@ -2406,25 +2536,36 @@ impl Editor {
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap(px(6.))
-                                                                .when(queued_len >= 2 && p.can_two_col, |r| {
+                                                                .when(queued_len >= 2, |r| {
                                                                     r.child(
-                                                                        if !two_col { Button::primary("html-layout-stack") } else { Button::outline("html-layout-stack") }
+                                                                        if multi_layout == PickerMultiLayout::SingleFrame { Button::primary("html-layout-single") } else { Button::outline("html-layout-single") }
                                                                             .sized(ButtonSize::Xs)
-                                                                            .label(crate::settings::tr("纵向逐块", "Stack"))
+                                                                            .label(crate::settings::tr("合并单框", "Single Frame"))
                                                                             .on_click(cx.listener(|e, _, _, cx| {
-                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.two_col = false; }
+                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.multi_layout = PickerMultiLayout::SingleFrame; }
                                                                                 cx.notify();
                                                                             })),
                                                                     )
                                                                     .child(
-                                                                        if two_col { Button::primary("html-layout-grid") } else { Button::outline("html-layout-grid") }
+                                                                        if multi_layout == PickerMultiLayout::Stack { Button::primary("html-layout-stack") } else { Button::outline("html-layout-stack") }
                                                                             .sized(ButtonSize::Xs)
-                                                                            .label(crate::settings::tr("并排双列", "2 Columns"))
+                                                                            .label(crate::settings::tr("拆分多块", "Separate Cards"))
                                                                             .on_click(cx.listener(|e, _, _, cx| {
-                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.two_col = true; }
+                                                                                if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.multi_layout = PickerMultiLayout::Stack; }
                                                                                 cx.notify();
                                                                             })),
                                                                     )
+                                                                    .when(p.can_two_col, |r2| {
+                                                                        r2.child(
+                                                                            if multi_layout == PickerMultiLayout::TwoCol { Button::primary("html-layout-grid") } else { Button::outline("html-layout-grid") }
+                                                                                .sized(ButtonSize::Xs)
+                                                                                .label(crate::settings::tr("并排双列", "2 Columns"))
+                                                                                .on_click(cx.listener(|e, _, _, cx| {
+                                                                                    if let Some(pm) = e.html_embed.picker_modal.as_mut() { pm.multi_layout = PickerMultiLayout::TwoCol; }
+                                                                                    cx.notify();
+                                                                                })),
+                                                                        )
+                                                                    })
                                                                 })
                                                                 .child(
                                                                     Button::ghost("html-queue-clear")

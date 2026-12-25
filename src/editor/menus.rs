@@ -26,6 +26,7 @@ pub enum SlashKind {
     Button,
     File,
     Folder,
+    FileLink,
     Reminder,
     Board,
     DataTable,
@@ -169,6 +170,13 @@ pub const SLASH_ITEMS: &[SlashItem] = &[
         icon: "folder-input", color: WATHET,
         group: 1,
         keywords: &["文件夹", "目录", "路径", "wenjianjia", "wjj", "mulu", "ml", "lujing", "lj", "folder", "directory", "dir", "path"],
+    },
+    SlashItem {
+        kind: SlashKind::FileLink,
+        label: "文件链接",
+        icon: "file-text", color: WATHET,
+        group: 1,
+        keywords: &["文件链接", "文件超链接", "本地文件", "超链接", "wenjianlianjie", "wjlj", "wenjianchaolianjie", "file-link", "filelink", "hyperlink", "local-file", "file"],
     },
     SlashItem { kind: SlashKind::Table, label: "表格", icon: "table", color: TEAL, group: 1, keywords: &["table", "biaoge", "bg"] },
     SlashItem {
@@ -445,7 +453,7 @@ mod tests {
             assert!(pinyin(it.label).is_some(), "{} has a character PINYIN lacks", it.label);
         }
         assert_eq!(pinyin("表格").as_deref(), Some("biaoge"));
-        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wenjianj", "文件夹"), ("wjj", "文件夹"), ("folder", "文件夹"), ("yytp", "引用图片"), ("yuantu", "引用图片")] {
+        for (q, want) in [("biao", "表格"), ("biaog", "表格"), ("fenl", "分栏"), ("daoji", "倒计时"), ("gaoliang", "高亮块"), ("shujuk", "数据库"), ("wenjianj", "文件夹"), ("wjj", "文件夹"), ("folder", "文件夹"), ("wenjianl", "文件链接"), ("wjlj", "文件链接"), ("file-link", "文件链接"), ("yytp", "引用图片"), ("yuantu", "引用图片")] {
             let r = filter_slash(q);
             assert!(r.iter().any(|i| SLASH_ITEMS[*i].label == want), "{q} should find {want}");
         }
@@ -458,8 +466,8 @@ mod tests {
         assert_eq!(SLASH_ITEMS[r[0]].label, "表格");
         let r = filter_slash("cy");
         assert!(r.iter().all(|i| SLASH_ITEMS[*i].group == 1));
-        // 子页面列表 left the menu with folders (pages no longer hold pages); 引用图片, 文件夹, 嵌入 HTML and 演示分页线 joined 常用.
-        assert_eq!(r.len(), 14);
+        // 子页面列表 left the menu with folders (pages no longer hold pages); 引用图片, 文件夹, 文件链接, 嵌入 HTML and 演示分页线 joined 常用.
+        assert_eq!(r.len(), 15);
         assert!(filter_slash("zzz").is_empty());
         assert_eq!(SLASH_ITEMS[filter_slash("djs")[0]].label, "倒计时");
         let r = filter_slash("list");

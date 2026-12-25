@@ -410,27 +410,47 @@ pub fn collect_html_bookmarks(
     current_label: Option<&str>,
     raw_html: &str,
 ) -> Vec<HtmlBookmarkItem> {
-    let cur_sel = current_selector.map(str::trim).filter(|s| !s.is_empty());
+    let cur_parts: Vec<String> = current_selector
+        .map(fdl_core::html_embed::split_selector_list)
+        .unwrap_or_default();
+    let candidates = fdl_core::html_embed::extract_candidates(raw_html);
+    let cand_label = |sel: &str| -> Option<String> {
+        candidates.iter().find(|c| c.selector.trim() == sel).map(|c| {
+            c.label
+                .strip_prefix('<')
+                .and_then(|rest| rest.split_once("> "))
+                .map(|(_, txt)| txt.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| c.label.clone())
+        })
+    };
     let mut items = vec![HtmlBookmarkItem {
         selector: None,
         label: crate::settings::tr("整页顶部", "Top of Page").to_string(),
         pinned: true,
-        is_current_cover: cur_sel.is_none(),
+        is_current_cover: cur_parts.is_empty(),
     }];
     let mut seen: HashSet<String> = HashSet::new();
 
-    if let Some(sel) = cur_sel {
-        seen.insert(sel.to_string());
-        let label = current_label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(sel)
-            .to_string();
+    for (idx, sel) in cur_parts.iter().enumerate() {
+        if !seen.insert(sel.clone()) {
+            continue;
+        }
+        let label = if cur_parts.len() == 1 {
+            current_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| cand_label(sel))
+                .unwrap_or_else(|| sel.clone())
+        } else {
+            cand_label(sel).unwrap_or_else(|| sel.clone())
+        };
         items.push(HtmlBookmarkItem {
-            selector: Some(sel.to_string()),
+            selector: Some(sel.clone()),
             label,
             pinned: true,
-            is_current_cover: true,
+            is_current_cover: idx == 0,
         });
     }
 
@@ -445,26 +465,32 @@ pub fn collect_html_bookmarks(
         if norm_embed_key(&p) != target_key {
             continue;
         }
-        let Some(sel) = h.selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue };
-        if !seen.insert(sel.to_string()) {
-            continue;
+        let parts = h.selector.as_deref().map(fdl_core::html_embed::split_selector_list).unwrap_or_default();
+        for sel in &parts {
+            if !seen.insert(sel.clone()) {
+                continue;
+            }
+            let label = if parts.len() == 1 {
+                h.label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cand_label(sel))
+                    .unwrap_or_else(|| sel.clone())
+            } else {
+                cand_label(sel).unwrap_or_else(|| sel.clone())
+            };
+            items.push(HtmlBookmarkItem {
+                selector: Some(sel.clone()),
+                label,
+                pinned: true,
+                is_current_cover: false,
+            });
         }
-        let label = h
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(sel)
-            .to_string();
-        items.push(HtmlBookmarkItem {
-            selector: Some(sel.to_string()),
-            label,
-            pinned: true,
-            is_current_cover: false,
-        });
     }
 
-    for cand in fdl_core::html_embed::extract_candidates(raw_html) {
+    for cand in candidates {
         let sel = cand.selector.trim();
         if sel.is_empty() || !seen.insert(sel.to_string()) {
             continue;
@@ -1425,8 +1451,8 @@ mod win {
     ) -> Result<Vec<u8>, String> {
         let raw_html = String::from_utf8_lossy(&html_bytes).into_owned();
         let (shell_url, routes) = build_sandboxed_routes(&raw_html, selector.as_deref(), allow_scripts, presentation_fit)?;
-        let w = width.clamp(240, 1600) as i32;
-        let h = height.clamp(120, 1200) as i32;
+        let w = width.clamp(240, 1920) as i32;
+        let h = height.clamp(120, 1800) as i32;
         let preview_scale: f64 = 1.5;
         let phys_w = ((w as f64) * preview_scale).round() as i32;
         let phys_h = ((h as f64) * preview_scale).round() as i32;
@@ -1547,10 +1573,13 @@ mod win {
             }
             let raw_html = String::from_utf8_lossy(&html_bytes).into_owned();
             let bm_refs: Vec<&str> = bookmarks.iter().map(String::as_str).collect();
+            let initial_first = initial_selector
+                .as_deref()
+                .and_then(|s| fdl_core::html_embed::split_selector_list(s).into_iter().next());
             let prepared = prepare_interactive_html(
                 &raw_html,
                 &bm_refs,
-                initial_selector.as_deref(),
+                initial_first.as_deref(),
                 allow_scripts,
                 presentation_fit,
             )
@@ -1570,9 +1599,8 @@ mod win {
                 anchors.push(a.anchor_id);
                 bookmark_indices.insert(a.selector, idx);
             }
-            let initial_url = match initial_selector
+            let initial_url = match initial_first
                 .as_deref()
-                .map(str::trim)
                 .and_then(|s| bookmark_indices.get(s).copied())
             {
                 Some(idx) => format!("{shell_base}?bm={idx}"),

@@ -1189,7 +1189,7 @@ impl HtmlEmbed {
     pub const MIN_WIDTH: f32 = 280.;
     pub const MAX_WIDTH: f32 = 2400.;
     pub const MIN_HEIGHT: f32 = 160.;
-    pub const MAX_HEIGHT: f32 = 1200.;
+    pub const MAX_HEIGHT: f32 = 2000.;
 
     pub fn new(src: impl Into<String>, name: impl Into<String>) -> Self {
         HtmlEmbed { src: src.into(), name: name.into(), selector: None, label: None, width: None, height: None }

@@ -1863,15 +1863,38 @@ impl Editor {
                     window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                 }
                 window.set_ime_active(!(ime_off && window.is_window_active()));
-                // A pinch over the note zooms its text, as ⌘+ / ⌘− do, and never scrolls it: `PINCH_STEP`
-                // of a pinch is one step (a board or a 数据库 in front keeps its own). ⌘-wheel only scrolls:
-                // zooming on it surprised people (group report, 2026-12-04).
+                // A pinch or Ctrl+wheel over the note zooms its text, as ⌘+ / ⌘− do, and never scrolls it:
+                // `PINCH_STEP` of a pinch is one step (a board, image lightbox, or 数据库 in front keeps its own).
                 const PINCH_STEP: f32 = 0.08;
                 let e = entity.clone();
                 window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) { return }
                     cx.stop_propagation();
                     e.update(cx, |ed, cx| ed.zoom_gesture(ev.delta / PINCH_STEP, window, cx));
+                });
+                let e = entity.clone();
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture
+                        || !ev.modifiers.control
+                        || ev.modifiers.alt
+                        || !bounds.contains(&ev.position)
+                    {
+                        return;
+                    }
+                    let steps = crate::zoom::wheel_zoom_steps(ev.delta);
+                    if steps == 0. {
+                        return;
+                    }
+                    let busy = {
+                        let ed = e.read(cx);
+                        ed.board_block_open() || ed.table_block_open() || ed.viewer_open() || ed.has_modal()
+                    };
+                    if busy {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    e.update(cx, |ed, cx| ed.zoom_gesture(steps, window, cx));
                 });
                 // Links point (`cursor: pointer`).
                 for h in &link_hitboxes {

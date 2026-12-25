@@ -1263,6 +1263,7 @@ impl Editor {
             SlashKind::LinkedImage => return self.pick_linked_image(window, cx),
             SlashKind::File => self.pick_files(window, cx),
             SlashKind::Folder => return self.pick_folder(window, cx),
+            SlashKind::FileLink => return self.pick_file_link(window, cx),
             SlashKind::Link => {
                 let h = self.core.sel.head;
                 self.open_link_panel(h.block, h.offset..h.offset, false, window, cx);
@@ -2510,11 +2511,11 @@ impl Editor {
             self.open_paste_modal(modal, window, cx);
             return;
         } else {
-            if let Some(dirs) = text.as_deref().filter(|_| rich_target).and_then(|s| {
+            if let Some(paths) = text.as_deref().filter(|_| rich_target).and_then(|s| {
                 s.lines().map(str::trim).filter(|line| !line.is_empty())
-                    .map(super::link::local_folder_path).collect::<Option<Vec<_>>>()
+                    .map(super::link::local_existing_path).collect::<Option<Vec<_>>>()
             }).filter(|paths| !paths.is_empty()) {
-                self.core.paste_blocks(Self::folder_blocks(&dirs));
+                self.core.paste_blocks(Self::local_link_blocks(&paths));
             } else if let Some(s) = text.filter(|s| !s.is_empty()) {
                 self.core.paste_markdown_opts(&s, strip_empty);
             }
@@ -2685,6 +2686,13 @@ impl Editor {
         }
     }
 
+    fn on_insert_file_link(&mut self, _: &k::InsertFileLink, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.core.clear_block_sel();
+            self.run_slash(SlashKind::FileLink, window, cx);
+        }
+    }
+
     fn on_insert_table(&mut self, _: &k::InsertTable, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard(window, cx) {
             self.core.clear_block_sel();
@@ -2833,6 +2841,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_insert_slide_break))
             .on_action(guard(cx, Self::on_insert_html_embed))
             .on_action(guard(cx, Self::on_insert_linked_image))
+            .on_action(guard(cx, Self::on_insert_file_link))
             .on_action(guard(cx, Self::on_insert_table))
             .on_action(guard(cx, Self::on_align_left))
             .on_action(guard(cx, Self::on_align_center))
