@@ -16,6 +16,12 @@ const REAL_FOLDERS: &str = "文档库改为真实文件夹，以标题命名，�
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.17", &[
+        ("HTML 多选区默认合并至单个卡片展示：在选区弹窗中一次选择多个区域时默认合并为单外框、单标题栏展示（不再出现多个重复边框），同时保留「拆分多块 / 并排双列」可选切换，交互书签侧栏自动拆分为可逐个跳转的置顶书签", "Merged multi-picked HTML regions into a single card by default (one frame and header instead of repeated borders), while keeping Separate Cards and 2 Columns as optional layouts and splitting merged selectors into individual pinned bookmarks in interactive mode."),
+        ("演示模式（F5）与文档编辑/阅读/交互模式全面支持 HTML 自由调整大小：演示模式新增右边缘/底边/右下角拖拽缩放（双击重置）并同步记住尺寸；编辑与交互模式拖拽缩放不再强制退出交互，顶层支持向页边距扩宽，高度上限提升至 2000px", "Added free HTML embed resizing across presentation mode (F5) and document edit/reading/interactive modes: drag right edge, bottom bar, or corner (double-click to reset) with persisted sizes, uninterrupted resizing during interactive WebView2 mode, wide margin bleed, and up to 2000px height."),
+        ("新增本地文件超链接功能：支持斜杠命令 /文件链接、右键「插入 → 文件链接」、Ctrl+K 链接面板「选择文件」按钮及粘贴本地文件路径自动生成文件超链接；悬停卡片新增打开文件、在文件管理器中显示与复制路径", "Added local file hyperlinks via /file-link, right-click Insert → File link, a Choose file button in the Ctrl+K link panel, and automatic conversion when pasting local file paths, with Open File, Reveal in Explorer/Finder, and Copy Path in the link hover card."),
+        ("编辑/阅读模式与演示模式新增 Ctrl + 鼠标滚轮缩放：编辑模式按单格滚轮平滑缩放正文字号并自动避让画板/图片查看器/弹窗，演示模式支持 60%–200% 整页等比缩放、底部百分比重置按钮与 Ctrl+0 快捷重置", "Added Ctrl + mouse wheel zooming in both editor/reading mode and presentation mode (60%–200% slide scaling with HUD reset badge and Ctrl+0 reset), cleanly yielding to boards, image lightbox, and modals."),
+    ]),
     ("0.2.16", &[
         ("演示模式新增左上角固定 1 级标题栏：页首 1 级标题自动提升至舞台左上角避免正文重复，正文中间 1 级标题与跨页章节同步显示，无 1 级标题时自动以文档标题兜底", "Pinned the active level-1 heading in the top-left corner during fullscreen presentation: promotes leading H1s without duplicating them, syncs mid-slide and inherited section H1s across slides, and falls back to the document title before any H1."),
         ("演示模式支持收起与展开内容：初始沿用原文档折叠状态且不改动源文件，支持标题、嵌套列表/待办/段落、代码块、高亮块、引用与 HTML 嵌入卡片单块收起展开，并新增底部「收起内容 / 展开内容」按钮与快捷键 C", "Added collapsible content in presentation mode: initializes from the document's fold state without mutating it, supports collapsing headings, nested lists/todos/paragraphs, code blocks, callouts, quotes, and HTML embeds individually, plus a Collapse/Expand button and shortcut C."),
