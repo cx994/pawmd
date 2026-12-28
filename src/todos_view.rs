@@ -4,7 +4,7 @@
 //! navigation.
 
 use crate::app::{View, Workspace};
-use crate::design::{Button, ButtonSize, Card, Checkbox, Field, FieldSize, Segment, Segmented, Separator, Toast, ToastTone, chip, color, focus, geo, icon};
+use crate::design::{Button, ButtonSize, Card, Checkbox, Dialog, Field, FieldSize, Segment, Segmented, Separator, Toast, ToastTone, chip, color, focus, geo, icon, scrim};
 use crate::input::{TextField, TextFieldEvent};
 use crate::reminder_service;
 use crate::settings::tr;
@@ -17,6 +17,65 @@ use std::collections::HashSet;
 const MAX_W: f32 = 860.;
 const PAD_X: f32 = 24.;
 const INLINE_CHIP_MIN_W: f32 = 460.;
+const MAX_DELETE_PREVIEW: usize = 8;
+
+/// Snapshot of one task about to be removed, shown in the pre-delete impact review dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDeletePreview {
+    pub doc_id: String,
+    pub block_ref: String,
+    pub doc_title: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+struct VisibleTaskRow {
+    key: tasks::TaskKey,
+    doc_title: String,
+    text: String,
+    is_todo: bool,
+    context_only: bool,
+}
+
+/// Compute contiguous `Shift`-click selection keys between `anchor` and `target` in visual row order.
+/// Intermediate `context_only` placeholder ancestor rows are skipped unless explicitly clicked as `target`.
+pub(crate) fn range_select_keys(
+    rows: &[(tasks::TaskKey, bool)],
+    anchor: Option<&tasks::TaskKey>,
+    target: &tasks::TaskKey,
+) -> Vec<tasks::TaskKey> {
+    let Some(target_idx) = rows.iter().position(|(k, _)| k == target) else {
+        return Vec::new();
+    };
+    let Some(anchor_idx) = anchor.and_then(|a| rows.iter().position(|(k, _)| k == a)) else {
+        return vec![target.clone()];
+    };
+    let (lo, hi) = if anchor_idx <= target_idx { (anchor_idx, target_idx) } else { (target_idx, anchor_idx) };
+    rows[lo..=hi]
+        .iter()
+        .enumerate()
+        .filter_map(|(off, (k, context_only))| {
+            let idx = lo + off;
+            (!*context_only || idx == target_idx).then(|| k.clone())
+        })
+        .collect()
+}
+
+/// Remove any selected keys or anchor no longer present in `visible_keys`.
+pub(crate) fn prune_stale_selection(
+    selected: &mut HashSet<tasks::TaskKey>,
+    anchor: &mut Option<tasks::TaskKey>,
+    visible_keys: &HashSet<tasks::TaskKey>,
+) -> bool {
+    let before = selected.len();
+    selected.retain(|k| visible_keys.contains(k));
+    let mut pruned = selected.len() != before;
+    if anchor.as_ref().is_some_and(|a| !visible_keys.contains(a)) {
+        *anchor = None;
+        pruned = true;
+    }
+    pruned
+}
 
 fn content_width(viewport_w: f32, sidebar_room: f32) -> f32 {
     ((viewport_w - sidebar_room).clamp(0., MAX_W) - PAD_X * 2.).max(0.)
@@ -236,6 +295,11 @@ pub struct TodosState {
     suppress_time_for: Option<String>,
     subtask_parent: Option<(String, String, String)>,
     collapsed: HashSet<tasks::TaskKey>,
+    batch_mode: bool,
+    selected: HashSet<tasks::TaskKey>,
+    anchor: Option<tasks::TaskKey>,
+    pub(crate) delete_confirm: Option<Vec<PendingDeletePreview>>,
+    visible_rows: Vec<VisibleTaskRow>,
     submitting: bool,
     pub scroll: ScrollHandle,
     attention_cache: AttentionCache,
@@ -243,6 +307,17 @@ pub struct TodosState {
 }
 
 impl TodosState {
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.delete_confirm = None;
+    }
+
+    pub(crate) fn exit_batch(&mut self) {
+        self.batch_mode = false;
+        self.clear_selection();
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| {
             let mut f = TextField::new(tr("快速添加待办（支持 15:00 / 明天 9:00 / #分类）…", "Quick add to-do (e.g. 15:00 / #work)…"), cx);
@@ -273,6 +348,11 @@ impl TodosState {
             suppress_time_for: None,
             subtask_parent: None,
             collapsed: HashSet::new(),
+            batch_mode: false,
+            selected: HashSet::new(),
+            anchor: None,
+            delete_confirm: None,
+            visible_rows: Vec::new(),
             submitting: false,
             scroll: ScrollHandle::new(),
             attention_cache: AttentionCache::default(),
@@ -489,6 +569,198 @@ pub fn render_todo_row(
 }
 
 impl Workspace {
+    fn handle_todo_row_select(&mut self, key: tasks::TaskKey, modifiers: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if modifiers.shift {
+            let visible: Vec<(tasks::TaskKey, bool)> = self.todos.visible_rows.iter().map(|r| (r.key.clone(), r.context_only)).collect();
+            let keys = range_select_keys(&visible, self.todos.anchor.as_ref(), &key);
+            for k in keys {
+                self.todos.selected.insert(k);
+            }
+            if self.todos.anchor.is_none() {
+                self.todos.anchor = Some(key);
+            }
+        } else {
+            if !self.todos.selected.remove(&key) {
+                self.todos.selected.insert(key.clone());
+            }
+            self.todos.anchor = Some(key);
+        }
+        cx.notify();
+    }
+
+    fn select_all_visible_todos(&mut self, cx: &mut Context<Self>) {
+        self.todos.selected.clear();
+        let mut first = None;
+        for row in &self.todos.visible_rows {
+            if row.context_only { continue; }
+            if first.is_none() { first = Some(row.key.clone()); }
+            self.todos.selected.insert(row.key.clone());
+        }
+        if first.is_some() {
+            self.todos.anchor = first;
+        }
+        cx.notify();
+    }
+
+    fn selected_delete_previews(&self) -> Vec<PendingDeletePreview> {
+        self.todos.visible_rows.iter()
+            .filter(|r| self.todos.selected.contains(&r.key))
+            .map(|r| PendingDeletePreview {
+                doc_id: r.key.doc_id.clone(),
+                block_ref: r.key.block_ref.clone(),
+                doc_title: r.doc_title.clone(),
+                text: r.text.clone(),
+            })
+            .collect()
+    }
+
+    fn open_todos_delete_confirm(&mut self, cx: &mut Context<Self>) {
+        let previews = self.selected_delete_previews();
+        if !previews.is_empty() {
+            self.todos.delete_confirm = Some(previews);
+            cx.notify();
+        }
+    }
+
+    fn confirm_todos_batch_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(items) = self.todos.delete_confirm.take() else { return };
+        let pairs: Vec<(String, String)> = items.into_iter().map(|it| (it.doc_id, it.block_ref)).collect();
+        self.todos.exit_batch();
+        cx.notify();
+        if !pairs.is_empty() {
+            cx.defer(move |cx| reminder_service::batch_delete_todos_with_feedback(pairs, false, cx));
+        }
+    }
+
+    pub(crate) fn handle_todos_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.layer_open(window) || self.search_open || self.rename.is_some() || self.todos.tags.open || self.todos.input.read(cx).is_focused(window) {
+            return false;
+        }
+        let m = &ev.keystroke.modifiers;
+        match ev.keystroke.key.as_str() {
+            "escape" if self.todos.batch_mode || !self.todos.selected.is_empty() => {
+                self.todos.exit_batch();
+                cx.notify();
+                true
+            }
+            "delete" if !m.modified() && !self.todos.selected.is_empty() => {
+                self.open_todos_delete_confirm(cx);
+                true
+            }
+            "a" if (m.control || m.platform) && !m.alt && !m.shift => {
+                if !self.todos.visible_rows.is_empty() {
+                    self.select_all_visible_todos(cx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn render_todos_delete_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let items = self.todos.delete_confirm.as_ref()?;
+        let total = items.len();
+        if total == 0 { return None; }
+        let g = geo();
+        let ws_esc = cx.entity().downgrade();
+        let ws_ok = cx.entity().downgrade();
+        let title = crate::localized_count!(total, "删除这 {} 项待办？", "Delete {} task?", "Delete {} tasks?", total);
+        let desc = tr(
+            "将从对应笔记中移除所选条目，未选中的子任务会自动保留（可通过通知一键撤销）。",
+            "Selected items will be removed from their notes. Unselected subtasks are kept and can be undone from the toast.",
+        );
+
+        let mut list_box = div()
+            .id("todos-del-preview-list")
+            .w_full()
+            .max_h(px(264.))
+            .overflow_hidden()
+            .rounded(px(g.button_r))
+            .bg(color::muted_half())
+            .border_1()
+            .border_color(color::border())
+            .flex()
+            .flex_col();
+        let shown = total.min(MAX_DELETE_PREVIEW);
+        for (i, it) in items.iter().take(shown).enumerate() {
+            if i > 0 { list_box = list_box.child(Separator::new()); }
+            let preview_text = if it.text.is_empty() { tr("（无内容）", "(Empty)").to_string() } else { it.text.clone() };
+            list_box = list_box.child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(g.text_xs))
+                    .child(icon("file-text", 12., color::muted_foreground()))
+                    .child(div().flex_none().max_w(px(140.)).truncate().text_color(color::muted_foreground()).child(it.doc_title.clone()))
+                    .child(div().flex_none().text_color(color::muted_foreground()).child("·"))
+                    .child(div().flex_1().min_w_0().truncate().text_color(color::foreground()).child(preview_text)),
+            );
+        }
+        if total > MAX_DELETE_PREVIEW {
+            list_box = list_box
+                .child(Separator::new())
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(g.text_xs))
+                        .text_color(color::muted_foreground())
+                        .child(crate::localized_format!("…等共 {total} 项", "…and more ({total} total)")),
+                );
+        }
+
+        let vw = f32::from(window.viewport_size().width);
+        let dialog_w = if crate::theme::compact(vw) { 460f32.min(vw - 32.) } else { 460. };
+        let dialog = Dialog::alert("todos-batch-delete-confirm")
+            .keys(
+                &self.dialog_focus,
+                move |_: &mut Window, cx: &mut App| { let _ = ws_esc.update(cx, |w, cx| { w.todos.delete_confirm = None; cx.notify(); }); },
+                Some(move |_: &mut Window, cx: &mut App| { let _ = ws_ok.update(cx, |w, cx| w.confirm_todos_batch_delete(cx)); }),
+            )
+            .w(px(dialog_w))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .title(title)
+            .description(desc)
+            .child(list_box)
+            .footer(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::outline("todos-del-confirm-cancel")
+                            .label(tr("取消", "Cancel"))
+                            .on_click(cx.listener(|w, _, _, cx| {
+                                w.todos.delete_confirm = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::destructive("todos-del-confirm-ok")
+                            .label(tr("确认删除", "Delete"))
+                            .autofocus()
+                            .on_click(cx.listener(|w, _, _, cx| w.confirm_todos_batch_delete(cx))),
+                    ),
+            );
+        Some(
+            deferred(
+                scrim()
+                    .id("todos-batch-delete-mask")
+                    .on_mouse_down(MouseButton::Left, cx.listener(|w, _, _, cx| {
+                        w.todos.delete_confirm = None;
+                        cx.notify();
+                    }))
+                    .child(dialog),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
     fn submit_quick_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.todos.submitting { return; }
         let raw = self.todos.input.read(cx).text.clone();
@@ -538,6 +810,23 @@ impl Workspace {
             &tasks::TaskQuery { category: active_cat.as_ref(), status, now_ms, include_overdue_today: true, todos_only },
             &self.todos.collapsed,
         );
+        let active_tag_key = active_cat.as_ref().and_then(|c| c.tag_key()).map(str::to_string);
+        let mut visible_rows = Vec::with_capacity(projected_rows.len());
+        let mut visible_keys = HashSet::with_capacity(projected_rows.len());
+        for trow in &projected_rows {
+            let node = &forest.nodes[trow.node];
+            let display_text = tasks::strip_redundant_category_tag(&node.text, active_tag_key.as_deref());
+            visible_keys.insert(node.key.clone());
+            visible_rows.push(VisibleTaskRow {
+                key: node.key.clone(),
+                doc_title: node.doc_title.clone(),
+                text: display_text,
+                is_todo: node.is_todo,
+                context_only: trow.context_only,
+            });
+        }
+        prune_stale_selection(&mut self.todos.selected, &mut self.todos.anchor, &visible_keys);
+        self.todos.visible_rows = visible_rows;
 
         let compact_header = content_w + PAD_X * 2. - crate::ui::header_right_inset() < 360.;
         let title = div()
@@ -575,10 +864,10 @@ impl Workspace {
         let seg = Segmented::new().named("todos-filter")
             .flex_1()
             .min_w(px(seg_min))
-            .child(Segment::new("tf-today", format!("{} ({today_n})", tr("今日", "Today"))).selected(filter == TodoFilter::Today).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::Today; cx.notify(); })))
-            .child(Segment::new("tf-upcoming", format!("{} ({upcoming_n})", tr("即将到来", "Upcoming"))).selected(filter == TodoFilter::Upcoming).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::Upcoming; cx.notify(); })))
-            .child(Segment::new("tf-all", format!("{} ({all_n})", tr("全部未完成", "All Pending"))).selected(filter == TodoFilter::All).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::All; cx.notify(); })))
-            .child(Segment::new("tf-done", format!("{} ({done_n})", tr("已完成", "Done"))).selected(filter == TodoFilter::Done).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::Done; cx.notify(); })));
+            .child(Segment::new("tf-today", format!("{} ({today_n})", tr("今日", "Today"))).selected(filter == TodoFilter::Today).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::Today; w.todos.clear_selection(); cx.notify(); })))
+            .child(Segment::new("tf-upcoming", format!("{} ({upcoming_n})", tr("即将到来", "Upcoming"))).selected(filter == TodoFilter::Upcoming).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::Upcoming; w.todos.clear_selection(); cx.notify(); })))
+            .child(Segment::new("tf-all", format!("{} ({all_n})", tr("全部未完成", "All Pending"))).selected(filter == TodoFilter::All).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::All; w.todos.clear_selection(); cx.notify(); })))
+            .child(Segment::new("tf-done", format!("{} ({done_n})", tr("已完成", "Done"))).selected(filter == TodoFilter::Done).on_click(cx.listener(|w, _, _, cx| { w.todos.filter = TodoFilter::Done; w.todos.clear_selection(); cx.notify(); })));
         let filter_bar = div()
             .w_full()
             .flex()
@@ -599,7 +888,7 @@ impl Workspace {
                     .sized(ButtonSize::Xs)
                     .label(tr("全部分类", "All categories"))
                     .selected(active_cat.is_none())
-                    .on_click(cx.listener(|w, _, _, cx| { w.todos.category = None; cx.notify(); })),
+                    .on_click(cx.listener(|w, _, _, cx| { w.todos.category = None; w.todos.clear_selection(); cx.notify(); })),
             )
             .child(
                 Button::ghost("todos-cat-untagged")
@@ -608,6 +897,7 @@ impl Workspace {
                     .selected(active_cat == Some(tasks::TaskCategory::Untagged))
                     .on_click(cx.listener(|w, _, _, cx| {
                         w.todos.category = Some(tasks::TaskCategory::Untagged);
+                        w.todos.clear_selection();
                         cx.notify();
                     })),
             );
@@ -621,6 +911,7 @@ impl Workspace {
                     .selected(selected)
                     .on_click(cx.listener(move |w, _, _, cx| {
                         w.todos.category = Some(cat.clone());
+                        w.todos.clear_selection();
                         cx.notify();
                     })),
             );
@@ -747,7 +1038,176 @@ impl Workspace {
             .child(quick_row)
             .when_some(below_chip, |d, chip| d.child(div().flex().items_center().child(chip)));
 
-        let active_tag_key = active_cat.as_ref().and_then(|c| c.tag_key()).map(str::to_string);
+        let batch_active = self.todos.batch_mode || !self.todos.selected.is_empty();
+        let sel_count = self.todos.selected.len();
+        let selectable_count = self.todos.visible_rows.iter().filter(|r| !r.context_only).count();
+        let all_selectable_selected = selectable_count > 0
+            && self.todos.visible_rows.iter().filter(|r| !r.context_only).all(|r| self.todos.selected.contains(&r.key));
+        let selected_todo_pairs: Vec<(String, String)> = self.todos.visible_rows.iter()
+            .filter(|r| r.is_todo && self.todos.selected.contains(&r.key))
+            .map(|r| (r.key.doc_id.clone(), r.key.block_ref.clone()))
+            .collect();
+        let selected_all_pairs: Vec<(String, String)> = self.todos.visible_rows.iter()
+            .filter(|r| self.todos.selected.contains(&r.key))
+            .map(|r| (r.key.doc_id.clone(), r.key.block_ref.clone()))
+            .collect();
+
+        let batch_bar = if batch_active {
+            let todo_pairs_toggle = selected_todo_pairs.clone();
+            let target_done = filter != TodoFilter::Done;
+            let pairs_1h = selected_all_pairs.clone();
+            let pairs_tmr = selected_all_pairs.clone();
+            div()
+                .id("todos-batch-bar")
+                .w_full()
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(g.button_r))
+                .bg(color::muted())
+                .border_1()
+                .border_color(color::border())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div().flex().flex_wrap().items_center().gap(px(6.))
+                        .child(
+                            div().text_size(px(g.text_xs)).font_weight(FontWeight::MEDIUM).text_color(color::foreground())
+                                .child(crate::localized_format!("已选 {sel_count} 项", "{sel_count} selected")),
+                        )
+                        .child(if all_selectable_selected {
+                            Button::ghost("todos-sel-clear")
+                                .sized(ButtonSize::Xs)
+                                .label(tr("清空选择", "Clear"))
+                                .on_click(cx.listener(|w, _, _, cx| { w.todos.clear_selection(); cx.notify(); }))
+                        } else {
+                            Button::ghost("todos-sel-all")
+                                .sized(ButtonSize::Xs)
+                                .label(tr("全选", "Select all"))
+                                .disabled(selectable_count == 0)
+                                .on_click(cx.listener(|w, _, _, cx| w.select_all_visible_todos(cx)))
+                        })
+                        .when(sel_count > 0 && !all_selectable_selected, |d| {
+                            d.child(
+                                Button::ghost("todos-sel-clear-extra")
+                                    .sized(ButtonSize::Xs)
+                                    .label(tr("清空选择", "Clear"))
+                                    .on_click(cx.listener(|w, _, _, cx| { w.todos.clear_selection(); cx.notify(); })),
+                            )
+                        })
+                        .child(
+                            Button::ghost("todos-batch-exit")
+                                .sized(ButtonSize::Xs)
+                                .icon("x")
+                                .label(tr("退出批量", "Done"))
+                                .on_click(cx.listener(|w, _, _, cx| { w.todos.exit_batch(); cx.notify(); })),
+                        ),
+                )
+                .child(
+                    div().flex().flex_wrap().items_center().gap(px(6.))
+                        .child(
+                            Button::outline(if target_done { "todos-batch-complete" } else { "todos-batch-reopen" })
+                                .sized(ButtonSize::Xs)
+                                .icon(if target_done { "check" } else { "restore" })
+                                .label(if target_done { tr("标为完成", "Complete") } else { tr("恢复未完成", "Reopen") })
+                                .disabled(todo_pairs_toggle.is_empty())
+                                .on_click(cx.listener(move |w, _, _, cx| {
+                                    let pairs = todo_pairs_toggle.clone();
+                                    w.todos.exit_batch();
+                                    cx.notify();
+                                    cx.defer(move |cx| reminder_service::batch_toggle_todos_with_feedback(pairs, target_done, false, cx));
+                                })),
+                        )
+                        .when(filter != TodoFilter::Done, |d| {
+                            d.child(
+                                Button::outline("todos-batch-1h")
+                                    .sized(ButtonSize::Xs)
+                                    .label("+1h")
+                                    .disabled(pairs_1h.is_empty())
+                                    .tip(tr("批量推迟 1 小时", "Snooze selected 1 hour"), None)
+                                    .on_click(cx.listener(move |w, _, _, cx| {
+                                        let pairs = pairs_1h.clone();
+                                        let n = pairs.len();
+                                        let t = now_ms + HOUR_MS;
+                                        let msg = crate::localized_count!(n, "已将 {} 条待办推迟 1 小时", "Snoozed {} to-do for 1 hour", "Snoozed {} to-dos for 1 hour", n);
+                                        w.todos.exit_batch();
+                                        cx.notify();
+                                        cx.defer(move |cx| reminder_service::batch_snooze_todos_with_feedback(pairs, t, msg, true, false, cx));
+                                    })),
+                            )
+                            .child(
+                                Button::outline("todos-batch-tmr")
+                                    .sized(ButtonSize::Xs)
+                                    .label(tr("明早", "Tomorrow"))
+                                    .disabled(pairs_tmr.is_empty())
+                                    .tip(tr("批量推迟到明早 09:00", "Snooze selected to tomorrow 09:00"), None)
+                                    .on_click(cx.listener(move |w, _, _, cx| {
+                                        let pairs = pairs_tmr.clone();
+                                        let n = pairs.len();
+                                        let t = reminder_service::tomorrow_morning_ms(now_ms);
+                                        let msg = crate::localized_count!(n, "已将 {} 条待办推迟到明早 09:00", "Snoozed {} to-do to tomorrow 09:00", "Snoozed {} to-dos to tomorrow 09:00", n);
+                                        w.todos.exit_batch();
+                                        cx.notify();
+                                        cx.defer(move |cx| reminder_service::batch_snooze_todos_with_feedback(pairs, t, msg, true, false, cx));
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::destructive("todos-batch-delete")
+                                .sized(ButtonSize::Xs)
+                                .icon("bin")
+                                .label(tr("删除", "Delete"))
+                                .disabled(sel_count == 0)
+                                .on_click(cx.listener(|w, _, _, cx| w.open_todos_delete_confirm(cx))),
+                        ),
+                )
+        } else {
+            let hint = if cfg!(target_os = "macos") {
+                tr("点击跳转原文 · ⌘ 多选 · Shift 连选", "Click to open · ⌘ multi-select · Shift range")
+            } else {
+                tr("点击跳转原文 · Ctrl 多选 · Shift 连选", "Click to open · Ctrl multi-select · Shift range")
+            };
+            div()
+                .id("todos-utility-bar")
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(div().text_size(px(g.text_xs)).text_color(color::muted_foreground()).child(hint))
+                .child(
+                    div().flex().items_center().gap(px(6.))
+                        .when(filter == TodoFilter::Done && done_n > 0, |d| {
+                            d.child(
+                                Button::ghost("todos-clear-done")
+                                    .sized(ButtonSize::Xs)
+                                    .icon("bin")
+                                    .label(tr("清理已完成", "Clear completed"))
+                                    .on_click(cx.listener(|w, _, _, cx| {
+                                        w.select_all_visible_todos(cx);
+                                        w.open_todos_delete_confirm(cx);
+                                    })),
+                            )
+                        })
+                        .when(!self.todos.visible_rows.is_empty(), |d| {
+                            d.child(
+                                Button::outline("todos-batch-toggle")
+                                    .sized(ButtonSize::Xs)
+                                    .icon("batch")
+                                    .label(tr("批量选择", "Select"))
+                                    .on_click(cx.listener(|w, _, window, cx| {
+                                        w.todos.batch_mode = true;
+                                        window.focus(&w.focus, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+        };
+
         let mut rows = Card::new("todos-list-card").w_full().overflow_hidden();
         if projected_rows.is_empty() {
             rows = rows.child(
@@ -756,10 +1216,13 @@ impl Workspace {
             );
         } else {
             let n = projected_rows.len();
+            let in_batch_mode = self.todos.batch_mode;
             for (ix, trow) in projected_rows.into_iter().enumerate() {
                 let node = &forest.nodes[trow.node];
                 let doc_id = node.key.doc_id.clone();
                 let block_ref = node.key.block_ref.clone();
+                let row_key = node.key.clone();
+                let is_selected = self.todos.selected.contains(&row_key);
                 let prev_rem = node.earliest_reminder;
                 let done = node.done;
                 let is_todo = node.is_todo;
@@ -775,6 +1238,9 @@ impl Workspace {
                 let has_children = trow.total_children > 0;
                 let is_collapsed = self.todos.collapsed.contains(&node.key);
                 let toggle_key = node.key.clone();
+                let sel_key = row_key.clone();
+                let chk_key = row_key.clone();
+                let main_key = row_key;
                 let indent = (trow.depth.min(3) as f32) * 20.;
 
                 let d_tog = doc_id.clone();
@@ -789,8 +1255,10 @@ impl Workspace {
                 let r_clr = block_ref.clone();
                 let d_sub = doc_id.clone();
                 let r_sub = block_ref.clone();
-                let d_rmtag = doc_id;
-                let r_rmtag = block_ref;
+                let d_rmtag = doc_id.clone();
+                let r_rmtag = block_ref.clone();
+                let d_del = doc_id;
+                let r_del = block_ref;
                 let own_active_tag = active_tag_key.as_deref()
                     .filter(|k| node.own_tags.iter().any(|t| t == k))
                     .map(str::to_string);
@@ -813,17 +1281,115 @@ impl Workspace {
                     div().flex_none().text_size(px(g.text_xs)).font_weight(FontWeight::MEDIUM).text_color(tone).child(label)
                 });
 
+                let del_btn = is_todo.then(|| {
+                    Button::ghost(("todo-del", ix))
+                        .sized(ButtonSize::Xs)
+                        .icon("bin")
+                        .opacity(0.)
+                        .group_hover(row_group.clone(), |s| s.opacity(1.))
+                        .tip(tr("删除待办", "Delete task"), None)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let d = d_del.clone();
+                            let r = r_del.clone();
+                            cx.defer(move |cx| reminder_service::batch_delete_todos_with_feedback(vec![(d, r)], false, cx));
+                        }))
+                });
+
+                let actions = if !done {
+                    let add_sub = is_todo.then(|| {
+                        Button::ghost(("todo-add-sub", ix))
+                            .sized(ButtonSize::Xs)
+                            .icon("plus")
+                            .opacity(0.)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.))
+                            .tip(tr("添加子任务", "Add subtask"), None)
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                w.todos.subtask_parent = Some((d_sub.clone(), r_sub.clone(), sub_lbl.clone()));
+                                let fh = w.todos.input.read(cx).focus_handle(cx);
+                                window.focus(&fh, cx);
+                                cx.notify();
+                            }))
+                    });
+                    let clr_btn = has_rem.then(|| {
+                        Button::ghost(("todo-clr", ix))
+                            .sized(ButtonSize::Xs)
+                            .icon("x")
+                            .opacity(if is_todo { 0. } else { 1. })
+                            .when(is_todo, |b| b.group_hover(row_group.clone(), |s| s.opacity(1.)))
+                            .tip(tr("清除日期提醒", "Clear reminder"), None)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let d = d_clr.clone();
+                                let r = r_clr.clone();
+                                cx.defer(move |cx| reminder_service::clear_reminder_with_feedback(d, r, prev_rem, cx));
+                            }))
+                    });
+                    let rm_tag_btn = own_active_tag.map(|tag_key| {
+                        Button::ghost(("todo-rm-tag", ix))
+                            .sized(ButtonSize::Xs)
+                            .label(format!("-#{tag_key}"))
+                            .opacity(0.)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.))
+                            .tip(tr("从当前分类移除", "Remove from category"), None)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let d = d_rmtag.clone();
+                                let r = r_rmtag.clone();
+                                let tk = tag_key.clone();
+                                cx.defer(move |cx| { let _ = reminder_service::set_todo_tags(&d, &r, &[], &[tk], cx); });
+                            }))
+                    });
+                    Some(
+                        div().flex_none().flex().items_center().gap(px(2.))
+                            .children(add_sub)
+                            .children(rm_tag_btn)
+                            .child(
+                                Button::ghost(("todo-1h", ix))
+                                    .sized(ButtonSize::Xs)
+                                    .label("+1h")
+                                    .opacity(0.)
+                                    .group_hover(row_group.clone(), |s| s.opacity(1.))
+                                    .tip(tr("推迟 1 小时", "Snooze 1 hour"), None)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let d = d_1h.clone();
+                                        let r = r_1h.clone();
+                                        let t = base_ms + HOUR_MS;
+                                        let msg: String = tr("已推迟 1 小时", "Snoozed for 1 hour").into();
+                                        cx.defer(move |cx| reminder_service::snooze_with_feedback(d, r, t, prev_rem, msg, true, false, cx));
+                                    })),
+                            )
+                            .child(
+                                Button::ghost(("todo-tmr", ix))
+                                    .sized(ButtonSize::Xs)
+                                    .label(tr("明早", "Tomorrow"))
+                                    .opacity(0.)
+                                    .group_hover(row_group.clone(), |s| s.opacity(1.))
+                                    .tip(tr("推迟到明早 09:00", "Snooze to tomorrow 09:00"), None)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let d = d_tmr.clone();
+                                        let r = r_tmr.clone();
+                                        let t = reminder_service::tomorrow_morning_ms(now_ms);
+                                        let msg: String = tr("已推迟到明早 09:00", "Snoozed to tomorrow 09:00").into();
+                                        cx.defer(move |cx| reminder_service::snooze_with_feedback(d, r, t, prev_rem, msg, true, false, cx));
+                                    })),
+                            )
+                            .children(clr_btn)
+                            .children(del_btn),
+                    )
+                } else {
+                    del_btn.map(|btn| div().flex_none().flex().items_center().gap(px(2.)).child(btn))
+                };
+
                 let row = div()
                     .id(("todo-row", ix))
                     .group(row_group.clone())
-                    .pl(px(16. + indent))
+                    .pl(px((if is_selected { 14. } else { 16. }) + indent))
                     .pr(px(16.))
                     .py(px(11.))
                     .when(trow.context_only, |d| d.opacity(0.62))
+                    .when(is_selected, |d| d.bg(color::muted()).border_l_2().border_color(color::primary()))
+                    .when(!is_selected, |d| d.hover(|s| s.bg(color::muted_half())))
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .hover(|s| s.bg(color::muted_half()))
                     .when(has_children, |d| {
                         d.child(
                             Button::ghost(("todo-exp", ix))
@@ -837,12 +1403,23 @@ impl Workspace {
                                 })),
                         )
                     })
-                    .child(if is_todo {
+                    .child(if in_batch_mode {
+                        focus::focusable(div().id(("todo-sel", ix)).cursor_default().child(Checkbox::new(is_selected)), 4.)
+                            .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
+                                w.handle_todo_row_select(sel_key.clone(), ev.modifiers(), window, cx);
+                            }))
+                            .into_any_element()
+                    } else if is_todo {
                         focus::focusable(div().id(("todo-chk", ix)).cursor_default().child(Checkbox::new(done)), 4.)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let d = d_tog.clone();
-                                let r = r_tog.clone();
-                                cx.defer(move |cx| reminder_service::toggle_todo_with_feedback(d, r, !done, prev_rem, false, cx));
+                            .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
+                                let m = ev.modifiers();
+                                if m.control || m.platform || m.shift {
+                                    w.handle_todo_row_select(chk_key.clone(), m, window, cx);
+                                } else {
+                                    let d = d_tog.clone();
+                                    let r = r_tog.clone();
+                                    cx.defer(move |cx| reminder_service::toggle_todo_with_feedback(d, r, !done, prev_rem, false, cx));
+                                }
                             }))
                             .into_any_element()
                     } else {
@@ -857,10 +1434,15 @@ impl Workspace {
                             .flex_col()
                             .gap(px(3.))
                             .cursor_default()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let d = d_open.clone();
-                                let r = r_open.clone();
-                                cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
+                            .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
+                                let m = ev.modifiers();
+                                if w.todos.batch_mode || m.control || m.platform || m.shift {
+                                    w.handle_todo_row_select(main_key.clone(), m, window, cx);
+                                } else {
+                                    let d = d_open.clone();
+                                    let r = r_open.clone();
+                                    cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
+                                }
                             }))
                             .child(
                                 div()
@@ -899,85 +1481,7 @@ impl Workspace {
                                     .children(rem_meta),
                             ),
                     )
-                    .when(!done, |d| {
-                        let add_sub = is_todo.then(|| {
-                            Button::ghost(("todo-add-sub", ix))
-                                .sized(ButtonSize::Xs)
-                                .icon("plus")
-                                .opacity(0.)
-                                .group_hover(row_group.clone(), |s| s.opacity(1.))
-                                .tip(tr("添加子任务", "Add subtask"), None)
-                                .on_click(cx.listener(move |w, _, window, cx| {
-                                    w.todos.subtask_parent = Some((d_sub.clone(), r_sub.clone(), sub_lbl.clone()));
-                                    let fh = w.todos.input.read(cx).focus_handle(cx);
-                                    window.focus(&fh, cx);
-                                    cx.notify();
-                                }))
-                        });
-                        let clr_btn = has_rem.then(|| {
-                            Button::ghost(("todo-clr", ix))
-                                .sized(ButtonSize::Xs)
-                                .icon("x")
-                                .opacity(if is_todo { 0. } else { 1. })
-                                .when(is_todo, |b| b.group_hover(row_group.clone(), |s| s.opacity(1.)))
-                                .tip(tr("清除日期提醒", "Clear reminder"), None)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    let d = d_clr.clone();
-                                    let r = r_clr.clone();
-                                    cx.defer(move |cx| reminder_service::clear_reminder_with_feedback(d, r, prev_rem, cx));
-                                }))
-                        });
-                        let rm_tag_btn = own_active_tag.map(|tag_key| {
-                            Button::ghost(("todo-rm-tag", ix))
-                                .sized(ButtonSize::Xs)
-                                .label(format!("-#{tag_key}"))
-                                .opacity(0.)
-                                .group_hover(row_group.clone(), |s| s.opacity(1.))
-                                .tip(tr("从当前分类移除", "Remove from category"), None)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    let d = d_rmtag.clone();
-                                    let r = r_rmtag.clone();
-                                    let tk = tag_key.clone();
-                                    cx.defer(move |cx| { let _ = reminder_service::set_todo_tags(&d, &r, &[], &[tk], cx); });
-                                }))
-                        });
-                        d.child(
-                            div().flex_none().flex().items_center().gap(px(2.))
-                                .children(add_sub)
-                                .children(rm_tag_btn)
-                                .child(
-                                    Button::ghost(("todo-1h", ix))
-                                        .sized(ButtonSize::Xs)
-                                        .label("+1h")
-                                        .opacity(0.)
-                                        .group_hover(row_group.clone(), |s| s.opacity(1.))
-                                        .tip(tr("推迟 1 小时", "Snooze 1 hour"), None)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            let d = d_1h.clone();
-                                            let r = r_1h.clone();
-                                            let t = base_ms + HOUR_MS;
-                                            let msg: String = tr("已推迟 1 小时", "Snoozed for 1 hour").into();
-                                            cx.defer(move |cx| reminder_service::snooze_with_feedback(d, r, t, prev_rem, msg, true, false, cx));
-                                        })),
-                                )
-                                .child(
-                                    Button::ghost(("todo-tmr", ix))
-                                        .sized(ButtonSize::Xs)
-                                        .label(tr("明早", "Tomorrow"))
-                                        .opacity(0.)
-                                        .group_hover(row_group.clone(), |s| s.opacity(1.))
-                                        .tip(tr("推迟到明早 09:00", "Snooze to tomorrow 09:00"), None)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            let d = d_tmr.clone();
-                                            let r = r_tmr.clone();
-                                            let t = reminder_service::tomorrow_morning_ms(now_ms);
-                                            let msg: String = tr("已推迟到明早 09:00", "Snoozed to tomorrow 09:00").into();
-                                            cx.defer(move |cx| reminder_service::snooze_with_feedback(d, r, t, prev_rem, msg, true, false, cx));
-                                        })),
-                                )
-                                .children(clr_btn),
-                        )
-                    })
+                    .children(actions)
                     .into_any_element();
 
                 rows = rows.child(row);
@@ -998,6 +1502,7 @@ impl Workspace {
             .child(filter_bar)
             .child(cat_bar)
             .child(quick_bar)
+            .child(batch_bar)
             .child(rows);
 
         div()
@@ -1024,9 +1529,14 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{QuickAddOutcome, TodoFilter, clear_if_unchanged, quick_add_outcome, should_parse_time};
+    use super::{QuickAddOutcome, TodoFilter, clear_if_unchanged, prune_stale_selection, quick_add_outcome, range_select_keys, should_parse_time};
     use fdl_core::model::InlineReminder;
-    use fdl_core::tasks;
+    use fdl_core::tasks::{self, TaskKey};
+    use std::collections::HashSet;
+
+    fn key(doc: &str, r: &str) -> TaskKey {
+        TaskKey { top: "lib".into(), doc_id: doc.into(), block_ref: r.into() }
+    }
 
     #[test]
     fn suppressed_time_stays_disabled_for_same_text() {
@@ -1050,5 +1560,51 @@ mod tests {
         assert_eq!(quick_add_outcome(TodoFilter::Today, None, today, false).0, QuickAddOutcome::SwitchFilter(TodoFilter::All));
         assert_eq!(quick_add_outcome(TodoFilter::All, None, today, true).0, QuickAddOutcome::OpenDoc);
         assert_eq!(quick_add_outcome(TodoFilter::Today, rem_today, today, true).0, QuickAddOutcome::OpenDoc);
+    }
+
+    #[test]
+    fn shift_range_select_skips_context_only_ancestors_unless_explicitly_clicked() {
+        let k0 = key("d1", "#1");
+        let ctx_parent = key("d1", "#2");
+        let k2 = key("d1", "#3");
+        let k3 = key("d2", "#1");
+        let rows = vec![
+            (k0.clone(), false),
+            (ctx_parent.clone(), true),
+            (k2.clone(), false),
+            (k3.clone(), false),
+        ];
+
+        // Forward range skips intermediate context_only row.
+        assert_eq!(range_select_keys(&rows, Some(&k0), &k3), vec![k0.clone(), k2.clone(), k3.clone()]);
+        // Reverse range also skips intermediate context_only row.
+        assert_eq!(range_select_keys(&rows, Some(&k3), &k0), vec![k0.clone(), k2.clone(), k3.clone()]);
+        // Explicitly clicking a context_only row includes it as target.
+        assert_eq!(range_select_keys(&rows, Some(&k0), &ctx_parent), vec![k0.clone(), ctx_parent.clone()]);
+        // Without a visible anchor, falls back to just the clicked row.
+        assert_eq!(range_select_keys(&rows, None, &k2), vec![k2.clone()]);
+        assert_eq!(range_select_keys(&rows, Some(&key("gone", "#9")), &k2), vec![k2.clone()]);
+        // Clicking an invisible key returns empty.
+        assert!(range_select_keys(&rows, Some(&k0), &key("gone", "#9")).is_empty());
+    }
+
+    #[test]
+    fn prune_stale_selection_drops_removed_rows_and_stale_anchor() {
+        let k1 = key("d1", "#1");
+        let k2 = key("d1", "#2");
+        let k3 = key("d2", "#1");
+        let mut selected: HashSet<TaskKey> = [k1.clone(), k2.clone(), k3.clone()].into_iter().collect();
+        let mut anchor = Some(k2.clone());
+
+        // When k2 disappears, both selection and anchor are pruned.
+        let visible: HashSet<TaskKey> = [k1.clone(), k3.clone()].into_iter().collect();
+        assert!(prune_stale_selection(&mut selected, &mut anchor, &visible));
+        assert_eq!(selected, [k1.clone(), k3.clone()].into_iter().collect());
+        assert_eq!(anchor, None);
+
+        // When anchor is still visible and no keys disappeared, nothing is pruned.
+        anchor = Some(k1.clone());
+        assert!(!prune_stale_selection(&mut selected, &mut anchor, &visible));
+        assert_eq!(anchor, Some(k1));
     }
 }

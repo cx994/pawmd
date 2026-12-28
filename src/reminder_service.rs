@@ -571,7 +571,6 @@ fn sync_after_batch_mutations(docs: &[(String, Option<(WindowId, String)>)], cx:
 
 /// Group `(doc_id, block_ref)` pairs by canonical physical document, preserving first-seen order
 /// and deduplicating identical `block_ref`s per document.
-#[allow(dead_code)]
 fn group_batch_items(items: &[(String, String)], store: &crate::shared_store::SharedStore) -> Vec<(String, Vec<String>)> {
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for (doc_id, block_ref) in items {
@@ -588,7 +587,6 @@ fn group_batch_items(items: &[(String, String)], store: &crate::shared_store::Sh
 }
 
 /// Inspect `doc_id` read-only (preferring a live editable `Workspace` buffer over disk) for batch preflight.
-#[allow(dead_code)]
 fn inspect_doc_for_batch<T>(
     doc_id: &str,
     store: &crate::shared_store::SharedStore,
@@ -610,7 +608,6 @@ fn inspect_doc_for_batch<T>(
     f(&doc)
 }
 
-#[allow(dead_code)]
 fn clear_reminder_state_for_refs(doc_id: &str, refs: &[String], snoozed_until: Option<i64>, acknowledge: bool, cx: &mut App) {
     if !cx.has_global::<ReminderService>() || refs.is_empty() { return; }
     let now_ms = crate::time::now_ms() as i64;
@@ -1099,7 +1096,6 @@ pub fn restore_deleted_todo(doc_id: &str, deleted: tasks::DeletedBlock, cx: &mut
 /// Atomically toggle multiple to-dos across documents.
 /// Pre-validates every `(doc_id, block_ref)` across all target documents before mutating any file.
 /// Returns per-document `(doc_id, vec![(new_ref, prev_done, prev_reminder)])` for lossless Undo.
-#[allow(dead_code)]
 pub fn batch_toggle_todos(
     items: &[(String, String)],
     done: bool,
@@ -1151,7 +1147,6 @@ pub fn batch_toggle_todos(
 }
 
 /// Restore per-document `(block_ref, prev_done, prev_reminder)` states produced by `batch_toggle_todos`.
-#[allow(dead_code)]
 pub fn batch_restore_todos_state(
     states_by_doc: Vec<(String, Vec<(String, bool, Option<InlineReminder>)>)>,
     cx: &mut App,
@@ -1172,7 +1167,6 @@ pub fn batch_restore_todos_state(
 }
 
 /// Toggle multiple to-dos across documents and present a Toast with one-click Undo.
-#[allow(dead_code)]
 pub fn batch_toggle_todos_with_feedback(
     items: Vec<(String, String)>,
     done: bool,
@@ -1215,7 +1209,6 @@ pub fn batch_toggle_todos_with_feedback(
 /// When `use_set_reminder == true`, untimed to-dos receive a new reminder at `target_ms`.
 /// Pre-validates every `(doc_id, block_ref)` before mutating any document.
 /// Returns per-document `(doc_id, vec![(new_ref, prev_reminder)])` for lossless Undo.
-#[allow(dead_code)]
 pub fn batch_snooze_todos(
     items: &[(String, String)],
     target_ms: i64,
@@ -1269,7 +1262,6 @@ pub fn batch_snooze_todos(
 }
 
 /// Restore per-document inline reminders produced by `batch_snooze_todos`.
-#[allow(dead_code)]
 pub fn batch_set_blocks_reminder(
     updates_by_doc: Vec<(String, Vec<(String, Option<InlineReminder>)>)>,
     cx: &mut App,
@@ -1292,7 +1284,6 @@ pub fn batch_set_blocks_reminder(
 }
 
 /// Snooze or reschedule multiple to-dos across documents and present a Toast with one-click Undo.
-#[allow(dead_code)]
 pub fn batch_snooze_todos_with_feedback(
     items: Vec<(String, String)>,
     target_ms: i64,
@@ -1330,7 +1321,6 @@ pub fn batch_snooze_todos_with_feedback(
 /// Atomically delete multiple to-dos across documents while preserving unselected child subtasks ("删父保子").
 /// Pre-validates every `(doc_id, block_ref)` across all target documents before mutating any file.
 /// Returns per-document `(doc_id, Vec<DeletedBlock>)` for lossless cross-document Undo.
-#[allow(dead_code)]
 pub fn batch_delete_todos(
     items: &[(String, String)],
     cx: &mut App,
@@ -1369,7 +1359,6 @@ pub fn batch_delete_todos(
 }
 
 /// Restore a cross-document batch of `DeletedBlock`s produced by `batch_delete_todos`.
-#[allow(dead_code)]
 pub fn batch_restore_deleted_todos(
     deleted_by_doc: Vec<(String, Vec<tasks::DeletedBlock>)>,
     cx: &mut App,
@@ -1391,7 +1380,6 @@ pub fn batch_restore_deleted_todos(
 }
 
 /// Delete multiple to-dos across documents (preserving unselected subtasks) and show a Toast with Undo.
-#[allow(dead_code)]
 pub fn batch_delete_todos_with_feedback(
     items: Vec<(String, String)>,
     prefer_capsule: bool,

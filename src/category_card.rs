@@ -17,6 +17,20 @@ use fdl_core::tasks::{self, TaskForest, TaskKey, TaskQuery, TaskRow, TaskStatus}
 use gpui::{prelude::FluentBuilder, *};
 use std::{collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
+enum CardUndo {
+    Toggle {
+        doc_id: String,
+        block_ref: String,
+        prev_done: bool,
+        prev_rem: Option<InlineReminder>,
+        advanced: bool,
+    },
+    Delete {
+        doc_id: String,
+        deleted: tasks::DeletedBlock,
+    },
+}
+
 pub struct CategoryCardView {
     capsule_id: CapsuleId,
     scope: CategoryScope,
@@ -32,10 +46,12 @@ pub struct CategoryCardView {
     today_only: bool,
     show_done: bool,
     collapsed: HashSet<TaskKey>,
+    selected: HashSet<TaskKey>,
+    anchor: Option<TaskKey>,
     subtask_parent: Option<(String, String, String)>,
     cached_forest: Rc<TaskForest>,
     cached_rows: Vec<TaskRow>,
-    undo: Option<(String, String, bool, Option<InlineReminder>, bool)>,
+    undo: Option<CardUndo>,
     undo_timer: Option<Task<()>>,
     error: Option<String>,
     _subs: Vec<Subscription>,
@@ -107,6 +123,8 @@ impl CategoryCardView {
             today_only: false,
             show_done: false,
             collapsed: HashSet::new(),
+            selected: HashSet::new(),
+            anchor: None,
             subtask_parent: None,
             cached_forest: Rc::default(),
             cached_rows: Vec::new(),
@@ -148,8 +166,39 @@ impl CategoryCardView {
         );
         self.cached_forest = filtered_forest;
         self.cached_rows = rows;
+        let visible_keys: HashSet<TaskKey> = self.cached_rows.iter()
+            .map(|r| self.cached_forest.nodes[r.node].key.clone())
+            .collect();
+        crate::todos_view::prune_stale_selection(&mut self.selected, &mut self.anchor, &visible_keys);
         self.seen_rev = rev;
         self.scroll.reset(self.cached_rows.len());
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    fn handle_row_select(&mut self, key: TaskKey, modifiers: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        if modifiers.shift {
+            let visible: Vec<(TaskKey, bool)> = self.cached_rows.iter()
+                .map(|r| (self.cached_forest.nodes[r.node].key.clone(), r.context_only))
+                .collect();
+            let keys = crate::todos_view::range_select_keys(&visible, self.anchor.as_ref(), &key);
+            for k in keys {
+                self.selected.insert(k);
+            }
+            if self.anchor.is_none() {
+                self.anchor = Some(key);
+            }
+        } else {
+            if !self.selected.remove(&key) {
+                self.selected.insert(key.clone());
+            }
+            self.anchor = Some(key);
+        }
+        cx.notify();
     }
 
     fn move_to_display(&mut self, target: DisplayArea, window: &mut Window, cx: &mut Context<Self>) {
@@ -243,7 +292,29 @@ impl CategoryCardView {
                     Ok(r) => {
                         v.error = None;
                         let advanced = r.advanced_reminder.is_some();
-                        v.undo = Some((doc_id, r.new_ref, done, prev_rem, advanced));
+                        v.undo = Some(CardUndo::Toggle { doc_id, block_ref: r.new_ref, prev_done: done, prev_rem, advanced });
+                        v.undo_timer = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(6)).await;
+                            let _ = this.update(cx, |v, cx| { v.undo = None; cx.notify(); });
+                        }));
+                    }
+                    Err(e) => v.error = Some(crate::settings::diagnostic(&e.to_string())),
+                }
+                v.seen_rev = u64::MAX;
+                cx.notify();
+            });
+        });
+    }
+
+    fn delete_todo(&mut self, doc_id: String, block_ref: String, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let result = reminder_service::delete_todo_with_origin(&doc_id, &block_ref, cx);
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(deleted) => {
+                        v.error = None;
+                        v.undo = Some(CardUndo::Delete { doc_id, deleted });
                         v.undo_timer = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(Duration::from_secs(6)).await;
                             let _ = this.update(cx, |v, cx| { v.undo = None; cx.notify(); });
@@ -258,13 +329,20 @@ impl CategoryCardView {
     }
 
     fn run_undo(&mut self, cx: &mut Context<Self>) {
-        let Some((doc_id, block_ref, done, prev_rem, advanced)) = self.undo.take() else { return };
+        let Some(undo) = self.undo.take() else { return };
         let this = cx.weak_entity();
         cx.defer(move |cx| {
-            let res = if advanced {
-                reminder_service::set_item_reminder(&doc_id, &block_ref, prev_rem, cx).map(|_| ())
-            } else {
-                reminder_service::toggle_todo(&doc_id, &block_ref, done, cx).map(|_| ())
+            let res = match undo {
+                CardUndo::Toggle { doc_id, block_ref, prev_done, prev_rem, advanced } => {
+                    if advanced {
+                        reminder_service::set_item_reminder(&doc_id, &block_ref, prev_rem, cx).map(|_| ())
+                    } else {
+                        reminder_service::toggle_todo(&doc_id, &block_ref, prev_done, cx).map(|_| ())
+                    }
+                }
+                CardUndo::Delete { doc_id, deleted } => {
+                    reminder_service::restore_deleted_todo(&doc_id, deleted, cx).map(|_| ())
+                }
             };
             let _ = this.update(cx, |v, cx| {
                 v.error = res.err().map(|e| crate::settings::diagnostic(&e.to_string()));
@@ -293,12 +371,17 @@ impl CategoryCardView {
             .collect();
         let has_children = row.total_children > 0;
         let is_collapsed = self.collapsed.contains(&node.key);
+        let is_selected = self.selected.contains(&node.key);
         let toggle_key = node.key.clone();
+        let chk_key = node.key.clone();
+        let open_key = node.key.clone();
         let sub_doc = doc_id.clone();
         let sub_ref = block_ref.clone();
         let sub_lbl: String = display_text.chars().take(18).collect();
         let open_doc = doc_id.clone();
         let open_ref = block_ref.clone();
+        let del_doc = doc_id.clone();
+        let del_ref = block_ref.clone();
         let row_group = SharedString::from(format!("cat-card-row-{ix}"));
 
         let reminder = prev_rem.filter(|_| !done).map(|r| {
@@ -309,10 +392,12 @@ impl CategoryCardView {
             .id(("cat-card-row", ix))
             .group(row_group.clone())
             .ml(px(indent))
-            .px(px(6.))
+            .pl(px(if is_selected { 4. } else { 6. }))
+            .pr(px(6.))
             .py(px(5.))
             .rounded(px(7.))
-            .hover(|s| s.bg(color::accent_hover()))
+            .when(is_selected, |d| d.bg(color::muted()).border_l_2().border_color(color::primary()))
+            .when(!is_selected, |d| d.hover(|s| s.bg(color::accent_hover())))
             .when(row.context_only, |d| d.opacity(0.62))
             .flex()
             .items_start()
@@ -336,15 +421,25 @@ impl CategoryCardView {
             .child(
                 div().id(("cat-card-chk", ix)).pt(px(2.)).cursor_pointer().child(Checkbox::new(done))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.toggle_todo(doc_id.clone(), block_ref.clone(), done, prev_rem, cx);
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                        let m = ev.modifiers();
+                        if m.control || m.platform || m.shift {
+                            v.handle_row_select(chk_key.clone(), m, window, cx);
+                        } else {
+                            v.toggle_todo(doc_id.clone(), block_ref.clone(), done, prev_rem, cx);
+                        }
                     })),
             )
             .child(
                 div().id(("cat-card-open", ix)).flex_1().min_w_0().cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let (d, r) = (open_doc.clone(), open_ref.clone());
-                        cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                        let m = ev.modifiers();
+                        if m.control || m.platform || m.shift {
+                            v.handle_row_select(open_key.clone(), m, window, cx);
+                        } else {
+                            let (d, r) = (open_doc.clone(), open_ref.clone());
+                            cx.defer(move |cx| reminder_service::jump_to_item(d, r, cx));
+                        }
                     }))
                     .child(div().when(done, |d| d.line_through()).text_color(if done { color::muted_foreground() } else { color::foreground() })
                         .child(if display_text.is_empty() { tr("（无内容）", "(Empty)").to_string() } else { display_text }))
@@ -367,18 +462,32 @@ impl CategoryCardView {
                     .child(label)
             }))
             .child(
-                Button::ghost(("cat-card-addsub", ix))
-                    .sized(ButtonSize::Xs)
-                    .icon("plus")
-                    .opacity(0.)
-                    .group_hover(row_group, |s| s.opacity(1.))
-                    .tip(tr("添加子任务", "Add subtask"), None)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.subtask_parent = Some((sub_doc.clone(), sub_ref.clone(), sub_lbl.clone()));
-                        let fh = v.input.read(cx).field.read(cx).focus_handle(cx);
-                        window.focus(&fh, cx);
-                        cx.notify();
-                    })),
+                div().flex_none().flex().items_center().gap(px(1.))
+                    .child(
+                        Button::ghost(("cat-card-addsub", ix))
+                            .sized(ButtonSize::Xs)
+                            .icon("plus")
+                            .opacity(0.)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.))
+                            .tip(tr("添加子任务", "Add subtask"), None)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.subtask_parent = Some((sub_doc.clone(), sub_ref.clone(), sub_lbl.clone()));
+                                let fh = v.input.read(cx).field.read(cx).focus_handle(cx);
+                                window.focus(&fh, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::ghost(("cat-card-del", ix))
+                            .sized(ButtonSize::Xs)
+                            .icon("bin")
+                            .opacity(0.)
+                            .group_hover(row_group, |s| s.opacity(1.))
+                            .tip(tr("删除待办", "Delete task"), None)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.delete_todo(del_doc.clone(), del_ref.clone(), cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -521,55 +630,153 @@ impl Render for CategoryCardView {
                     .and_then(|s| s.listed_rows().into_iter().find(|e| e.id == did).map(|e| fdl_core::model::display_title(&e.title)))
             }))
             .unwrap_or_else(|| tr("收件箱", "Inbox").to_string());
-        let scope_bar = div()
-            .h(px(30.))
-            .px(px(8.))
-            .bg(color::muted_half())
-            .border_b_1()
-            .border_color(color::border())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.))
-            .child(
-                div().flex().items_center().gap(px(3.))
-                    .child(
-                        Button::ghost("cat-card-tab-all")
-                            .sized(ButtonSize::Xs)
-                            .selected(!self.show_done && !self.today_only)
-                            .label(format!("{} {}", tr("全部", "All"), summary.pending))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.show_done = false;
-                                v.today_only = false;
-                                v.rebuild_rows(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::ghost("cat-card-tab-today")
-                            .sized(ButtonSize::Xs)
-                            .selected(!self.show_done && self.today_only)
-                            .label(format!("{} {}", tr("今日", "Today"), summary.today))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.show_done = false;
-                                v.today_only = true;
-                                v.rebuild_rows(cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                Button::ghost("cat-card-target-chip")
-                    .sized(ButtonSize::Xs)
-                    .label(format!("→ {target_label}"))
-                    .tip(tr("点击更改快捷写入目标文档", "Change quick-add target document"), None)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.menu = true;
-                        v.pick_doc = true;
-                        cx.notify();
-                    })),
-            );
+        let scope_bar = if !self.selected.is_empty() {
+            let sel_n = self.selected.len();
+            let selected_todo_pairs: Vec<(String, String)> = self.cached_rows.iter()
+                .filter_map(|r| {
+                    let node = &self.cached_forest.nodes[r.node];
+                    (node.is_todo && self.selected.contains(&node.key))
+                        .then(|| (node.key.doc_id.clone(), node.key.block_ref.clone()))
+                })
+                .collect();
+            let selected_all_pairs: Vec<(String, String)> = self.cached_rows.iter()
+                .filter_map(|r| {
+                    let node = &self.cached_forest.nodes[r.node];
+                    self.selected.contains(&node.key)
+                        .then(|| (node.key.doc_id.clone(), node.key.block_ref.clone()))
+                })
+                .collect();
+            let target_done = !self.show_done;
+            let this_tog = cx.weak_entity();
+            let this_del = cx.weak_entity();
+            div()
+                .h(px(30.))
+                .px(px(8.))
+                .bg(color::muted())
+                .border_b_1()
+                .border_color(color::border())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(color::foreground())
+                        .child(crate::localized_format!("已选 {sel_n}", "{sel_n} selected")),
+                )
+                .child(
+                    div().flex().items_center().gap(px(3.))
+                        .child(
+                            Button::ghost("cat-card-batch-toggle")
+                                .sized(ButtonSize::Xs)
+                                .icon(if target_done { "check" } else { "restore" })
+                                .label(if target_done { tr("完成", "Done") } else { tr("恢复", "Reopen") })
+                                .disabled(selected_todo_pairs.is_empty())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    let pairs = selected_todo_pairs.clone();
+                                    let this = this_tog.clone();
+                                    v.clear_selection();
+                                    cx.notify();
+                                    cx.defer(move |cx| {
+                                        reminder_service::batch_toggle_todos_with_feedback(pairs, target_done, true, cx);
+                                        let _ = this.update(cx, |v, cx| { v.seen_rev = u64::MAX; cx.notify(); });
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::destructive("cat-card-batch-del")
+                                .sized(ButtonSize::Xs)
+                                .icon("bin")
+                                .label(tr("删除", "Delete"))
+                                .disabled(selected_all_pairs.is_empty())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    let pairs = selected_all_pairs.clone();
+                                    let this = this_del.clone();
+                                    v.clear_selection();
+                                    cx.notify();
+                                    cx.defer(move |cx| {
+                                        reminder_service::batch_delete_todos_with_feedback(pairs, true, cx);
+                                        let _ = this.update(cx, |v, cx| { v.seen_rev = u64::MAX; cx.notify(); });
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::ghost("cat-card-batch-clear")
+                                .sized(ButtonSize::Xs)
+                                .icon("x")
+                                .tip(tr("取消选择", "Clear selection"), None)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.clear_selection();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        } else {
+            div()
+                .h(px(30.))
+                .px(px(8.))
+                .bg(color::muted_half())
+                .border_b_1()
+                .border_color(color::border())
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div().flex().items_center().gap(px(2.))
+                        .child(
+                            Button::ghost("cat-card-tab-all")
+                                .sized(ButtonSize::Xs)
+                                .selected(!self.show_done && !self.today_only)
+                                .label(format!("{} {}", tr("全部", "All"), summary.pending))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.show_done = false;
+                                    v.today_only = false;
+                                    v.clear_selection();
+                                    v.rebuild_rows(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::ghost("cat-card-tab-today")
+                                .sized(ButtonSize::Xs)
+                                .selected(!self.show_done && self.today_only)
+                                .label(format!("{} {}", tr("今日", "Today"), summary.today))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.show_done = false;
+                                    v.today_only = true;
+                                    v.clear_selection();
+                                    v.rebuild_rows(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::ghost("cat-card-tab-done")
+                                .sized(ButtonSize::Xs)
+                                .selected(self.show_done)
+                                .label(format!("{} {}", tr("已完成", "Done"), summary.completed))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.show_done = true;
+                                    v.today_only = false;
+                                    v.clear_selection();
+                                    v.rebuild_rows(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    Button::ghost("cat-card-target-chip")
+                        .sized(ButtonSize::Xs)
+                        .label(format!("→ {target_label}"))
+                        .tip(tr("点击更改快捷写入目标文档", "Change quick-add target document"), None)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.menu = true;
+                            v.pick_doc = true;
+                            cx.notify();
+                        })),
+                )
+        };
         let body = if row_count == 0 {
             div().flex_1().p(px(16.)).flex().items_center().justify_center().text_size(px(12.)).text_color(color::muted_foreground())
                 .child(if self.show_done {
@@ -596,6 +803,7 @@ impl Render for CategoryCardView {
                     if v.pick_doc { v.pick_doc = false; cx.notify(); }
                     else if v.menu { v.menu = false; cx.notify(); }
                     else if v.subtask_parent.is_some() { v.subtask_parent = None; cx.notify(); }
+                    else if !v.selected.is_empty() { v.clear_selection(); cx.notify(); }
                     else { v.fold(window, cx); }
                     cx.stop_propagation();
                 }
@@ -655,6 +863,7 @@ impl Render for CategoryCardView {
                     .label(format!("{} · {}", tr("已完成", "Completed"), summary.completed))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.show_done = !v.show_done;
+                        v.clear_selection();
                         v.rebuild_rows(cx);
                         cx.notify();
                     })))

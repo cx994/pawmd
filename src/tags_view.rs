@@ -58,7 +58,7 @@ pub(crate) enum TagFilterPage { Stickies, Todos }
 
 pub(crate) struct TagFilter {
     pub selected: Option<String>,
-    open: bool,
+    pub(crate) open: bool,
     input: Entity<TextField>,
     scroll: ScrollHandle,
     _sub: Subscription,

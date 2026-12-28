@@ -1624,6 +1624,7 @@ impl Workspace {
             self.trash = self.store.list_trash();
         }
         if view != View::Stickies { self.stickies.more = None; }
+        if view != View::Todos { self.todos.delete_confirm = None; }
         self.close_tag_filters_except(view);
         self.view = view;
         self.row_menu = None;
@@ -2714,8 +2715,9 @@ impl Render for Workspace {
             }
         }).absolute().inset_0();
         // a dialog holds the keyboard while open (Esc and ↩ go to it, not to the editor behind)
-        self.dialog_focus.sync(self.export_dialog.is_some() || self.doc_info.is_some() || self.import_apps.is_some(), window, cx);
+        self.dialog_focus.sync(self.export_dialog.is_some() || self.doc_info.is_some() || self.import_apps.is_some() || self.todos.delete_confirm.is_some(), window, cx);
         let confirm = self.render_confirm(window, cx);
+        let todos_delete_dialog = self.render_todos_delete_dialog(window, cx);
         let trash_menu = self.render_trash_menu(cx);
         let page_menus = self.render_page_menus(window, cx);
         let theme_menu = self.render_theme_menu(window, cx);
@@ -2923,6 +2925,10 @@ impl Render for Workspace {
                     cx.stop_propagation();
                     return;
                 }
+                if w.view == View::Todos && w.handle_todos_key(ev, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 // Esc in the sidebar or the header (nothing there took it): back to the document
                 if ev.keystroke.key == "escape" && !w.doc_menu && !w.mode_menu && w.doc_info.is_none() && w.history.is_none() && w.escape_to_page(window, cx) {
                     cx.stop_propagation();
@@ -2979,11 +2985,12 @@ impl Render for Workspace {
                 }
                 if w.record_shortcut(ev, cx) { return; }
                 // Esc cancels a confirmation dialog.
-                if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_dialog.is_some() || w.import_apps.is_some()) {
+                if ev.keystroke.key == "escape" && (w.confirm.is_some() || w.export_dialog.is_some() || w.import_apps.is_some() || w.todos.delete_confirm.is_some()) {
                     w.confirm = None;
                     w.after_save = None;
                     w.export_dialog = None;
                     w.import_apps = None;
+                    w.todos.delete_confirm = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3042,6 +3049,7 @@ impl Render for Workspace {
             .children(pref_menu)
             .children(font_menu)
             .children(confirm)
+            .children(todos_delete_dialog)
             .children(move_dlg)
             .children(export_dialog)
             .children(import_apps)
