@@ -209,6 +209,12 @@ pub fn text(op: &str, v: &Value) -> String {
                 s(v, "width"), onoff(&v["reading"]), onoff(&v["refs"]), onoff(&v["outline"]), if v["info_row"].is_string() { s(v, "info_row") } else { v["info_row"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default() });
         }
         "insert" => o += &format!("inserted {}\n", refs(&v["inserted"])),
+        "log" => {
+            let verb = if v["appended"].as_u64().unwrap_or(0) > 0 { "logged" } else { "ready" };
+            let r = s(v, "ref");
+            let anchor = if r.is_empty() { String::new() } else { format!("#{}", r.trim_start_matches('#')) };
+            o += &format!("{verb} {}{anchor} ({})\n", s(v, "path"), s(v, "date"));
+        }
         "replace" => o += &format!("replaced {} block(s) with {}\n", s(v, "replaced"), refs(&v["inserted"])),
         "remove" => o += &format!("removed {} block(s)\n", s(v, "removed")),
         "move" => o += &format!("moved to {}\n", refs(&v["moved"])),

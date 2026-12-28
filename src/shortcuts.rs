@@ -213,6 +213,13 @@ mod tests {
         assert_eq!(super::keys("⌘ + Shift + J"), if cfg!(target_os = "macos") { "⌘ + Shift + J" } else { "Ctrl + Shift + J" });
         assert_eq!(super::info("workspace::ToggleVim").map(|i| i.0), Some(2));
     }
+    #[test]
+    fn today_journal_shortcut_uses_alt_j() {
+        let j = KeyBinding::new("alt-j", crate::app::OpenTodayJournal, None);
+        assert_eq!(pc_binding(j).unwrap().keystrokes().iter().map(unparse).collect::<Vec<_>>(), ["alt-j"]);
+        assert_eq!(super::windows_keys("⌥ + J"), "Alt + J");
+        assert_eq!(super::info("workspace::OpenTodayJournal").map(|i| i.0), Some(1));
+    }
     /// 后退 / 前进: Alt+← / Alt+→ on PCs, which no PC-mapped key takes (word
     /// moves become Ctrl+←/→ there).
     #[test]
@@ -377,6 +384,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
     Some(match name.rsplit("::").next().unwrap_or(name) {
         "NewDoc" => (0, "新建文档", "New document"),
         "QuickNew" => (0, "新建笔记窗口", "New note window"),
+        "OpenTodayJournal" => (1, "今日日志", "Today's Log"),
         "CloseWindow" => (0, "关闭窗口", "Close window"),
         "HideApp" => (0, "隐藏 PawMD", "Hide PawMD"),
         "Minimize" => (0, "最小化窗口", "Minimize window"),

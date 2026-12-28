@@ -5,6 +5,7 @@
 //! the selection valid and records undo snapshots.
 
 use crate::model::*;
+pub use crate::journal::JournalDayTarget;
 use std::cell::{Cell, RefCell};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
@@ -2469,6 +2470,125 @@ impl Core {
             self.sel = Selection::caret(Pos::new(new_id, 0));
         }
         true
+    }
+
+    /// Index at which a new `## {day}` section should be inserted to maintain
+    /// reverse-chronological order (prepends at `0` unless a newer `## YYYY-MM-DD`
+    /// heading already exists, in which case it lands before the first older one).
+    fn journal_day_insert_index(&self, day: &str) -> usize {
+        let mut has_newer = false;
+        let mut first_older = None;
+        for (i, b) in self.doc.blocks.iter().enumerate() {
+            if let Some(key) = crate::journal::block_day_heading(b) {
+                if key.as_str() > day {
+                    has_newer = true;
+                } else if key.as_str() < day && first_older.is_none() {
+                    first_older = Some(i);
+                }
+            }
+        }
+        if !has_newer { 0 } else { first_older.unwrap_or(self.doc.blocks.len()) }
+    }
+
+    /// Ensure a top-level `## YYYY-MM-DD` daily journal section exists, unfold it,
+    /// and place the caret on its first body block.
+    pub fn ensure_journal_day(&mut self, day: &str) -> anyhow::Result<crate::journal::JournalDayTarget> {
+        let day = crate::journal::normalize_journal_day(day)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal date: {day}"))?;
+        let is_empty_text = |b: &Block| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty();
+        if let Some(idx) = self.doc.blocks.iter().position(|b| crate::journal::block_day_heading(b).as_deref() == Some(day.as_str())) {
+            let heading_id = self.doc.blocks[idx].id;
+            let body_id = if let Some(next) = self.doc.blocks.get(idx + 1)
+                && crate::journal::block_day_heading(next).is_none()
+            {
+                next.id
+            } else {
+                self.checkpoint(EditKind::Other);
+                self.break_coalescing();
+                let body = Block::text("");
+                let id = body.id;
+                self.doc.blocks.insert(idx + 1, body);
+                id
+            };
+            self.unfold_to(body_id);
+            self.block_sel = None;
+            self.cell_sel = None;
+            self.sel = Selection::caret(Pos::new(body_id, 0));
+            self.fix_selection();
+            return Ok(crate::journal::JournalDayTarget { heading_id, body_id, created_section: false });
+        }
+        let insert_at = self.journal_day_insert_index(&day);
+        let replace_blank = insert_at == 0 && self.doc.blocks.len() == 1 && is_empty_text(&self.doc.blocks[0]);
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let heading = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain(&day));
+        let heading_id = heading.id;
+        let body = Block::text("");
+        let body_id = body.id;
+        if replace_blank {
+            self.doc.blocks = vec![heading, body];
+        } else {
+            self.doc.blocks.splice(insert_at..insert_at, [heading, body]);
+        }
+        self.unfold_to(body_id);
+        self.block_sel = None;
+        self.cell_sel = None;
+        self.sel = Selection::caret(Pos::new(body_id, 0));
+        self.fix_selection();
+        Ok(crate::journal::JournalDayTarget { heading_id, body_id, created_section: true })
+    }
+
+    /// Ensure `## YYYY-MM-DD` exists and append `new_blocks` at the end of that day's
+    /// section (replacing a lone empty placeholder paragraph if present), all within a
+    /// single undo step.
+    pub fn append_journal_blocks(&mut self, day: &str, new_blocks: Vec<Block>) -> anyhow::Result<(crate::journal::JournalDayTarget, Vec<BlockId>)> {
+        let day = crate::journal::normalize_journal_day(day)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal date: {day}"))?;
+        if new_blocks.is_empty() {
+            let target = self.ensure_journal_day(&day)?;
+            return Ok((target, vec![]));
+        }
+        let new_blocks: Vec<Block> = new_blocks.iter().map(Block::fresh_ids).collect();
+        let inserted_ids: Vec<BlockId> = new_blocks.iter().map(|b| b.id).collect();
+        let is_empty_text = |b: &Block| matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty();
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.block_sel = None;
+        self.cell_sel = None;
+
+        let target = if let Some(idx) = self.doc.blocks.iter().position(|b| crate::journal::block_day_heading(b).as_deref() == Some(day.as_str())) {
+            let heading_id = self.doc.blocks[idx].id;
+            let section_end = self.doc.blocks[idx + 1..]
+                .iter()
+                .position(|b| crate::journal::block_day_heading(b).is_some() || matches!(b.kind, BlockKind::Heading { level, .. } if level <= 2))
+                .map_or(self.doc.blocks.len(), |off| idx + 1 + off);
+            if section_end == idx + 2 && is_empty_text(&self.doc.blocks[idx + 1]) {
+                self.doc.blocks.splice(idx + 1..idx + 2, new_blocks);
+            } else {
+                self.doc.blocks.splice(section_end..section_end, new_blocks);
+            }
+            let body_id = self.doc.blocks[idx + 1].id;
+            crate::journal::JournalDayTarget { heading_id, body_id, created_section: false }
+        } else {
+            let insert_at = self.journal_day_insert_index(&day);
+            let replace_blank = insert_at == 0 && self.doc.blocks.len() == 1 && is_empty_text(&self.doc.blocks[0]);
+            let heading = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain(&day));
+            let heading_id = heading.id;
+            let body_id = inserted_ids[0];
+            if replace_blank {
+                self.doc.blocks = std::iter::once(heading).chain(new_blocks).collect();
+            } else {
+                self.doc.blocks.splice(insert_at..insert_at, std::iter::once(heading).chain(new_blocks));
+            }
+            crate::journal::JournalDayTarget { heading_id, body_id, created_section: true }
+        };
+
+        let focus_id = *inserted_ids.last().unwrap();
+        self.unfold_to(focus_id);
+        let end = self.text_of(focus_id).map_or(0, |t| t.len());
+        self.sel = Selection::caret(Pos::new(focus_id, end));
+        self.fix_selection();
+        Ok((target, inserted_ids))
     }
 
     pub fn delete_block(&mut self, id: BlockId) {

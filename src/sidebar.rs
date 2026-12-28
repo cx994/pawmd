@@ -257,6 +257,29 @@ impl Workspace {
             if overdue > 0 { crate::design::Badge::destructive(attention.to_string()) } else { crate::design::Badge::new(attention.to_string()) }
         });
         let stickies_badge = (total > 0).then(|| crate::design::Badge::new(total.to_string()));
+        let journal_active = self.is_current_monthly_journal();
+        let journal_title = crate::settings::tr("今日日志", "Today's Log");
+        let journal_row = crate::design::focus::focusable(div()
+            .id("nav-journal")
+            .h(px(ROW_H))
+            .pl(px(6.))
+            .pr(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .rounded(px(ROW_R))
+            .cursor_default()
+            .text_size(px(theme::ui_font()))
+            .line_height(px(20.))
+            .text_color(if journal_active { Theme::sidebar_text_on() } else { Theme::sidebar_text() })
+            .when(journal_active, |d| d.bg(Theme::sidebar_selected()))
+            .when(!journal_active, |d| d.hover(|s| s.bg(Theme::sidebar_hover())))
+            .child(div().size(px(20.)).flex_none().flex().items_center().justify_center()
+                .child(icon("ft-date", ROW_ICON, if journal_active { Theme::sidebar_text_on() } else { Theme::icon() })))
+            .child(div().flex_1().min_w_0().truncate().child(journal_title))
+            .on_click(cx.listener(|w, _, window, cx| w.open_today_journal(window, cx))), ROW_R)
+            .relative().children(crate::devtools::row_probe(journal_title))
+            .tip(crate::settings::tr("打开本月日志并定位今日小节", "Open this month's journal at today's section"), Some(crate::shortcuts::hint("workspace::OpenTodayJournal", "⌥ + J")));
         let nav = div()
             .flex_none()
             .px(px(SB_X))
@@ -264,6 +287,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(ROW_GAP))
+            .child(journal_row)
             .child(nav_row("nav-todos", "list-todo", crate::settings::tr("待办与提醒", "Todos & Reminders"), todos_active, todos_badge, View::Todos, cx))
             .child(nav_row("nav-stickies", "sticky-note", crate::settings::tr("便签", "Sticky Notes"), stickies_active, stickies_badge, View::Stickies, cx)
                 .tip(&crate::localized_format!("{total} 张便签 · {desktop} 张在桌面", "{total} stickies · {desktop} on desktop"), None)

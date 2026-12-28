@@ -23,7 +23,7 @@ use web_time::Instant;
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
 
-actions!(workspace, [NewDoc, OpenFile, OpenFolder, ImportDoc, ImportFolder, ImportFromApps, ToggleSidebar, RevealInSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, CloseWindow, Quit,
+actions!(workspace, [NewDoc, OpenTodayJournal, OpenFile, OpenFolder, ImportDoc, ImportFolder, ImportFromApps, ToggleSidebar, RevealInSidebar, FocusSearch, FindInDoc, ReplaceInDoc, OpenSettings, OpenAbout, CheckForUpdates, CloseWindow, Quit,
     HideApp, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, ToggleDarkMode, StartPresentationFromStart, StartPresentationFromCurrent]);
 // A confirmation dialog's keys, in its own key context: ↩ is the action button, Esc 取消.
 actions!(confirm, [ConfirmOk, ConfirmCancel]);
@@ -73,6 +73,7 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
             items: vec![
                 MenuItem::action(tr("新建文档", "New Document"), NewDoc),
                 MenuItem::action(tr("新建笔记窗口", "New Note Window"), crate::quick_note::QuickNew),
+                MenuItem::action(tr("今日日志", "Today's Log"), OpenTodayJournal),
                 MenuItem::action(tr("打开 Markdown 文件…", "Open Markdown File…"), OpenFile),
                 MenuItem::action(tr("添加文件夹…", "Add Folder…"), OpenFolder),
                 // 打开 uses things where they are; 导入 copies them in: two groups.
@@ -203,6 +204,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-z", crate::editor::keymap::Redo, Some("Workspace")),
         KeyBinding::new("cmd-y", crate::editor::keymap::Redo, Some("Workspace")),
         KeyBinding::new(crate::shortcuts::NEW_DOC, NewDoc, None),
+        KeyBinding::new("alt-j", OpenTodayJournal, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-i", ImportDoc, None),
         KeyBinding::new("cmd-o", OpenFile, None),
@@ -448,6 +450,8 @@ pub struct Workspace {
     pub(crate) sticky_index: std::cell::RefCell<(u64, fdl_core::stickies::StickyIndex)>,
     pub entries: crate::entries::Entries,
     pub current: Option<String>,
+    /// Last opened monthly journal document id, used to highlight Today's Log even if renamed/moved.
+    pub(crate) last_journal_id: Option<String>,
     pub editor: Option<Entity<Editor>>,
     pub search: Entity<TextField>,
     /// Keyboard highlight inside search results.
@@ -869,6 +873,7 @@ impl Workspace {
             sticky_index: Default::default(),
             entries: entries.into(),
             current: None,
+            last_journal_id: None,
             editor: None,
             search,
             search_sel: None,
@@ -1394,6 +1399,171 @@ impl Workspace {
     pub fn new_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let parent = self.creation_parent();
         self.create_doc(self.quick_markdown(parent.as_deref()), parent, window, cx);
+    }
+
+    /// Top-level folder owning the active journal: current document/folder's top-level folder
+    /// (excluding loose files), else quick-note folder, else first shown top-level folder.
+    fn journal_target_top(&self) -> Option<String> {
+        let shown: Vec<String> = self.store.shown_tops().into_iter().map(|t| t.0).collect();
+        let valid = |k: String| (k != fdl_core::top_folders::LOOSE_KEY && shown.iter().any(|s| s == &k)).then_some(k);
+        self.current.as_deref().and_then(|id| self.store.top_of(id)).and_then(valid)
+            .or_else(|| self.folder_current.as_deref().and_then(|id| self.store.top_of(id)).and_then(valid))
+            .or_else(|| self.store.quick_note_folder().and_then(valid))
+            .or_else(|| shown.into_iter().next())
+    }
+
+    /// Fast metadata-only check for sidebar highlighting of Today's Log.
+    pub(crate) fn is_current_monthly_journal(&self) -> bool {
+        if self.view != View::Doc { return false; }
+        let Some(cur) = self.current.as_deref() else { return false };
+        if self.last_journal_id.as_deref() == Some(cur) { return true; }
+        let today = fdl_core::journal::today_date_string();
+        let month = &today[..7];
+        self.entries.iter().find(|e| e.id == cur)
+            .is_some_and(|e| fdl_core::journal::is_monthly_journal_entry(e, month, &self.entries))
+    }
+
+    /// Alt+J / sidebar Today's Log: open (or create) this month's reverse-chronological
+    /// Markdown journal, ensure today's `## YYYY-MM-DD` section in place (preserving undo
+    /// history), scroll to it, and focus the editor.
+    pub fn open_today_journal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.still_loading(cx) { return; }
+        if self.drawer(window) {
+            self.sidebar_open = false;
+            cx.notify();
+        }
+        if self.after_tree_writes(|w, window, cx| w.open_today_journal(window, cx)) { return; }
+        let Some(top_key) = self.journal_target_top() else {
+            self.show_toast_kind(ToastKind::Info, crate::settings::tr("请先添加或打开一个笔记文件夹", "Add or open a folder first"), cx);
+            return;
+        };
+        let today = fdl_core::journal::today_date_string();
+        let month = today[..7].to_string();
+        let top_entries: Vec<Entry> = self.entries.iter().filter(|e| e.top == top_key).cloned().collect();
+        let cur_doc = self.current.clone().zip(self.editor.as_ref().map(|ed| ed.read(cx).core.doc.clone()));
+        let default_folder = crate::settings::tr("日记", "Journal");
+        let resolved = match fdl_core::journal::resolve_monthly_journal(&today, top_entries.iter(), default_folder, |e| {
+            if let Some((cid, doc)) = &cur_doc && cid == &e.id { return Some(doc.clone()); }
+            self.store.load(&e.id).ok()
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                self.show_toast_kind(ToastKind::Error, &e.to_string(), cx);
+                return;
+            }
+        };
+        match resolved {
+            fdl_core::journal::JournalResolution::Ambiguous(paths) => {
+                let joined = paths.join(crate::settings::tr("、", ", "));
+                self.show_toast_kind(
+                    ToastKind::Error,
+                    &crate::localized_format!(
+                        "检测到多个本月日志（{}），请先合并或移入回收站",
+                        "Multiple monthly journals found ({}); merge or trash duplicates first",
+                        joined
+                    ),
+                    cx,
+                );
+            }
+            fdl_core::journal::JournalResolution::Missing { folder_id, folder_name } => {
+                if !self.save_before(cx, |w, window, cx| w.open_today_journal(window, cx)) { return; }
+                let file_before = self.store.track_file_changes();
+                let parent = match folder_id {
+                    Some(id) => Some(id),
+                    None => {
+                        let top_parent = crate::shared_store::top_row(&top_key);
+                        match self.store.folder_at(Some(&top_parent), &[folder_name.as_str()]) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                self.show_toast_with(
+                                    crate::design::Toast::new(ToastKind::Error, crate::settings::tr("创建日志目录失败", "Could not create journal folder"))
+                                        .description(crate::settings::diagnostic(&e.to_string())),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                };
+                let mut core = crate::editor::core::Core::new(crate::model::Document {
+                    title: crate::model::RichText::plain(&month),
+                    ..Default::default()
+                });
+                let _ = core.ensure_journal_day(&today);
+                match self.store.create_markdown_in(&core.doc, "", parent.as_deref()) {
+                    Ok(id) => {
+                        self.search_open = false;
+                        self.doc_info = None;
+                        self.entries.set(self.store.list());
+                        self.sort();
+                        self.reveal_in_tree(&id);
+                        self.last_journal_id = Some(id.clone());
+                        self.remember_files(file_before, crate::settings::tr("今日日志", "Today's Log"));
+                        if self.try_open(&id, window, cx) {
+                            self.focus_today_journal_in_editor(&today, window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        self.show_toast_with(
+                            crate::design::Toast::new(ToastKind::Error, crate::settings::tr("创建本月日志失败", "Could not create monthly journal"))
+                                .description(crate::settings::diagnostic(&e.to_string())),
+                            cx,
+                        );
+                    }
+                }
+            }
+            fdl_core::journal::JournalResolution::Found(doc_id) => {
+                if self.history.is_some() { self.close_history(cx); }
+                self.last_journal_id = Some(doc_id.clone());
+                if (self.view != View::Doc || self.current.as_deref() != Some(doc_id.as_str()))
+                    && !self.try_open(&doc_id, window, cx)
+                {
+                    return;
+                }
+                self.focus_today_journal_in_editor(&today, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn focus_today_journal_in_editor(&mut self, today: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reading() {
+            self.set_mode(false, window, cx);
+        }
+        let Some(ed) = self.editor.clone() else { return };
+        let read_only = ed.read(cx).read_only;
+        if read_only {
+            let existing = ed.read(cx).core.doc.blocks.iter().position(|b| fdl_core::journal::block_day_heading(b).as_deref() == Some(today))
+                .map(|idx| {
+                    let blocks = &ed.read(cx).core.doc.blocks;
+                    blocks.get(idx + 1).filter(|n| fdl_core::journal::block_day_heading(n).is_none()).map_or(blocks[idx].id, |n| n.id)
+                });
+            if let Some(target_id) = existing {
+                let focus = ed.update(cx, |e, cx| {
+                    e.scroll_to_block(target_id, cx);
+                    e.focus.clone()
+                });
+                window.focus(&focus, cx);
+            } else {
+                self.show_toast_kind(ToastKind::Info, crate::settings::tr("当前日志为只读，无法插入今日小节", "This journal is read-only; cannot insert today's section"), cx);
+            }
+            return;
+        }
+        let outcome = ed.update(cx, |e, cx| {
+            let target = e.core.ensure_journal_day(today).ok()?;
+            let mutated = e.core.dirty;
+            if mutated {
+                e.changed(window, cx);
+            }
+            e.scroll_to_block(target.body_id, cx);
+            Some((e.focus.clone(), target.created_section))
+        });
+        if let Some((focus, created_section)) = outcome {
+            window.focus(&focus, cx);
+            if created_section {
+                let _ = self.flush(cx);
+            }
+        }
     }
 
     /// A 快速笔记 window's own note: in the top-level folder Settings › 文档库 picks (2.8),
@@ -2871,6 +3041,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::nav_history::GoBack, window, cx| w.go(crate::nav_history::Dir::Back, window, cx)))
             .on_action(cx.listener(|w, _: &crate::nav_history::GoForward, window, cx| w.go(crate::nav_history::Dir::Forward, window, cx)))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
+            .on_action(cx.listener(|w, _: &OpenTodayJournal, window, cx| w.open_today_journal(window, cx)))
             .on_action(cx.listener(|w, _: &ImportDoc, window, cx| w.open_import(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_file_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFolder, window, cx| w.open_folder_dialog(window, cx)))

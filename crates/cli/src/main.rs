@@ -10,6 +10,7 @@ mod boards;
 mod entries;
 mod fail;
 mod help;
+mod journal;
 mod js;
 mod library;
 mod mcp;
@@ -142,7 +143,7 @@ fn cells(a: &Args) -> R<Option<Value>> {
     Ok(Some(Value::Object(o)))
 }
 
-const WRITES: &[&str] = &["sticky", "sticky_new", "sticky_append", "insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
+const WRITES: &[&str] = &["log", "sticky", "sticky_new", "sticky_append", "insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
     "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
     "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean",
     "todo_add", "todo_done", "todo_delete", "remind_set", "remind_snooze"];
@@ -266,6 +267,17 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
     };
     let num = |k: &str| a.get(k).and_then(|n| n.parse::<u64>().ok());
     let op = match (cmd, sub.as_deref()) {
+        ("log" | "journal", _) => {
+            let md_opt = input.value(a, "md")?;
+            if !a.pos.is_empty() && md_opt.is_some() {
+                return Err(fail("usage", "pass either positional text or --md, not both").hint("paw log \"实验记录\"  or  paw log --md -"));
+            }
+            let md = md_opt.or_else(|| (!a.pos.is_empty()).then(|| a.pos.join(" ")));
+            put(&mut v, "md", md);
+            put(&mut v, "date", a.get("date"));
+            put(&mut v, "folder", a.get("in"));
+            "log"
+        }
         ("stickies", _) if a.pos.is_empty() => { put(&mut v, "source", a.get("source")); "stickies" }
         ("sticky", Some(on @ ("add" | "remove"))) if !a.pos.is_empty() => {
             return Ok((a.pos.iter().map(|doc| ("sticky".into(), json!({ "doc": doc, "on": on == "add" }))).collect(), true));
@@ -669,10 +681,17 @@ pub fn execute(raw: Vec<String>, mut input: Input, out: &mut String) -> R<()> {
         } else { *out += &output::report(&report, dry); }
     }
     if json_out { *out += &format!("{v}\n"); }
-    // `new … --open`: written, then shown in PawMD, as 新建 there opens what it made.
-    if cmd == "new" && a.has("open") && !dry && let Some(path) = v.get("path").and_then(Value::as_str) {
+    // `new … --open` / `log … --open`: written, then shown in PawMD.
+    if matches!(cmd.as_str(), "new" | "log" | "journal") && a.has("open") && !dry && let Some(path) = v.get("path").and_then(Value::as_str) {
         let mut s = Session::open(a.get("library"))?;
-        let mut how = parse(vec![path.to_string()])?;
+        let target = if matches!(cmd.as_str(), "log" | "journal")
+            && let Some(r) = v.get("ref").and_then(Value::as_str).filter(|r| !r.is_empty())
+        {
+            format!("{path}#{}", r.trim_start_matches('#'))
+        } else {
+            path.to_string()
+        };
+        let mut how = parse(vec![target])?;
         how.flags.extend(a.flags.iter().filter(|f| *f == "json").cloned());
         app_control::open(&mut s, &how, out)?;
     }

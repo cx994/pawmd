@@ -388,7 +388,7 @@ impl Session {
     pub(crate) fn folder_rel(&self, id: Option<&str>) -> String { id.and_then(|i| self.entry_by_id(i)).map(|e| e.meta.rel.trim_end_matches('/').to_string()).unwrap_or_default() }
 
     /// The open document a spec names (its session key, its path, its title), read in on first use.
-    fn doc(&mut self, spec: &str) -> R<usize> {
+    pub(crate) fn doc(&mut self, spec: &str) -> R<usize> {
         // A document made in this run is known by its path until commit.
         if let Some(i) = self.docs.iter().position(|d| d.key == spec || d.path == spec.trim_matches('/')) { return Ok(i); }
         let id = self.find_entry(spec)?;
@@ -520,6 +520,7 @@ impl Session {
             "set" => self.set(a),
             "create" => self.create(a),
             "mkdir" => self.mkdir(a),
+            "log" => self.log(a),
             "tags" => self.tags(a),
             "tagged" => self.tagged(a),
             "stickies" => self.stickies(a),
@@ -853,7 +854,7 @@ impl Session {
     /// `markdown`: for a Markdown file, which keeps `[[…]]` as it is written
     /// (its links are by name), so they are only checked.
     /// `top`: the top-level folder the document is in, whose assets take the pictures.
-    fn link(&mut self, list: &mut [Block], markdown: bool, top: &str) -> R<()> {
+    pub(crate) fn link(&mut self, list: &mut [Block], markdown: bool, top: &str) -> R<()> {
         let dir = self.top_dir(top);
         let assets = Store::assets_in(&dir);
         let mut err = None;
@@ -1004,7 +1005,7 @@ impl Session {
         Ok(json!({ "path": self.docs[i].path, "set": self.refs(i, &[id]) }))
     }
 
-    fn create(&mut self, a: &Value) -> R<Value> {
+    pub(crate) fn create(&mut self, a: &Value) -> R<Value> {
         let title = need(a, "title")?.trim().to_string();
         if title.is_empty() { return Err(fail("bad_args", "a new document needs a title")); }
         let folder = arg(a, "folder").map(str::to_string);

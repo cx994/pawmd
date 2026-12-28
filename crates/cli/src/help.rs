@@ -23,6 +23,7 @@ pub const HELP: &str = "paw — read, search, edit and script a PawMD library
   paw check                            broken links, unreadable files, unused assets
 
   paw new TITLE [--in FOLDER | --child-of DOC] [--md TEXT|-] [--kind doc|md|board|table] [--open]
+  paw log [TEXT…] [--date YYYY-MM-DD] [--in FOLDER] [--md TEXT|-] [--open]   monthly reverse-chronological journal
   paw mkdir NAME [--in FOLDER]
   paw insert DOC [--after|--before|--into|--end-of REF | --start | --end] --md TEXT|-
   paw replace DOC#REF [--section] --md TEXT|-
@@ -187,6 +188,17 @@ or from CSV text whose first row names them (types guessed from the values).
   paw new 书单 --kind table --fields 书名,作者,状态
   paw new 架构图 --kind board"),
     (&["mkdir"], "paw mkdir NAME [--in FOLDER]"),
+    (&["log", "journal"], "paw log [TEXT…] [--md TEXT|-] [--date YYYY-MM-DD] [--in FOLDER] [--open] [--dry-run]
+
+Appends a Markdown entry to this month's reverse-chronological research journal
+(Journal/YYYY-MM.md or 日记/YYYY-MM.md, with ## YYYY-MM-DD sections newest first).
+With no text, ensures the monthly file and date section exist and prints its ref.
+Alias: `paw journal`. Fails closed with exit code 3 (`ambiguous`) if multiple active
+monthly journals match without a unique date heading.
+
+  paw log \"跑完 ablation 实验，F1 提升 1.8% #科研\"
+  paw log --date 2026-12-26 --md \"- 补记昨日结果\"
+  paw log --open"),
     (&["insert", "add"], "paw insert DOC [--after|--before|--into|--end-of REF | --start | --end] --md TEXT|-
 
 New blocks from Markdown; at the end by default. DOC#REF alone means

@@ -388,7 +388,7 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
 fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(37) {
+    match rng.below(38) {
         0 => {
             c.delete_to_start();
             "delete_to_start".into()
@@ -761,6 +761,11 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
                 }
             }
             format!("exit_code_block = {}", c.exit_code_block())
+        }
+        36 => {
+            let day = format!("2026-12-{:02}", 1 + rng.below(28));
+            let _ = c.ensure_journal_day(&day);
+            format!("ensure_journal_day({day:?})")
         }
         _ => {
             // Tab in a table's last cell, or ⌘⏎ to leave a code block: the caret goes to the start.

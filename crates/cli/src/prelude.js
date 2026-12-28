@@ -103,6 +103,7 @@ globalThis.lib = {
   find(query, o = {}) { return __call("find", { query, tags: o.tags == null ? undefined : [].concat(o.tags), folder: o.folder ?? o.in, limit: o.limit }); },
   doc(path, o = {}) { return new Doc(__call("load", { doc: path, rev: o.rev })); },
   create(title, o = {}) { const r = __call("create", { title, folder: o.folder ?? o.in, md: o.md, markdown: o.markdown, kind: o.kind, csv: o.csv, fields: o.fields }); return r.key ? new Doc(r) : r; },
+  log(text, o = {}) { if (typeof text === "object" && text) { o = text; text = o.md; } return __call("log", { md: text, date: o.date, folder: o.folder ?? o.in }); },
   mkdir(name, o = {}) { return __call("mkdir", { name, folder: o.folder ?? o.in }); },
   check() { return __call("check"); },
   trash() { return __call("trash_list").items; },
