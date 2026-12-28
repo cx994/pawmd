@@ -46,6 +46,7 @@ class Doc {
   setKind(at, kind) { this._call("set", { at: __anchor(at), kind }); }
   addTodo(text, o = {}) { return this._call("todo_add", { text, due: o.due, repeat: o.repeat, notify_before: o.notifyBefore ?? o.before, silent: o.silent }); }
   completeTodo(at, done = true) { return this._call("todo_done", { at: __anchor(at), done }); }
+  deleteTodo(at) { return Array.isArray(at) ? this._call("todo_delete", { ats: at.map(__anchor) }) : this._call("todo_delete", { at: __anchor(at) }); }
   setReminder(at, o = {}) { return this._call("remind_set", { at: __anchor(at), time: o.time ?? o.due, before: o.before ?? o.notifyBefore, repeat: o.repeat, silent: o.silent, clear: o.clear }); }
   snoozeReminder(at, o = {}) { return this._call("remind_snooze", { at: __anchor(at), for: o.for, until: o.until }); }
   rename(title) { this._call("rename", { title }); }
@@ -121,6 +122,7 @@ globalThis.lib = {
   todos(o = {}) { return __call("todos", { status: o.status, doc: o.doc, with_reminder: o.withReminder, limit: o.limit }).items; },
   addTodo(doc, text, o = {}) { return __call("todo_add", { doc, text, due: o.due, repeat: o.repeat, notify_before: o.notifyBefore ?? o.before, silent: o.silent }); },
   setTodoDone(doc, at, done = true) { return __call("todo_done", { doc, at: __anchor(at), done }); },
+  deleteTodo(doc, at) { return Array.isArray(at) ? __call("todo_delete", { doc, ats: at.map(__anchor) }) : __call("todo_delete", { doc, at: __anchor(at) }); },
   setReminder(doc, at, o = {}) { return __call("remind_set", { doc, at: __anchor(at), time: o.time ?? o.due, before: o.before ?? o.notifyBefore, repeat: o.repeat, silent: o.silent, clear: o.clear }); },
   snoozeReminder(doc, at, o = {}) { return __call("remind_snooze", { doc, at: __anchor(at), for: o.for, until: o.until }); },
   call: __call,

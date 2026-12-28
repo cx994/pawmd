@@ -14,7 +14,7 @@ pub const HELP: &str = "paw — read, search, edit and script a PawMD library
   paw read DOC[#REF] [--section] [--as md|text|xml|json] [--max-chars N]
   paw blocks DOC[#REF] [--kind K] [--grep TEXT] [--done|--undone]
   paw todos [--status pending|done|overdue|today|upcoming|all] [--doc DOC] [--with-reminder] [--limit N]
-  paw todo add DOC TEXT [--due TIME] [--repeat RULE] [--notify-before DUR] | paw todo done|undone DOC#REF
+  paw todo add DOC TEXT [--due TIME] [--repeat RULE] [--notify-before DUR] | paw todo done|undone DOC#REF | paw todo delete DOC#REF…
   paw stickies [--source folder|collected]
   paw sticky add|remove|new|append …
   paw remind set DOC#REF --at TIME [--before DUR] [--repeat RULE] | clear DOC#REF | snooze DOC#REF --for DUR|--until TIME
@@ -136,13 +136,16 @@ sorted by earliest due date. Default --status is pending.
     (&["todo"], "paw todo add DOC TEXT [--due TIME] [--repeat 1d|1w|1m|weekday|Nd] [--notify-before DUR] [--silent]
 paw todo done DOC#REF
 paw todo undone DOC#REF
+paw todo delete DOC#REF… [--dry-run]
 
-Adds a todo to DOC (optionally with an inline reminder) or toggles an existing
-todo. Completing a todo with a repeating reminder automatically advances its
-reminder to the next cycle and keeps the todo open for the next occurrence.
+Adds a todo to DOC (optionally with an inline reminder), toggles an existing
+todo, or deletes one or more todos while preserving unselected child subtasks
+(hoisting them in place). Completing a todo with a repeating reminder
+automatically advances its reminder to the next cycle and keeps the todo open.
 
   paw todo add 今日待办 \"准备演示材料\" --due \"2026-12-06 15:00\" --notify-before 15m
-  paw todo done 今日待办#3~k7f2"),
+  paw todo done 今日待办#3~k7f2
+  paw todo delete 今日待办#3~k7f2 今日待办#4~m9a2 --dry-run"),
     (&["remind"], "paw remind set DOC#REF --at TIME [--before DUR] [--repeat RULE] [--silent]
 paw remind clear DOC#REF
 paw remind snooze DOC#REF --for DUR | --until TIME

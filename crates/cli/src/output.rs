@@ -235,6 +235,15 @@ pub fn text(op: &str, v: &Value) -> String {
                 o += &format!("{} {}#{}\n", if v["done"] == true { "done" } else { "undone" }, s(v, "path"), s(v, "ref").trim_start_matches('#'));
             }
         }
+        "todo_delete" => {
+            let n = v["deleted"].as_u64().unwrap_or(0);
+            let kept = v["preserved_children"].as_u64().unwrap_or(0);
+            if kept > 0 {
+                o += &format!("deleted {n} todo(s) (preserved {kept} subtask(s))\n");
+            } else {
+                o += &format!("deleted {n} todo(s)\n");
+            }
+        }
         "remind_set" => {
             if v["cleared"] == true {
                 o += &format!("cleared reminder on {}#{}\n", s(v, "path"), s(v, "ref").trim_start_matches('#'));

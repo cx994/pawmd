@@ -195,3 +195,59 @@ fn category_filtering_subtasks_and_tree_projection_via_cli() {
 
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn todo_delete_preserves_unselected_subtasks_and_supports_batch_and_dry_run() {
+    let lib = temp_library();
+
+    let parent = json(&lib, &["todo", "add", "Inbox", "Parent task"]);
+    let parent_ref = parent["ref"].as_str().unwrap().to_string();
+    let _c1 = json(&lib, &["todo", "add", "Inbox", "Child A", "--parent", &parent_ref]);
+    let _c2 = json(&lib, &["todo", "add", "Inbox", "Child B", "--parent", &parent_ref]);
+
+    // Dry-run reports deletion & preserved children without modifying disk.
+    let dry = json(&lib, &["todo", "delete", &format!("Inbox{parent_ref}"), "--dry-run"]);
+    assert_eq!(dry["committed"], false);
+    assert_eq!(dry["deleted"], 1);
+    assert_eq!(dry["preserved_children"], 2);
+    let before = json(&lib, &["todos", "--doc", "Inbox"]);
+    assert!(before["items"].as_array().unwrap().iter().any(|it| it["text"] == "Parent task"));
+
+    // Actual single delete removes Parent task and hoists Child A & Child B in order.
+    let del = json(&lib, &["todo", "delete", &format!("Inbox{parent_ref}")]);
+    assert_eq!(del["committed"], true);
+    assert_eq!(del["deleted"], 1);
+    assert_eq!(del["preserved_children"], 2);
+    let after = json(&lib, &["todos", "--doc", "Inbox"]);
+    let texts: Vec<&str> = after["items"].as_array().unwrap().iter().map(|it| it["text"].as_str().unwrap()).collect();
+    assert!(!texts.contains(&"Parent task"), "{texts:?}");
+    let pos_a = texts.iter().position(|&t| t == "Child A").unwrap();
+    let pos_b = texts.iter().position(|&t| t == "Child B").unwrap();
+    assert!(pos_a < pos_b, "{texts:?}");
+    assert_eq!(after["items"][pos_a]["depth"], 0);
+    assert_eq!(after["items"][pos_b]["depth"], 0);
+
+    // Multi-ref batch delete: [parent2, sub1] deletes both and preserves unselected sub2.
+    let p2 = json(&lib, &["todo", "add", "Inbox", "Parent 2"]);
+    let p2_ref = p2["ref"].as_str().unwrap().to_string();
+    let sub1 = json(&lib, &["todo", "add", "Inbox", "Sub 1", "--parent", &p2_ref]);
+    let sub1_ref = sub1["ref"].as_str().unwrap().to_string();
+    let _sub2 = json(&lib, &["todo", "add", "Inbox", "Sub 2", "--parent", &p2_ref]);
+
+    // Preflight fail-closed: one stale ref cancels the whole batch with zero mutations.
+    let fail_out = quiet(&lib, &["--json", "todo", "delete", &format!("Inbox{p2_ref}"), "Inbox#99~zzzz"]);
+    assert!(!fail_out.status.success());
+    let still = json(&lib, &["todos", "--doc", "Inbox"]);
+    assert!(still["items"].as_array().unwrap().iter().any(|it| it["text"] == "Parent 2"));
+
+    let batch = json(&lib, &["todo", "delete", &format!("Inbox{p2_ref}"), &format!("Inbox{sub1_ref}")]);
+    assert_eq!(batch["deleted"], 2);
+    assert_eq!(batch["preserved_children"], 1);
+    let final_list = json(&lib, &["todos", "--doc", "Inbox"]);
+    let final_texts: Vec<&str> = final_list["items"].as_array().unwrap().iter().map(|it| it["text"].as_str().unwrap()).collect();
+    assert!(!final_texts.contains(&"Parent 2"), "{final_texts:?}");
+    assert!(!final_texts.contains(&"Sub 1"), "{final_texts:?}");
+    assert!(final_texts.contains(&"Sub 2"), "{final_texts:?}");
+
+    let _ = std::fs::remove_dir_all(&lib);
+}

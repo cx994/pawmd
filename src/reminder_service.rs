@@ -483,40 +483,58 @@ fn reload_workspace_doc(w: &mut crate::app::Workspace, doc_id: &str, cx: &mut Co
     }
 }
 
-/// Refresh open `Workspace` entries/editors, sticky notes, and alert windows after a mutation.
+/// Refresh open `Workspace` entries/editors, sticky notes, and alert windows after a single-doc mutation.
 /// Uses an incremental single-document entry update whenever `doc_id` is already listed,
 /// falling back to `store.list()` only for newly created documents (e.g. a brand-new inbox).
 fn sync_after_mutation(doc_id: &str, live: Option<(WindowId, String)>, cx: &mut App) {
+    sync_after_batch_mutations(&[(doc_id.to_string(), live)], cx);
+}
+
+/// Refresh open `Workspace` entries/editors, sticky notes, and alert windows after mutating
+/// one or more documents, updating each already-listed document incrementally and waking
+/// the scheduler once at the end.
+fn sync_after_batch_mutations(docs: &[(String, Option<(WindowId, String)>)], cx: &mut App) {
+    if docs.is_empty() { return; }
     if let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() {
-        let (skip_ws, target_id, fresh) = match live {
-            Some((wid, cur_id)) => {
-                let fresh = store.listed_entry(&cur_id);
-                if let Some(ref f) = fresh {
-                    store.sync_listed_twins(&cur_id, f);
+        let mut need_full_list = false;
+        let mut refreshed: Vec<(String, Option<WindowId>, String, Vec<String>, crate::store::Entry)> = Vec::new();
+        for (doc_id, live) in docs {
+            let (skip_ws, target_id, fresh) = match live {
+                Some((wid, cur_id)) => {
+                    let fresh = store.listed_entry(cur_id);
+                    if let Some(ref f) = fresh {
+                        store.sync_listed_twins(cur_id, f);
+                    }
+                    (Some(*wid), cur_id.clone(), fresh)
                 }
-                (Some(wid), cur_id, fresh)
+                None => {
+                    let fresh = store.refresh_listed_entry(doc_id);
+                    (None, doc_id.clone(), fresh)
+                }
+            };
+            if let Some(fresh) = fresh {
+                let twins = store.twin_ids(&target_id);
+                refreshed.push((doc_id.clone(), skip_ws, target_id, twins, fresh));
+            } else {
+                need_full_list = true;
             }
-            None => {
-                let fresh = store.refresh_listed_entry(doc_id);
-                (None, doc_id.to_string(), fresh)
-            }
-        };
-        if let Some(fresh) = fresh {
-            let twins = store.twin_ids(&target_id);
+        }
+        if !need_full_list {
             for handle in cx.windows() {
                 if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-                    let is_live = skip_ws == Some(handle.window_id());
-                    if is_live && twins.is_empty() {
-                        continue;
-                    }
-                    let target_id = target_id.clone();
-                    let twins = twins.clone();
-                    let fresh = fresh.clone();
-                    let doc_id = doc_id.to_string();
+                    let wid = handle.window_id();
+                    let items: Vec<_> = refreshed.iter().filter_map(|(doc_id, skip_ws, target_id, twins, fresh)| {
+                        let is_live = *skip_ws == Some(wid);
+                        if is_live && twins.is_empty() { return None; }
+                        Some((doc_id.clone(), is_live, target_id.clone(), twins.clone(), fresh.clone()))
+                    }).collect();
+                    if items.is_empty() { continue; }
                     let _ = ws.update(cx, |w, _, cx| {
-                        w.apply_refreshed_entry(&target_id, &twins, &fresh);
-                        if !is_live {
-                            reload_workspace_doc(w, &doc_id, cx);
+                        for (doc_id, is_live, target_id, twins, fresh) in &items {
+                            w.apply_refreshed_entry(target_id, twins, fresh);
+                            if !is_live {
+                                reload_workspace_doc(w, doc_id, cx);
+                            }
                         }
                         cx.notify();
                     });
@@ -526,14 +544,17 @@ fn sync_after_mutation(doc_id: &str, live: Option<(WindowId, String)>, cx: &mut 
             let entries = store.list();
             for handle in cx.windows() {
                 if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-                    let is_live = skip_ws == Some(handle.window_id());
+                    let wid = handle.window_id();
                     let entries = entries.clone();
-                    let doc_id = doc_id.to_string();
+                    let reload_ids: Vec<String> = docs.iter()
+                        .filter(|(_, live)| live.as_ref().map(|(w, _)| *w) != Some(wid))
+                        .map(|(doc_id, _)| doc_id.clone())
+                        .collect();
                     let _ = ws.update(cx, |w, _, cx| {
                         w.entries.set(entries);
                         w.sort();
-                        if !is_live {
-                            reload_workspace_doc(w, &doc_id, cx);
+                        for doc_id in &reload_ids {
+                            reload_workspace_doc(w, doc_id, cx);
                         }
                         cx.notify();
                     });
@@ -543,7 +564,74 @@ fn sync_after_mutation(doc_id: &str, live: Option<(WindowId, String)>, cx: &mut 
     }
     poke(cx);
     crate::reminder_alert::refresh(cx);
-    crate::sticky_note::refresh_doc(doc_id, cx);
+    for (doc_id, _) in docs {
+        crate::sticky_note::refresh_doc(doc_id, cx);
+    }
+}
+
+/// Group `(doc_id, block_ref)` pairs by canonical physical document, preserving first-seen order
+/// and deduplicating identical `block_ref`s per document.
+#[allow(dead_code)]
+fn group_batch_items(items: &[(String, String)], store: &crate::shared_store::SharedStore) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (doc_id, block_ref) in items {
+        if doc_id.is_empty() || block_ref.is_empty() { continue; }
+        if let Some((_, refs)) = groups.iter_mut().find(|(existing, _)| existing == doc_id || store.same_file(existing, doc_id)) {
+            if !refs.iter().any(|r| r == block_ref) {
+                refs.push(block_ref.clone());
+            }
+        } else {
+            groups.push((doc_id.clone(), vec![block_ref.clone()]));
+        }
+    }
+    groups
+}
+
+/// Inspect `doc_id` read-only (preferring a live editable `Workspace` buffer over disk) for batch preflight.
+#[allow(dead_code)]
+fn inspect_doc_for_batch<T>(
+    doc_id: &str,
+    store: &crate::shared_store::SharedStore,
+    cx: &mut App,
+    f: impl FnOnce(&fdl_core::model::Document) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let live_ws = cx.windows().into_iter().filter_map(|h| h.downcast::<crate::app::Workspace>()).find(|ws| {
+        ws.update(cx, |w, _, cx| w.can_mutate_live_editor(doc_id, cx)).unwrap_or(false)
+    });
+    if let Some(ws) = live_ws {
+        let mut f = Some(f);
+        return ws.update(cx, |w, _, cx| {
+            let ed = w.editor.as_ref().ok_or_else(|| anyhow::anyhow!("编辑器未就绪"))?;
+            let doc = &ed.read(cx).core.doc;
+            f.take().expect("called once")(doc)
+        })?;
+    }
+    let doc = store.with(Some(doc_id), |s| s.load(doc_id))?;
+    f(&doc)
+}
+
+#[allow(dead_code)]
+fn clear_reminder_state_for_refs(doc_id: &str, refs: &[String], snoozed_until: Option<i64>, acknowledge: bool, cx: &mut App) {
+    if !cx.has_global::<ReminderService>() || refs.is_empty() { return; }
+    let now_ms = crate::time::now_ms() as i64;
+    let svc = cx.global_mut::<ReminderService>();
+    for block_ref in refs {
+        let ikey = item_key(doc_id, block_ref);
+        match snoozed_until {
+            Some(ts) => { svc.state.snoozed_until.insert(ikey, ts); }
+            None => { svc.state.snoozed_until.remove(&ikey); }
+        }
+        if acknowledge {
+            let prefix = format!("{doc_id}|{block_ref}|");
+            let matching: Vec<String> = svc.pending.iter().filter(|a| a.key.starts_with(&prefix)).map(|a| a.key.clone()).collect();
+            for k in matching {
+                svc.state.acknowledged.insert(k.clone(), now_ms);
+                svc.state.nags.remove(&k);
+            }
+            svc.pending.retain(|a| !a.key.starts_with(&prefix));
+        }
+    }
+    save_state(&svc.state);
 }
 
 /// Complete (or toggle) a to-do item and write back to its `.md`/`.xml` file.
@@ -1006,6 +1094,340 @@ pub fn restore_deleted_todo(doc_id: &str, deleted: tasks::DeletedBlock, cx: &mut
     )?;
     sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
+}
+
+/// Atomically toggle multiple to-dos across documents.
+/// Pre-validates every `(doc_id, block_ref)` across all target documents before mutating any file.
+/// Returns per-document `(doc_id, vec![(new_ref, prev_done, prev_reminder)])` for lossless Undo.
+#[allow(dead_code)]
+pub fn batch_toggle_todos(
+    items: &[(String, String)],
+    done: bool,
+    cx: &mut App,
+) -> anyhow::Result<Vec<(String, Vec<(String, bool, Option<InlineReminder>)>)>> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let groups = group_batch_items(items, &store);
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut preflight: Vec<(String, Vec<String>, Vec<(bool, Option<InlineReminder>)>)> = Vec::with_capacity(groups.len());
+    for (doc_id, refs) in groups {
+        let prev = inspect_doc_for_batch(&doc_id, &store, cx, |doc| {
+            let mut out = Vec::with_capacity(refs.len());
+            for r in &refs {
+                let info = tasks::inspect_batch_block(doc, r)?;
+                anyhow::ensure!(info.is_todo, "块 {r} 不是待办任务");
+                out.push((info.done, info.first_reminder));
+            }
+            Ok(out)
+        })?;
+        preflight.push((doc_id, refs, prev));
+    }
+
+    let mut undo_by_doc = Vec::with_capacity(preflight.len());
+    let mut synced = Vec::with_capacity(preflight.len());
+    for (doc_id, refs, prev) in preflight {
+        let (results, live) = mutate_doc(
+            &doc_id,
+            cx,
+            |core| tasks::set_todos_done_in_core(core, &refs, done),
+            |s| tasks::store_set_todos_done(s, &doc_id, &refs, done),
+        )?;
+        if done {
+            clear_reminder_state_for_refs(&doc_id, &refs, None, true, cx);
+        }
+        let entries: Vec<(String, bool, Option<InlineReminder>)> = results
+            .into_iter()
+            .zip(prev)
+            .map(|(res, (prev_done, prev_rem))| (res.new_ref, prev_done, prev_rem))
+            .collect();
+        undo_by_doc.push((doc_id.clone(), entries));
+        synced.push((doc_id, live));
+    }
+    sync_after_batch_mutations(&synced, cx);
+    Ok(undo_by_doc)
+}
+
+/// Restore per-document `(block_ref, prev_done, prev_reminder)` states produced by `batch_toggle_todos`.
+#[allow(dead_code)]
+pub fn batch_restore_todos_state(
+    states_by_doc: Vec<(String, Vec<(String, bool, Option<InlineReminder>)>)>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let mut synced = Vec::with_capacity(states_by_doc.len());
+    for (doc_id, states) in states_by_doc {
+        if states.is_empty() { continue; }
+        let (_, live) = mutate_doc(
+            &doc_id,
+            cx,
+            |core| tasks::restore_todos_state_in_core(core, &states),
+            |s| tasks::store_restore_todos_state(s, &doc_id, &states),
+        )?;
+        synced.push((doc_id, live));
+    }
+    sync_after_batch_mutations(&synced, cx);
+    Ok(())
+}
+
+/// Toggle multiple to-dos across documents and present a Toast with one-click Undo.
+#[allow(dead_code)]
+pub fn batch_toggle_todos_with_feedback(
+    items: Vec<(String, String)>,
+    done: bool,
+    prefer_capsule: bool,
+    cx: &mut App,
+) {
+    use crate::design::{Toast, ToastTone};
+    use crate::settings::tr;
+    if items.is_empty() { return; }
+    match batch_toggle_todos(&items, done, cx) {
+        Ok(undo_by_doc) => {
+            let count: usize = undo_by_doc.iter().map(|(_, v)| v.len()).sum();
+            if count == 0 { return; }
+            let msg = if done {
+                crate::localized_format!("已完成 {count} 条待办", "Completed {count} to-dos")
+            } else {
+                crate::localized_format!("已恢复 {count} 条待办为未完成", "Marked {count} to-dos incomplete")
+            };
+            let toast = Toast::new(ToastTone::Success, msg.clone()).action(tr("撤销", "Undo"), move |_, cx| {
+                let payload = undo_by_doc.clone();
+                cx.defer(move |cx| {
+                    let _ = batch_restore_todos_state(payload, cx);
+                });
+            });
+            report_feedback(toast, msg, prefer_capsule, cx);
+        }
+        Err(e) => {
+            let desc = crate::settings::diagnostic(&e.to_string());
+            report_feedback(
+                Toast::new(ToastTone::Error, tr("批量更新待办失败", "Couldn't update selected to-dos")).description(desc.clone()),
+                desc,
+                prefer_capsule,
+                cx,
+            );
+        }
+    }
+}
+
+/// Atomically snooze or reschedule reminders on multiple blocks across documents.
+/// When `use_set_reminder == true`, untimed to-dos receive a new reminder at `target_ms`.
+/// Pre-validates every `(doc_id, block_ref)` before mutating any document.
+/// Returns per-document `(doc_id, vec![(new_ref, prev_reminder)])` for lossless Undo.
+#[allow(dead_code)]
+pub fn batch_snooze_todos(
+    items: &[(String, String)],
+    target_ms: i64,
+    use_set_reminder: bool,
+    cx: &mut App,
+) -> anyhow::Result<Vec<(String, Vec<(String, Option<InlineReminder>)>)>> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let groups = group_batch_items(items, &store);
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut preflight: Vec<(String, Vec<String>, Vec<Option<InlineReminder>>)> = Vec::with_capacity(groups.len());
+    for (doc_id, refs) in groups {
+        let prev = inspect_doc_for_batch(&doc_id, &store, cx, |doc| {
+            let mut out = Vec::with_capacity(refs.len());
+            for r in &refs {
+                let info = tasks::inspect_batch_block(doc, r)?;
+                anyhow::ensure!(!info.is_code, "代码块不支持日期提醒");
+                if !use_set_reminder {
+                    anyhow::ensure!(info.first_reminder.is_some(), "块 {r} 没有日期提醒");
+                }
+                out.push(info.first_reminder);
+            }
+            Ok(out)
+        })?;
+        preflight.push((doc_id, refs, prev));
+    }
+
+    let mut undo_by_doc = Vec::with_capacity(preflight.len());
+    let mut synced = Vec::with_capacity(preflight.len());
+    for (doc_id, refs, prev) in preflight {
+        let (new_refs, live) = mutate_doc(
+            &doc_id,
+            cx,
+            |core| tasks::snooze_blocks_reminder_in_core(core, &refs, target_ms, use_set_reminder),
+            |s| tasks::store_snooze_blocks_reminder(s, &doc_id, &refs, target_ms, use_set_reminder),
+        )?;
+        if use_set_reminder {
+            clear_reminder_state_for_refs(&doc_id, &refs, None, false, cx);
+        } else {
+            clear_reminder_state_for_refs(&doc_id, &refs, Some(target_ms), true, cx);
+        }
+        let entries: Vec<(String, Option<InlineReminder>)> = new_refs.into_iter().zip(prev).collect();
+        undo_by_doc.push((doc_id.clone(), entries));
+        synced.push((doc_id, live));
+    }
+    sync_after_batch_mutations(&synced, cx);
+    Ok(undo_by_doc)
+}
+
+/// Restore per-document inline reminders produced by `batch_snooze_todos`.
+#[allow(dead_code)]
+pub fn batch_set_blocks_reminder(
+    updates_by_doc: Vec<(String, Vec<(String, Option<InlineReminder>)>)>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let mut synced = Vec::with_capacity(updates_by_doc.len());
+    for (doc_id, updates) in updates_by_doc {
+        if updates.is_empty() { continue; }
+        let refs: Vec<String> = updates.iter().map(|(r, _)| r.clone()).collect();
+        let (_, live) = mutate_doc(
+            &doc_id,
+            cx,
+            |core| tasks::set_blocks_reminder_in_core(core, &updates),
+            |s| tasks::store_set_blocks_reminder(s, &doc_id, &updates),
+        )?;
+        clear_reminder_state_for_refs(&doc_id, &refs, None, false, cx);
+        synced.push((doc_id, live));
+    }
+    sync_after_batch_mutations(&synced, cx);
+    Ok(())
+}
+
+/// Snooze or reschedule multiple to-dos across documents and present a Toast with one-click Undo.
+#[allow(dead_code)]
+pub fn batch_snooze_todos_with_feedback(
+    items: Vec<(String, String)>,
+    target_ms: i64,
+    label: String,
+    use_set_reminder: bool,
+    prefer_capsule: bool,
+    cx: &mut App,
+) {
+    use crate::design::{Toast, ToastTone};
+    use crate::settings::tr;
+    if items.is_empty() { return; }
+    match batch_snooze_todos(&items, target_ms, use_set_reminder, cx) {
+        Ok(undo_by_doc) => {
+            if undo_by_doc.is_empty() { return; }
+            let toast = Toast::new(ToastTone::Success, label.clone()).action(tr("撤销", "Undo"), move |_, cx| {
+                let payload = undo_by_doc.clone();
+                cx.defer(move |cx| {
+                    let _ = batch_set_blocks_reminder(payload, cx);
+                });
+            });
+            report_feedback(toast, label, prefer_capsule, cx);
+        }
+        Err(e) => {
+            let desc = crate::settings::diagnostic(&e.to_string());
+            report_feedback(
+                Toast::new(ToastTone::Error, tr("批量推迟提醒失败", "Couldn't reschedule selected to-dos")).description(desc.clone()),
+                desc,
+                prefer_capsule,
+                cx,
+            );
+        }
+    }
+}
+
+/// Atomically delete multiple to-dos across documents while preserving unselected child subtasks ("删父保子").
+/// Pre-validates every `(doc_id, block_ref)` across all target documents before mutating any file.
+/// Returns per-document `(doc_id, Vec<DeletedBlock>)` for lossless cross-document Undo.
+#[allow(dead_code)]
+pub fn batch_delete_todos(
+    items: &[(String, String)],
+    cx: &mut App,
+) -> anyhow::Result<Vec<(String, Vec<tasks::DeletedBlock>)>> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let groups = group_batch_items(items, &store);
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (doc_id, refs) in &groups {
+        inspect_doc_for_batch(doc_id, &store, cx, |doc| {
+            for r in refs {
+                let _ = tasks::inspect_batch_block(doc, r)?;
+            }
+            Ok(())
+        })?;
+    }
+
+    let mut deleted_by_doc = Vec::with_capacity(groups.len());
+    let mut synced = Vec::with_capacity(groups.len());
+    for (doc_id, refs) in groups {
+        let (deleted, live) = mutate_doc(
+            &doc_id,
+            cx,
+            |core| tasks::delete_blocks_with_origin_in_core(core, &refs),
+            |s| tasks::store_delete_blocks_with_origin(s, &doc_id, &refs),
+        )?;
+        clear_reminder_state_for_refs(&doc_id, &refs, None, true, cx);
+        deleted_by_doc.push((doc_id.clone(), deleted));
+        synced.push((doc_id, live));
+    }
+    sync_after_batch_mutations(&synced, cx);
+    Ok(deleted_by_doc)
+}
+
+/// Restore a cross-document batch of `DeletedBlock`s produced by `batch_delete_todos`.
+#[allow(dead_code)]
+pub fn batch_restore_deleted_todos(
+    deleted_by_doc: Vec<(String, Vec<tasks::DeletedBlock>)>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let mut synced = Vec::with_capacity(deleted_by_doc.len());
+    for (doc_id, deleted) in deleted_by_doc {
+        if deleted.is_empty() { continue; }
+        let deleted_copy = deleted.clone();
+        let (_, live) = mutate_doc(
+            &doc_id,
+            cx,
+            |core| tasks::restore_deleted_blocks_in_core(core, deleted),
+            |s| tasks::store_restore_deleted_blocks(s, &doc_id, deleted_copy),
+        )?;
+        synced.push((doc_id, live));
+    }
+    sync_after_batch_mutations(&synced, cx);
+    Ok(())
+}
+
+/// Delete multiple to-dos across documents (preserving unselected subtasks) and show a Toast with Undo.
+#[allow(dead_code)]
+pub fn batch_delete_todos_with_feedback(
+    items: Vec<(String, String)>,
+    prefer_capsule: bool,
+    cx: &mut App,
+) {
+    use crate::design::{Toast, ToastTone};
+    use crate::settings::tr;
+    if items.is_empty() { return; }
+    match batch_delete_todos(&items, cx) {
+        Ok(deleted_by_doc) => {
+            let count: usize = deleted_by_doc.iter().map(|(_, v)| v.len()).sum();
+            if count == 0 { return; }
+            let kept_subtasks = deleted_by_doc.iter().flat_map(|(_, v)| v.iter()).any(|d| !d.promoted_pins.is_empty());
+            let msg = if kept_subtasks {
+                crate::localized_format!("已删除 {count} 条待办（已保留子任务）", "Deleted {count} to-dos (subtasks kept)")
+            } else {
+                crate::localized_format!("已删除 {count} 条待办", "Deleted {count} to-dos")
+            };
+            let toast = Toast::new(ToastTone::Success, msg.clone()).action(tr("撤销", "Undo"), move |_, cx| {
+                let payload = deleted_by_doc.clone();
+                cx.defer(move |cx| {
+                    let _ = batch_restore_deleted_todos(payload, cx);
+                });
+            });
+            report_feedback(toast, msg, prefer_capsule, cx);
+        }
+        Err(e) => {
+            let desc = crate::settings::diagnostic(&e.to_string());
+            report_feedback(
+                Toast::new(ToastTone::Error, tr("批量删除待办失败", "Couldn't delete selected to-dos")).description(desc.clone()),
+                desc,
+                prefer_capsule,
+                cx,
+            );
+        }
+    }
 }
 
 /// Resolve or create the inbox Markdown document used for quick-adding to-dos.

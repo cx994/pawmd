@@ -133,6 +133,19 @@ pub struct DeletedBlock {
     pub block: Block,
     pub parent_pin: Option<String>,
     pub index: usize,
+    /// Pinned refs (captured right after hoisting) of direct children promoted into the
+    /// parent sibling list when this block was deleted, so Undo can re-nest them.
+    pub promoted_pins: Vec<String>,
+}
+
+/// Read-only snapshot of a single block inspected during multi-task batch preflight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchBlockInfo {
+    pub id: BlockId,
+    pub is_todo: bool,
+    pub done: bool,
+    pub is_code: bool,
+    pub first_reminder: Option<InlineReminder>,
 }
 
 /// Build a deduplicated task forest from cross-document items, merging multiple
@@ -646,43 +659,191 @@ fn reminder_offset_matching(block: &Block, target_expire: Option<i64>) -> Option
     first
 }
 
+/// Inspect a block by pinned ref without mutating `doc` (used for cross-document batch preflight).
+pub fn inspect_batch_block(doc: &Document, pin: &str) -> Result<BatchBlockInfo> {
+    let Some(id) = block_ref::locate(doc, pin) else {
+        bail!("找不到块 {pin}：文档可能已被修改");
+    };
+    fn find(blocks: &[Block], id: BlockId) -> Option<&Block> {
+        for b in blocks {
+            if b.id == id { return Some(b); }
+            if let Some(found) = find(&b.children, id) { return Some(found); }
+        }
+        None
+    }
+    let Some(b) = find(&doc.blocks, id) else { bail!("找不到块 {pin}") };
+    let (is_todo, done) = match b.kind {
+        BlockKind::Todo { done } => (true, done),
+        _ => (false, false),
+    };
+    Ok(BatchBlockInfo {
+        id,
+        is_todo,
+        done,
+        is_code: matches!(b.kind, BlockKind::Code { .. }),
+        first_reminder: first_reminder_offset(b).map(|(_, r)| r),
+    })
+}
+
+/// Apply an inline reminder update (set, replace, or remove) directly to `t` without checkpointing.
+fn apply_reminder_to_text(t: &mut RichText, existing_off: Option<usize>, reminder: Option<InlineReminder>) {
+    match (existing_off, reminder) {
+        (Some(off), Some(r)) => {
+            let obj = crate::docxml::to_inline(InlineKind::Reminder(r));
+            t.update_marks(off..off + crate::editor::core::EQUATION.len(), |m| m.inline = Some(obj.clone()));
+        }
+        (Some(off), None) => {
+            let end = (off + '\u{fffc}'.len_utf8()).min(t.len());
+            let start = if end == t.len() && off > 0 && t.text.as_bytes()[off - 1] == b' ' { off - 1 } else { off };
+            t.replace(start..end, &RichText::default());
+        }
+        (None, Some(r)) => {
+            if !t.text.is_empty() && !t.text.ends_with(' ') {
+                t.push(" ", crate::model::Marks::default());
+            }
+            let mut marks = t.marks_at(t.len());
+            marks.inline = Some(crate::docxml::to_inline(InlineKind::Reminder(r)));
+            t.push(crate::editor::core::EQUATION, marks);
+        }
+        (None, None) => {}
+    }
+}
+
+/// Atomically toggle multiple to-do blocks in-place on a live `Core` under a single undo step.
+/// Resolves and validates ALL pins up front; fails closed with zero mutations if any pin is stale
+/// or points to a non-todo block.
+pub fn set_todos_done_in_core(core: &mut Core, pins: &[String], done: bool) -> Result<Vec<TodoMutateResult>> {
+    if pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    struct Plan {
+        pin: String,
+        id: BlockId,
+        advanced: Option<(usize, InlineReminder)>,
+        final_done: bool,
+        need_toggle: bool,
+    }
+    let mut plan = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let Some(id) = block_ref::locate(&core.doc, pin) else {
+            bail!("找不到块 {pin}：文档可能已被修改");
+        };
+        let Some(b) = core.block(id) else { bail!("找不到块 {pin}") };
+        let BlockKind::Todo { done: cur } = b.kind else {
+            bail!("块 {pin} 不是待办任务");
+        };
+        let advanced = if done
+            && let Some((off, rem)) = first_reminder_offset(b)
+            && let Some(next) = rem.advance()
+        {
+            Some((off, next))
+        } else {
+            None
+        };
+        let final_done = if advanced.is_some() { false } else { done };
+        let need_toggle = cur != final_done;
+        plan.push(Plan { pin: pin.clone(), id, advanced, final_done, need_toggle });
+    }
+    if plan.iter().any(|p| p.advanced.is_some() || p.need_toggle) {
+        core.checkpoint(EditKind::Other);
+        core.break_coalescing();
+        let mut applied = HashSet::new();
+        for p in &plan {
+            if !applied.insert(p.id) { continue; }
+            if let Some((off, next)) = p.advanced {
+                let obj = crate::docxml::to_inline(InlineKind::Reminder(next));
+                if let Some(t) = core.text_mut(p.id) {
+                    t.update_marks(off..off + crate::editor::core::EQUATION.len(), |m| m.inline = Some(obj.clone()));
+                }
+            }
+            if p.need_toggle && let Some(blk) = core.block_mut(p.id) {
+                blk.kind = BlockKind::Todo { done: p.final_done };
+            }
+        }
+        core.fix_selection();
+    }
+    Ok(plan
+        .into_iter()
+        .map(|p| TodoMutateResult {
+            new_ref: block_ref::pin_of(&core.doc, p.id).unwrap_or(p.pin),
+            done: p.final_done,
+            advanced_reminder: p.advanced.map(|(_, r)| r),
+        })
+        .collect())
+}
+
+/// Atomically toggle multiple to-do blocks in `doc`, resolving all pins up front.
+pub fn set_todos_done(doc: &mut Document, pins: &[String], done: bool) -> Result<Vec<TodoMutateResult>> {
+    let mut core = Core::new(doc.clone());
+    let res = set_todos_done_in_core(&mut core, pins, done)?;
+    *doc = core.doc;
+    Ok(res)
+}
+
+/// Load `doc_id` from `store`, atomically toggle multiple to-dos, and save.
+pub fn store_set_todos_done(store: &mut Store, doc_id: &str, pins: &[String], done: bool) -> Result<Vec<TodoMutateResult>> {
+    let mut doc = store.load(doc_id)?;
+    let res = set_todos_done(&mut doc, pins, done)?;
+    store.save(doc_id, &doc)?;
+    Ok(res)
+}
+
+/// Atomically restore `(pin, done, reminder)` states for multiple to-dos under a single undo step.
+/// Used by cross-document batch toggle Undo to restore exact prior `done` & repeating-reminder values.
+pub fn restore_todos_state_in_core(core: &mut Core, states: &[(String, bool, Option<InlineReminder>)]) -> Result<Vec<String>> {
+    if states.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut plan = Vec::with_capacity(states.len());
+    for (pin, done, rem) in states {
+        let Some(id) = block_ref::locate(&core.doc, pin) else {
+            bail!("找不到块 {pin}：文档可能已被修改");
+        };
+        let Some(b) = core.block(id) else { bail!("找不到块 {pin}") };
+        if !matches!(b.kind, BlockKind::Todo { .. }) {
+            bail!("块 {pin} 不是待办任务");
+        }
+        let existing_off = first_reminder_offset(b).map(|(off, _)| off);
+        plan.push((pin.clone(), id, *done, existing_off, *rem));
+    }
+    core.checkpoint(EditKind::Other);
+    core.break_coalescing();
+    let mut applied = HashSet::new();
+    for (_, id, done, existing_off, rem) in &plan {
+        if !applied.insert(*id) { continue; }
+        if let Some(t) = core.text_mut(*id) {
+            apply_reminder_to_text(t, *existing_off, *rem);
+        }
+        if let Some(blk) = core.block_mut(*id) {
+            blk.kind = BlockKind::Todo { done: *done };
+        }
+    }
+    core.fix_selection();
+    Ok(plan.into_iter().map(|(pin, id, ..)| block_ref::pin_of(&core.doc, id).unwrap_or(pin)).collect())
+}
+
+/// Atomically restore `(pin, done, reminder)` states for multiple to-dos in `doc`.
+pub fn restore_todos_state(doc: &mut Document, states: &[(String, bool, Option<InlineReminder>)]) -> Result<Vec<String>> {
+    let mut core = Core::new(doc.clone());
+    let res = restore_todos_state_in_core(&mut core, states)?;
+    *doc = core.doc;
+    Ok(res)
+}
+
+/// Load `doc_id` from `store`, atomically restore multiple to-dos' `(done, reminder)` states, and save.
+pub fn store_restore_todos_state(store: &mut Store, doc_id: &str, states: &[(String, bool, Option<InlineReminder>)]) -> Result<Vec<String>> {
+    let mut doc = store.load(doc_id)?;
+    let res = restore_todos_state(&mut doc, states)?;
+    store.save(doc_id, &doc)?;
+    Ok(res)
+}
+
 /// Toggle a to-do block in-place on a live `Core`, preserving undo history and `BlockId`s.
 /// When `done == true` and the block carries a repeating reminder, the reminder
 /// advances to its next occurrence and the to-do remains unchecked (`done: false`).
 pub fn set_todo_done_in_core(core: &mut Core, pin: &str, done: bool) -> Result<TodoMutateResult> {
-    let Some(id) = block_ref::locate(&core.doc, pin) else {
-        bail!("找不到块 {pin}：文档可能已被修改");
-    };
-    let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
-    if !matches!(b.kind, BlockKind::Todo { .. }) {
-        bail!("块 {pin} 不是待办任务");
-    }
-    let advanced = if done
-        && let Some((off, rem)) = first_reminder_offset(&b)
-        && let Some(next) = rem.advance()
-    {
-        Some((off, next))
-    } else {
-        None
-    };
-    let final_done = if advanced.is_some() { false } else { done };
-    let need_toggle = matches!(core.kind_of(id), Some(BlockKind::Todo { done: cur }) if *cur != final_done);
-    if advanced.is_some() || need_toggle {
-        core.checkpoint(EditKind::Other);
-        core.break_coalescing();
-        if let Some((off, next)) = advanced {
-            let obj = crate::docxml::to_inline(InlineKind::Reminder(next));
-            if let Some(t) = core.text_mut(id) {
-                t.update_marks(off..off + crate::editor::core::EQUATION.len(), |m| m.inline = Some(obj.clone()));
-            }
-        }
-        if need_toggle && let Some(blk) = core.block_mut(id) {
-            blk.kind = BlockKind::Todo { done: final_done };
-        }
-        core.fix_selection();
-    }
-    let new_ref = block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string());
-    Ok(TodoMutateResult { new_ref, done: final_done, advanced_reminder: advanced.map(|(_, r)| r) })
+    let mut res = set_todos_done_in_core(core, &[pin.to_string()], done)?;
+    Ok(res.pop().expect("single todo result"))
 }
 
 /// Toggle a to-do block by pinned ref (`#3.1~k7f2`).
@@ -757,6 +918,138 @@ pub fn snooze_block_reminder_in_core(core: &mut Core, pin: &str, new_notify_ms: 
     core.set_reminder(Pos::new(id, off), &rem);
     let new_ref = block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string());
     Ok((new_ref, rem))
+}
+
+/// Snooze (or set/reschedule when `use_set_reminder == true`, including untimed to-dos)
+/// inline reminders on multiple blocks in-place on a live `Core` under a single undo step.
+/// Resolves and validates ALL pins up front; fails closed with zero mutations on any error.
+pub fn snooze_blocks_reminder_in_core(
+    core: &mut Core,
+    pins: &[String],
+    target_ms: i64,
+    use_set_reminder: bool,
+) -> Result<Vec<String>> {
+    if pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut plan = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let Some(id) = block_ref::locate(&core.doc, pin) else {
+            bail!("找不到块 {pin}：文档可能已被修改");
+        };
+        let Some(b) = core.block(id) else { bail!("找不到块 {pin}") };
+        if matches!(b.kind, BlockKind::Code { .. }) {
+            bail!("代码块不支持日期提醒");
+        }
+        let existing = first_reminder_offset(b);
+        let (existing_off, next_rem) = if use_set_reminder {
+            let (off, prev) = match existing {
+                Some((off, r)) => (Some(off), Some(r)),
+                None => (None, None),
+            };
+            let rem = make_reminder(
+                target_ms,
+                false,
+                prev.map(|r| (r.expire - r.notify).max(0)),
+                prev.and_then(|r| r.repeat),
+            );
+            (off, rem)
+        } else {
+            let Some((off, mut rem)) = existing else {
+                bail!("块 {pin} 没有日期提醒");
+            };
+            rem.notify = target_ms;
+            rem.should_notify = true;
+            (Some(off), rem)
+        };
+        plan.push((pin.clone(), id, existing_off, next_rem));
+    }
+    core.checkpoint(EditKind::Other);
+    core.break_coalescing();
+    let mut applied = HashSet::new();
+    for (_, id, existing_off, next_rem) in &plan {
+        if !applied.insert(*id) { continue; }
+        if let Some(t) = core.text_mut(*id) {
+            apply_reminder_to_text(t, *existing_off, Some(*next_rem));
+        }
+    }
+    core.fix_selection();
+    Ok(plan.into_iter().map(|(pin, id, ..)| block_ref::pin_of(&core.doc, id).unwrap_or(pin)).collect())
+}
+
+/// Snooze (or set/reschedule when `use_set_reminder == true`) reminders on multiple blocks in `doc`.
+pub fn snooze_blocks_reminder(
+    doc: &mut Document,
+    pins: &[String],
+    target_ms: i64,
+    use_set_reminder: bool,
+) -> Result<Vec<String>> {
+    let mut core = Core::new(doc.clone());
+    let refs = snooze_blocks_reminder_in_core(&mut core, pins, target_ms, use_set_reminder)?;
+    *doc = core.doc;
+    Ok(refs)
+}
+
+/// Load `doc_id` from `store`, atomically snooze/reschedule reminders on multiple blocks, and save.
+pub fn store_snooze_blocks_reminder(
+    store: &mut Store,
+    doc_id: &str,
+    pins: &[String],
+    target_ms: i64,
+    use_set_reminder: bool,
+) -> Result<Vec<String>> {
+    let mut doc = store.load(doc_id)?;
+    let refs = snooze_blocks_reminder(&mut doc, pins, target_ms, use_set_reminder)?;
+    store.save(doc_id, &doc)?;
+    Ok(refs)
+}
+
+/// Atomically set, replace, or remove (`None`) inline reminders on multiple blocks under a single undo step.
+pub fn set_blocks_reminder_in_core(core: &mut Core, updates: &[(String, Option<InlineReminder>)]) -> Result<Vec<String>> {
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut plan = Vec::with_capacity(updates.len());
+    for (pin, reminder) in updates {
+        let Some(id) = block_ref::locate(&core.doc, pin) else {
+            bail!("找不到块 {pin}：文档可能已被修改");
+        };
+        let Some(b) = core.block(id) else { bail!("找不到块 {pin}") };
+        if matches!(b.kind, BlockKind::Code { .. }) {
+            bail!("代码块不支持日期提醒");
+        }
+        let existing_off = first_reminder_offset(b).map(|(off, _)| off);
+        plan.push((pin.clone(), id, existing_off, *reminder));
+    }
+    if plan.iter().any(|(_, _, off, rem)| off.is_some() || rem.is_some()) {
+        core.checkpoint(EditKind::Other);
+        core.break_coalescing();
+        let mut applied = HashSet::new();
+        for (_, id, existing_off, rem) in &plan {
+            if !applied.insert(*id) { continue; }
+            if let Some(t) = core.text_mut(*id) {
+                apply_reminder_to_text(t, *existing_off, *rem);
+            }
+        }
+        core.fix_selection();
+    }
+    Ok(plan.into_iter().map(|(pin, id, ..)| block_ref::pin_of(&core.doc, id).unwrap_or(pin)).collect())
+}
+
+/// Atomically set, replace, or remove reminders on multiple blocks in `doc`.
+pub fn set_blocks_reminder(doc: &mut Document, updates: &[(String, Option<InlineReminder>)]) -> Result<Vec<String>> {
+    let mut core = Core::new(doc.clone());
+    let refs = set_blocks_reminder_in_core(&mut core, updates)?;
+    *doc = core.doc;
+    Ok(refs)
+}
+
+/// Load `doc_id` from `store`, atomically update reminders on multiple blocks, and save.
+pub fn store_set_blocks_reminder(store: &mut Store, doc_id: &str, updates: &[(String, Option<InlineReminder>)]) -> Result<Vec<String>> {
+    let mut doc = store.load(doc_id)?;
+    let refs = set_blocks_reminder(&mut doc, updates)?;
+    store.save(doc_id, &doc)?;
+    Ok(refs)
 }
 
 /// Snooze the inline reminder on the block located by `pin` to `new_notify_ms` (unix ms).
@@ -1039,32 +1332,156 @@ pub fn store_restore_block(store: &mut Store, doc_id: &str, block: Block) -> Res
     Ok(new_ref)
 }
 
-/// Remove a block by pinned ref (`#3.1~k7f2`) in-place on a live `Core`, recording its
-/// parent ref and sibling index so Undo can restore nested subtasks to their original slot.
-pub fn delete_block_with_origin_in_core(core: &mut Core, pin: &str) -> Result<DeletedBlock> {
-    fn take(blocks: &mut Vec<Block>, id: BlockId, parent: Option<BlockId>) -> Option<(Block, Option<BlockId>, usize)> {
-        if let Some(pos) = blocks.iter().position(|b| b.id == id) {
-            return Some((blocks.remove(pos), parent, pos));
+fn is_single_empty_text(blocks: &[Block]) -> bool {
+    matches!(blocks, [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty())
+}
+
+fn find_block_mut(blocks: &mut [Block], id: BlockId) -> Option<&mut Block> {
+    for b in blocks {
+        if b.id == id {
+            return Some(b);
         }
-        for b in blocks.iter_mut() {
-            let pid = b.id;
-            if let Some(found) = take(&mut b.children, id, Some(pid)) {
-                return Some(found);
+        if let Some(found) = find_block_mut(&mut b.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_promoted_children(siblings: &mut Vec<Block>, at: usize, promoted_pins: &[String]) -> Vec<Block> {
+    if promoted_pins.is_empty() {
+        return Vec::new();
+    }
+    let mut collected = Vec::with_capacity(promoted_pins.len());
+    let mut cursor = at.min(siblings.len());
+    let mut extracted = 0usize;
+    for (k, pin) in promoted_pins.iter().enumerate() {
+        let Some((_, Some(expected_fp))) = block_ref::parse(pin) else {
+            continue;
+        };
+        if cursor >= siblings.len() {
+            break;
+        }
+        let max_idx = (at + k - extracted).min(siblings.len().saturating_sub(1));
+        if cursor <= max_idx
+            && let Some(rel) = siblings[cursor..=max_idx].iter().position(|b| block_ref::fingerprint(b) == expected_fp)
+        {
+            let idx = cursor + rel;
+            collected.push(siblings.remove(idx));
+            cursor = idx;
+            extracted += 1;
+        }
+    }
+    collected
+}
+
+fn remove_selected_in_list(
+    blocks: &mut Vec<Block>,
+    parent_path: &mut Vec<usize>,
+    parent_pin: Option<&str>,
+    selected: &HashSet<BlockId>,
+    out: &mut Vec<DeletedBlock>,
+) {
+    let mut i = 0;
+    while i < blocks.len() {
+        parent_path.push(i);
+        let cur_pin = format!("{}~{}", block_ref::ref_of(parent_path), block_ref::fingerprint(&blocks[i]));
+        if !blocks[i].children.is_empty() {
+            remove_selected_in_list(&mut blocks[i].children, parent_path, Some(&cur_pin), selected, out);
+            if matches!(blocks[i].kind, BlockKind::Column { .. }) && blocks[i].children.is_empty() {
+                blocks[i].children.push(Block::text(""));
             }
         }
-        None
+        parent_path.pop();
+
+        if selected.contains(&blocks[i].id) {
+            let mut removed = blocks.remove(i);
+            let can_hoist = !matches!(removed.kind, BlockKind::Grid | BlockKind::Column { .. });
+            let promoted = if can_hoist { std::mem::take(&mut removed.children) } else { Vec::new() };
+            let promoted_len = promoted.len();
+            let mut promoted_pins = Vec::with_capacity(promoted_len);
+            for (offset, child) in promoted.iter().enumerate() {
+                parent_path.push(i + offset);
+                promoted_pins.push(format!("{}~{}", block_ref::ref_of(parent_path), block_ref::fingerprint(child)));
+                parent_path.pop();
+            }
+            if promoted_len > 0 {
+                blocks.splice(i..i, promoted);
+            }
+            out.push(DeletedBlock {
+                block: removed,
+                parent_pin: parent_pin.map(str::to_string),
+                index: i,
+                promoted_pins,
+            });
+            i += promoted_len;
+        } else {
+            i += 1;
+        }
     }
-    let Some(id) = block_ref::locate(&core.doc, pin) else {
-        bail!("找不到块 {pin}：文档可能已被修改");
-    };
-    if core.block(id).is_none() {
-        bail!("找不到块 {pin}");
+}
+
+fn restore_deleted_block_in_doc(doc: &mut Document, mut deleted: DeletedBlock) -> Result<String> {
+    let new_id = deleted.block.id;
+    if let Some(parent_pin) = deleted.parent_pin.as_deref() {
+        let Some(parent_id) = block_ref::locate(doc, parent_pin) else {
+            bail!("原父任务 {parent_pin} 已不存在，无法原位恢复");
+        };
+        let Some(parent) = find_block_mut(&mut doc.blocks, parent_id) else {
+            bail!("原父任务 {parent_pin} 已不存在，无法原位恢复");
+        };
+        let is_column = matches!(parent.kind, BlockKind::Column { .. });
+        let siblings = &mut parent.children;
+        if is_column && deleted.index == 0 && deleted.promoted_pins.is_empty() && is_single_empty_text(siblings) {
+            siblings[0] = deleted.block;
+        } else {
+            let at = deleted.index.min(siblings.len());
+            let promoted = collect_promoted_children(siblings, at, &deleted.promoted_pins);
+            if !promoted.is_empty() {
+                deleted.block.children = promoted;
+            }
+            let at = deleted.index.min(siblings.len());
+            siblings.insert(at, deleted.block);
+        }
+    } else {
+        let siblings = &mut doc.blocks;
+        if deleted.index == 0 && deleted.promoted_pins.is_empty() && is_single_empty_text(siblings) {
+            siblings[0] = deleted.block;
+        } else {
+            let at = deleted.index.min(siblings.len());
+            let promoted = collect_promoted_children(siblings, at, &deleted.promoted_pins);
+            if !promoted.is_empty() {
+                deleted.block.children = promoted;
+            }
+            let at = deleted.index.min(siblings.len());
+            siblings.insert(at, deleted.block);
+        }
+    }
+    Ok(block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len())))
+}
+
+/// Atomically remove multiple blocks by pinned refs in-place on a live `Core` under a single
+/// undo step, hoisting any unselected direct children into their parent's slot ("删父保子").
+/// Resolves ALL pins up front; fails closed with zero mutations if any pin is stale.
+pub fn delete_blocks_with_origin_in_core(core: &mut Core, pins: &[String]) -> Result<Vec<DeletedBlock>> {
+    if pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut selected = HashSet::with_capacity(pins.len());
+    for pin in pins {
+        let Some(id) = block_ref::locate(&core.doc, pin) else {
+            bail!("找不到块 {pin}：文档可能已被修改");
+        };
+        if core.block(id).is_none() {
+            bail!("找不到块 {pin}");
+        }
+        selected.insert(id);
     }
     core.checkpoint(EditKind::Other);
     core.break_coalescing();
-    let Some((removed, parent_id, index)) = take(&mut core.doc.blocks, id, None) else {
-        bail!("找不到块 {pin}");
-    };
+    let mut deleted = Vec::with_capacity(selected.len());
+    let mut path = Vec::new();
+    remove_selected_in_list(&mut core.doc.blocks, &mut path, None, &selected, &mut deleted);
     if core.doc.blocks.is_empty() {
         core.doc.blocks.push(Block::text(""));
     }
@@ -1075,12 +1492,34 @@ pub fn delete_block_with_origin_in_core(core: &mut Core, pin: &str) -> Result<De
         core.cell_sel = None;
     }
     core.fix_selection();
-    let parent_pin = parent_id.and_then(|pid| block_ref::pin_of(&core.doc, pid));
-    Ok(DeletedBlock { block: removed, parent_pin, index })
+    Ok(deleted)
 }
 
-/// Remove a block by pinned ref (`#3.1~k7f2`), recording its parent ref and sibling
-/// index so Undo can restore nested subtasks back to their original parent and slot.
+/// Atomically remove multiple blocks in `doc`, preserving unselected child subtasks.
+pub fn delete_blocks_with_origin(doc: &mut Document, pins: &[String]) -> Result<Vec<DeletedBlock>> {
+    let mut core = Core::new(doc.clone());
+    let removed = delete_blocks_with_origin_in_core(&mut core, pins)?;
+    *doc = core.doc;
+    Ok(removed)
+}
+
+/// Load `doc_id` from `store`, atomically remove multiple blocks preserving unselected children, and save.
+pub fn store_delete_blocks_with_origin(store: &mut Store, doc_id: &str, pins: &[String]) -> Result<Vec<DeletedBlock>> {
+    let mut doc = store.load(doc_id)?;
+    let removed = delete_blocks_with_origin(&mut doc, pins)?;
+    store.save(doc_id, &doc)?;
+    Ok(removed)
+}
+
+/// Remove a block by pinned ref (`#3.1~k7f2`) in-place on a live `Core`, hoisting its children
+/// in place ("删父保子") and recording its structural origin so Undo re-nests them cleanly.
+pub fn delete_block_with_origin_in_core(core: &mut Core, pin: &str) -> Result<DeletedBlock> {
+    let mut removed = delete_blocks_with_origin_in_core(core, &[pin.to_string()])?;
+    removed.pop().ok_or_else(|| anyhow::anyhow!("找不到块 {pin}"))
+}
+
+/// Remove a block by pinned ref (`#3.1~k7f2`), hoisting its children in place and recording its
+/// structural origin so Undo restores it and re-nests its promoted children.
 pub fn delete_block_with_origin(doc: &mut Document, pin: &str) -> Result<DeletedBlock> {
     let mut core = Core::new(doc.clone());
     let removed = delete_block_with_origin_in_core(&mut core, pin)?;
@@ -1088,34 +1527,16 @@ pub fn delete_block_with_origin(doc: &mut Document, pin: &str) -> Result<Deleted
     Ok(removed)
 }
 
-/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot in a live `Core`.
+/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot in
+/// a live `Core`, re-nesting any hoisted children that still match at that slot.
 pub fn restore_deleted_block_in_core(core: &mut Core, deleted: DeletedBlock) -> Result<String> {
-    let new_id = deleted.block.id;
-    if let Some(parent_pin) = deleted.parent_pin.as_deref() {
-        let Some(parent_id) = block_ref::locate(&core.doc, parent_pin) else {
-            bail!("原父任务 {parent_pin} 已不存在，无法原位恢复");
-        };
-        let child_ids: Vec<BlockId> = core.block(parent_id)
-            .map(|p| p.children.iter().map(|c| c.id).collect())
-            .unwrap_or_default();
-        if deleted.index == 0 || child_ids.is_empty() {
-            core.insert_blocks_at(vec![deleted.block], parent_id, DropPlace::FirstChild);
-        } else {
-            let anchor = child_ids[(deleted.index - 1).min(child_ids.len() - 1)];
-            core.insert_blocks_at(vec![deleted.block], anchor, DropPlace::After);
-        }
-    } else {
-        core.checkpoint(EditKind::Other);
-        if matches!(core.doc.blocks.as_slice(), [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) {
-            core.doc.blocks[0] = deleted.block;
-        } else {
-            let at = deleted.index.min(core.doc.blocks.len());
-            core.doc.blocks.insert(at, deleted.block);
-        }
-    }
+    let mut trial = core.doc.clone();
+    let new_ref = restore_deleted_block_in_doc(&mut trial, deleted)?;
+    core.checkpoint(EditKind::Other);
     core.break_coalescing();
+    core.doc = trial;
     core.fix_selection();
-    Ok(block_ref::pin_of(&core.doc, new_id).unwrap_or_else(|| format!("#{}", core.doc.blocks.len())))
+    Ok(new_ref)
 }
 
 /// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot.
@@ -1124,6 +1545,39 @@ pub fn restore_deleted_block(doc: &mut Document, deleted: DeletedBlock) -> Resul
     let new_ref = restore_deleted_block_in_core(&mut core, deleted)?;
     *doc = core.doc;
     Ok(new_ref)
+}
+
+/// Atomically restore a batch of `DeletedBlock`s in reverse order under a single undo step,
+/// re-nesting hoisted subtasks back under their restored parents.
+pub fn restore_deleted_blocks_in_core(core: &mut Core, deleted: Vec<DeletedBlock>) -> Result<()> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let mut trial = core.doc.clone();
+    for item in deleted.into_iter().rev() {
+        restore_deleted_block_in_doc(&mut trial, item)?;
+    }
+    core.checkpoint(EditKind::Other);
+    core.break_coalescing();
+    core.doc = trial;
+    core.fix_selection();
+    Ok(())
+}
+
+/// Atomically restore a batch of `DeletedBlock`s in reverse order in `doc`.
+pub fn restore_deleted_blocks(doc: &mut Document, deleted: Vec<DeletedBlock>) -> Result<()> {
+    let mut core = Core::new(doc.clone());
+    restore_deleted_blocks_in_core(&mut core, deleted)?;
+    *doc = core.doc;
+    Ok(())
+}
+
+/// Load `doc_id` from `store`, atomically restore a batch of `DeletedBlock`s, and save.
+pub fn store_restore_deleted_blocks(store: &mut Store, doc_id: &str, deleted: Vec<DeletedBlock>) -> Result<()> {
+    let mut doc = store.load(doc_id)?;
+    restore_deleted_blocks(&mut doc, deleted)?;
+    store.save(doc_id, &doc)?;
+    Ok(())
 }
 
 /// Load `doc_id` from `store`, append a child to-do under `parent_pin`, and save atomically.
@@ -1551,5 +2005,163 @@ mod tests {
         assert!(core.undo());
         assert_eq!(core.block(para_id).unwrap().text.text, "正文段落");
         assert_eq!(core.doc.blocks[0].id, para_id);
+    }
+
+    #[test]
+    fn delete_parent_hoists_children_and_lossless_undo_renests() {
+        let md = "\
+- [ ] 父任务
+    - [ ] 子任务一
+        - [ ] 孙任务
+    - [ ] 子任务二
+- [ ] 同级任务
+";
+        let orig = crate::markdown::parse_file(md, "清单", None);
+        let orig_xml = crate::docxml::serialize(&orig);
+        let orig_md = crate::markdown::write_file(&orig, "", None);
+
+        // 1) Delete parent -> both children are hoisted in order, grandchild stays under child 1.
+        let mut doc = orig.clone();
+        let parent_ref = doc.tasks_and_reminders()[0].block_ref.clone();
+        let deleted = delete_block_with_origin(&mut doc, &parent_ref).unwrap();
+        assert!(deleted.block.children.is_empty());
+        assert_eq!(deleted.promoted_pins.len(), 2);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[0].text.text, "子任务一");
+        assert_eq!(doc.blocks[0].children.len(), 1);
+        assert_eq!(doc.blocks[0].children[0].text.text, "孙任务");
+        assert_eq!(doc.blocks[1].text.text, "子任务二");
+        assert_eq!(doc.blocks[2].text.text, "同级任务");
+
+        // Simulate reload from disk (fresh BlockIds!) before Toast Undo runs.
+        let reloaded_md = crate::markdown::write_file(&doc, "", None);
+        let mut reloaded = crate::markdown::parse_file(&reloaded_md, "清单", None);
+        restore_deleted_block(&mut reloaded, deleted.clone()).unwrap();
+        assert_eq!(crate::markdown::write_file(&reloaded, "", None), orig_md);
+
+        // Also check byte-for-byte DocxXML round-trip when restored directly.
+        let mut doc_xml_case = doc.clone();
+        restore_deleted_block(&mut doc_xml_case, deleted.clone()).unwrap();
+        assert_eq!(crate::docxml::serialize(&doc_xml_case), orig_xml);
+
+        // 2) Graceful Undo when one hoisted child was edited before Undo:
+        //    the edited child stays safely in place while the untouched child re-nests.
+        let mut edited_doc = doc.clone();
+        edited_doc.blocks[0].text = RichText::plain("子任务一（已修改）");
+        restore_deleted_block(&mut edited_doc, deleted.clone()).unwrap();
+        assert_eq!(edited_doc.blocks[0].text.text, "父任务");
+        assert_eq!(edited_doc.blocks[0].children.len(), 1);
+        assert_eq!(edited_doc.blocks[0].children[0].text.text, "子任务二");
+        assert_eq!(edited_doc.blocks[1].text.text, "子任务一（已修改）");
+        assert_eq!(edited_doc.blocks[2].text.text, "同级任务");
+
+        // 3) Graceful Undo when one hoisted child was deleted before Undo.
+        let mut shortened_doc = doc;
+        shortened_doc.blocks.remove(0);
+        restore_deleted_block(&mut shortened_doc, deleted).unwrap();
+        assert_eq!(shortened_doc.blocks[0].text.text, "父任务");
+        assert_eq!(shortened_doc.blocks[0].children.len(), 1);
+        assert_eq!(shortened_doc.blocks[0].children[0].text.text, "子任务二");
+        assert_eq!(shortened_doc.blocks[1].text.text, "同级任务");
+    }
+
+    #[test]
+    fn batch_delete_parent_and_child_preserves_unselected_subtasks_and_undo() {
+        let md = "\
+- [ ] 父任务
+    - [ ] 子任务一
+        - [ ] 孙任务
+    - [ ] 子任务二
+- [ ] 保留任务
+";
+        let orig = crate::markdown::parse_file(md, "清单", None);
+        let orig_md = crate::markdown::write_file(&orig, "", None);
+        let tasks = orig.tasks_and_reminders();
+        let parent_ref = tasks[0].block_ref.clone();
+        let child1_ref = tasks[1].block_ref.clone();
+
+        // Batch delete [parent, child1] while leaving grandchild & child2 unselected.
+        let mut core = Core::new(orig.clone());
+        let deleted = delete_blocks_with_origin_in_core(&mut core, &[parent_ref, child1_ref]).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(core.doc.blocks.len(), 3);
+        assert_eq!(core.doc.blocks[0].text.text, "孙任务");
+        assert_eq!(core.doc.blocks[1].text.text, "子任务二");
+        assert_eq!(core.doc.blocks[2].text.text, "保留任务");
+
+        // Single Ctrl+Z reverts the entire batch delete!
+        assert!(core.undo());
+        assert_eq!(crate::markdown::write_file(&core.doc, "", None), orig_md);
+
+        // Redo then test Toast/Store reverse-order batch restore (even after reload from disk).
+        assert!(core.redo());
+        let after_md = crate::markdown::write_file(&core.doc, "", None);
+        let mut reloaded = crate::markdown::parse_file(&after_md, "清单", None);
+        restore_deleted_blocks(&mut reloaded, deleted).unwrap();
+        assert_eq!(crate::markdown::write_file(&reloaded, "", None), orig_md);
+    }
+
+    #[test]
+    fn batch_primitives_preflight_fail_closed_and_single_checkpoint() {
+        let md = "\
+- [ ] 普通任务
+- [ ] 每日例会 (@2026-12-06 09:00 every 1d)
+- [ ] 子任务容器
+    - [ ] 嵌套待办
+";
+        let orig = crate::markdown::parse_file(md, "清单", None);
+        let orig_md = crate::markdown::write_file(&orig, "", None);
+        let tasks = orig.tasks_and_reminders();
+        let p0 = tasks[0].block_ref.clone();
+        let p1 = tasks[1].block_ref.clone();
+        let p3 = tasks[3].block_ref.clone();
+
+        // 1) Preflight fail-closed: 1 stale pin out of 3 -> zero mutations across all batch ops.
+        let mut core = Core::new(orig.clone());
+        let gen0 = core.generation;
+        assert!(set_todos_done_in_core(&mut core, &[p0.clone(), "#99~zzzz".into(), p3.clone()], true).is_err());
+        assert_eq!(core.generation, gen0);
+        assert!(snooze_blocks_reminder_in_core(&mut core, &[p0.clone(), "#99~zzzz".into()], ts(2026, 12, 7, 9, 0), true).is_err());
+        assert_eq!(core.generation, gen0);
+        // use_set_reminder == false fails closed when any target lacks a reminder.
+        assert!(snooze_blocks_reminder_in_core(&mut core, &[p1.clone(), p0.clone()], ts(2026, 12, 6, 10, 0), false).is_err());
+        assert_eq!(core.generation, gen0);
+        assert!(delete_blocks_with_origin_in_core(&mut core, &[p0.clone(), "#99~zzzz".into()]).is_err());
+        assert_eq!(core.generation, gen0);
+        assert_eq!(crate::markdown::write_file(&core.doc, "", None), orig_md);
+
+        // 2) Batch toggle: normal + repeating + nested child under one checkpoint.
+        let prev_r1 = tasks[1].reminder;
+        let res = set_todos_done_in_core(&mut core, &[p0.clone(), p1.clone(), p3.clone()], true).unwrap();
+        assert_eq!(res.len(), 3);
+        assert!(res[0].done && res[0].advanced_reminder.is_none());
+        assert!(!res[1].done && res[1].advanced_reminder.is_some());
+        assert!(res[2].done);
+        // Single Ctrl+Z reverts all 3!
+        assert!(core.undo());
+        assert_eq!(crate::markdown::write_file(&core.doc, "", None), orig_md);
+        // Redo then test restore_todos_state_in_core (used by cross-doc Toast Undo).
+        assert!(core.redo());
+        restore_todos_state_in_core(&mut core, &[
+            (res[0].new_ref.clone(), false, None),
+            (res[1].new_ref.clone(), false, prev_r1),
+            (res[2].new_ref.clone(), false, None),
+        ]).unwrap();
+        assert_eq!(crate::markdown::write_file(&core.doc, "", None), orig_md);
+
+        // 3) Batch snooze with use_set_reminder == true works on both untimed & timed todos.
+        let target_ms = ts(2026, 12, 8, 9, 0);
+        let snoozed_refs = snooze_blocks_reminder_in_core(&mut core, &[p0.clone(), p1.clone()], target_ms, true).unwrap();
+        assert_eq!(snoozed_refs.len(), 2);
+        let after_snooze = core.doc.tasks_and_reminders();
+        assert_eq!(after_snooze[0].reminder.unwrap().expire, target_ms);
+        assert_eq!(after_snooze[1].reminder.unwrap().expire, target_ms);
+        assert_eq!(after_snooze[1].reminder.unwrap().repeat, Some(RepeatRule::Daily));
+        // Undo via set_blocks_reminder_in_core strips reminder cleanly from untimed todo and restores timed one.
+        set_blocks_reminder_in_core(&mut core, &[
+            (snoozed_refs[0].clone(), None),
+            (snoozed_refs[1].clone(), prev_r1),
+        ]).unwrap();
+        assert_eq!(crate::markdown::write_file(&core.doc, "", None), orig_md);
     }
 }

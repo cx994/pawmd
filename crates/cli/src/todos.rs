@@ -283,6 +283,95 @@ impl Session {
         Ok(out)
     }
 
+    pub(crate) fn todo_delete(&mut self, a: &Value) -> R<Value> {
+        let mut grouped: Vec<(usize, Vec<fdl_core::model::BlockId>, Vec<String>)> = Vec::new();
+        let push_target = |grouped: &mut Vec<(usize, Vec<fdl_core::model::BlockId>, Vec<String>)>,
+                           doc_idx: usize,
+                           bid: fdl_core::model::BlockId,
+                           pin: String| {
+            if let Some((_, ids, pins)) = grouped.iter_mut().find(|(i, _, _)| *i == doc_idx) {
+                if !ids.contains(&bid) {
+                    ids.push(bid);
+                    pins.push(pin);
+                }
+            } else {
+                grouped.push((doc_idx, vec![bid], vec![pin]));
+            }
+        };
+
+        if let Some(targets) = a.get("targets").and_then(Value::as_array) {
+            if targets.is_empty() {
+                return Err(fail("usage", "paw todo delete DOC#REF… [--dry-run]"));
+            }
+            for t in targets {
+                let spec = t.as_str().ok_or_else(|| fail("bad_args", "targets must be strings"))?;
+                let mut spec_arg = json!({ "doc": spec, "need_ref": true });
+                if let Some(rev) = a.get("rev") {
+                    spec_arg["rev"] = rev.clone();
+                }
+                let split = self.split_doc(&spec_arg)?;
+                let i = self.doc_arg(&split)?;
+                if matches!(self.docs[i].kind, "board" | "table") {
+                    return Err(fail("bad_kind", format!("{} is a {}: cannot delete todo", self.docs[i].path, self.docs[i].kind)));
+                }
+                let at = need(&split, "at")?;
+                let bid = blocks::resolve(&self.docs[i].doc, at)?;
+                let pin = blocks::pin_of(&self.docs[i].doc, bid).ok_or_else(|| fail("bad_ref", format!("no block {at}")))?;
+                push_target(&mut grouped, i, bid, pin);
+            }
+        } else {
+            let i = self.doc_arg(a)?;
+            if matches!(self.docs[i].kind, "board" | "table") {
+                return Err(fail("bad_kind", format!("{} is a {}: cannot delete todo", self.docs[i].path, self.docs[i].kind)));
+            }
+            let ats: Vec<String> = if let Some(arr) = a.get("ats").and_then(Value::as_array) {
+                arr.iter()
+                    .map(|v| v.as_str().map(str::to_string).ok_or_else(|| fail("bad_args", "ats must be strings")))
+                    .collect::<R<Vec<_>>>()?
+            } else {
+                vec![need(a, "at")?.to_string()]
+            };
+            if ats.is_empty() {
+                return Err(fail("usage", "paw todo delete DOC#REF… [--dry-run]"));
+            }
+            for at in ats {
+                let bid = blocks::resolve(&self.docs[i].doc, &at)?;
+                let pin = blocks::pin_of(&self.docs[i].doc, bid).ok_or_else(|| fail("bad_ref", format!("no block {at}")))?;
+                push_target(&mut grouped, i, bid, pin);
+            }
+        }
+
+        let single_doc = grouped.len() == 1;
+        let single_path = single_doc.then(|| self.docs[grouped[0].0].path.clone());
+        let mut items = Vec::new();
+        let mut total_deleted = 0usize;
+        let mut total_promoted = 0usize;
+        for (doc_idx, _, pins) in grouped {
+            let path = self.docs[doc_idx].path.clone();
+            let removed = self.edit(doc_idx, |core| {
+                tasks::delete_blocks_with_origin_in_core(core, &pins).map_err(|e| fail("bad_ref", e.to_string()))
+            })?;
+            total_deleted += removed.len();
+            for d in removed {
+                total_promoted += d.promoted_pins.len();
+                items.push(json!({
+                    "path": path,
+                    "text": fdl_core::block_ref::text_of(&d.block),
+                    "promoted": d.promoted_pins,
+                }));
+            }
+        }
+        let mut out = json!({
+            "deleted": total_deleted,
+            "preserved_children": total_promoted,
+            "items": items,
+        });
+        if let Some(p) = single_path {
+            out["path"] = json!(p);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn remind_set(&mut self, a: &Value) -> R<Value> {
         let i = self.doc_arg(a)?;
         if matches!(self.docs[i].kind, "board" | "table") {

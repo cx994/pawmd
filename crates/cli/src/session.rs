@@ -574,6 +574,7 @@ impl Session {
             "todos" => self.todos(a),
             "todo_add" => self.todo_add(a),
             "todo_done" => self.todo_done(a),
+            "todo_delete" => self.todo_delete(a),
             "remind_set" => self.remind_set(a),
             "remind_snooze" => self.remind_snooze(a),
             _ => Err(fail("usage", format!("unknown operation {op:?}")).hint("`paw help` lists the commands")),

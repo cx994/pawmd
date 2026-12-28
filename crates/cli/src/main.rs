@@ -145,7 +145,7 @@ fn cells(a: &Args) -> R<Option<Value>> {
 const WRITES: &[&str] = &["sticky", "sticky_new", "sticky_append", "insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
     "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
     "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean",
-    "todo_add", "todo_done", "remind_set", "remind_snooze"];
+    "todo_add", "todo_done", "todo_delete", "remind_set", "remind_snooze"];
 
 /// `--where` (repeatable), `--any`, `--view`: which rows of a 数据表.
 fn rows_where(v: &mut Value, a: &Args) {
@@ -241,7 +241,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         ("table", Some(s @ ("add" | "update" | "delete" | "rm" | "duplicate" | "copy" | "move" | "field" | "view" | "new" | "rename" | "remove" | "import")))
         | ("board", Some(s @ ("add" | "rm" | "remove" | "set" | "duplicate" | "front" | "back" | "forward" | "backward" | "group" | "ungroup" | "align" | "distribute" | "flip" | "lock" | "unlock")))
         | ("sticky", Some(s @ ("add" | "remove" | "new" | "append")))
-        | ("todo", Some(s @ ("add" | "done" | "undone")))
+        | ("todo", Some(s @ ("add" | "done" | "undone" | "delete" | "rm")))
         | ("remind", Some(s @ ("set" | "clear" | "snooze"))) => { let s = s.to_string(); a.pos.remove(0); Some(s) }
         _ => None,
     };
@@ -320,7 +320,25 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             v["done"] = json!(w == "done");
             "todo_done"
         }
-        ("todo", _) => return Err(fail("usage", "paw todo add DOC TEXT [--due TIME] [--repeat RULE] [--notify-before DUR] | paw todo done|undone DOC#REF")),
+        ("todo", Some("delete" | "rm")) => {
+            if a.pos.is_empty() {
+                return Err(fail("usage", "paw todo delete DOC#REF… [--dry-run]"));
+            }
+            if a.get("at").is_some()
+                || (a.pos.len() == 2 && !a.pos[0].contains('#') && (a.pos[1].starts_with('#') || !a.pos[1].contains('#')))
+            {
+                with_doc(&mut v, true)?;
+            } else if a.pos.len() >= 2 && !a.pos[0].contains('#') && a.pos[1..].iter().all(|s| s.starts_with('#')) {
+                v["doc"] = json!(a.pos[0]);
+                v["ats"] = json!(a.pos[1..]);
+                put(&mut v, "rev", a.get("expect-rev"));
+            } else {
+                v["targets"] = json!(a.pos);
+                put(&mut v, "rev", a.get("expect-rev"));
+            }
+            "todo_delete"
+        }
+        ("todo", _) => return Err(fail("usage", "paw todo add DOC TEXT [--due TIME] [--repeat RULE] [--notify-before DUR] | paw todo done|undone DOC#REF | paw todo delete DOC#REF… [--dry-run]")),
         ("remind", Some("set")) => {
             let doc_spec = a.nth(0, "a document with #REF")?;
             v["doc"] = json!(doc_spec);
