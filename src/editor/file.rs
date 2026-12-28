@@ -54,7 +54,7 @@ pub fn kind_of(name: &str) -> Kind {
     match ext_of(name).as_str() {
         "pdf" => Kind::Pdf,
         "doc" | "docx" | "rtf" | "pages" | "odt" | "wps" => Kind::Word,
-        "xls" | "xlsx" | "csv" | "numbers" | "ods" | "et" => Kind::Excel,
+        "xls" | "xlsx" | "csv" | "tsv" | "numbers" | "ods" | "et" => Kind::Excel,
         "ppt" | "pptx" | "key" | "odp" | "dps" => Kind::Ppt,
         "mp4" | "mov" | "m4v" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "3gp" | "mpg" | "mpeg" => Kind::Video,
         "mp3" | "m4a" | "wav" | "aac" | "flac" | "aiff" | "aif" | "caf" | "ogg" | "opus" | "wma" | "amr" => Kind::Audio,
@@ -67,15 +67,16 @@ pub fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// What 预览视图 can show: a first page / frame, or the audio player for
-/// the formats AVFoundation plays.
+/// What 预览视图 can show: a first page / frame, an extracted text/table snippet,
+/// or the audio player for the formats AVFoundation plays.
 fn preview_of(name: &str) -> Option<Kind> {
     let k = kind_of(name);
     let ext = ext_of(name);
     match k {
         Kind::Zip | Kind::Other => None,
         Kind::Audio if !matches!(ext.as_str(), "mp3" | "m4a" | "wav" | "aac" | "flac" | "aiff" | "aif" | "caf") => None,
-        Kind::Video if !matches!(ext.as_str(), "mp4" | "mov" | "m4v") => None,
+        Kind::Video if cfg!(target_os = "windows") && !matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "avi" | "mkv" | "webm" | "wmv") => None,
+        Kind::Video if !cfg!(target_os = "windows") && !matches!(ext.as_str(), "mp4" | "mov" | "m4v") => None,
         k => Some(k),
     }
 }
@@ -171,7 +172,7 @@ pub(super) struct FileUi {
     thumbs: RefCell<HashMap<PathBuf, Thumb>>,
     queue: RefCell<Vec<PathBuf>>,
     sizes: RefCell<HashMap<PathBuf, Option<u64>>>,
-    /// The first lines of text attachments, for their preview where there is no Quick Look (the web build).
+    /// Extracted text/table preview snippets when no visual thumbnail is available.
     texts: RefCell<HashMap<PathBuf, Option<SharedString>>>,
     /// Box of every card / preview drawn this frame (window coordinates).
     pub(super) boxes: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
@@ -207,14 +208,21 @@ impl FileUi {
         s
     }
 
-    /// The first lines of a text attachment (at most 16, from its first 4 KB), read once.
+    /// Cached off-main-thread text/table snippet without touching disk on the UI thread.
+    fn cached_text(&self, p: &Path) -> Option<SharedString> {
+        self.texts.borrow().get(p).cloned().flatten()
+    }
+
+    /// Synchronous preview snippet for the web build (in-memory VFS).
     fn text(&self, p: &Path) -> Option<SharedString> {
         if let Some(t) = self.texts.borrow().get(p) {
             return t.clone();
         }
-        let t = fdl_core::vfs::read(p).ok().map(|b| {
-            let head = String::from_utf8_lossy(&b[..b.len().min(4096)]).into_owned();
-            SharedString::from(head.lines().take(16).collect::<Vec<_>>().join("\n"))
+        let t = extract_preview_snippet(p).or_else(|| {
+            fdl_core::vfs::read(p).ok().map(|b| {
+                let head = String::from_utf8_lossy(&b[..b.len().min(4096)]).into_owned();
+                SharedString::from(head.lines().take(16).collect::<Vec<_>>().join("\n"))
+            })
         });
         self.texts.borrow_mut().insert(p.to_path_buf(), t.clone());
         t
@@ -270,6 +278,159 @@ fn first_png(dir: &Path) -> Option<PathBuf> {
     fdl_core::vfs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"))
 }
 
+fn extract_preview_snippet(p: &Path) -> Option<SharedString> {
+    if !fdl_core::attachment_text::supports_path(p) {
+        return None;
+    }
+    let opts = fdl_core::attachment_text::ExtractOptions::preview_snippet();
+    let extracted = fdl_core::attachment_text::extract_path(p, &opts).ok()?;
+    let snippet = extracted.text.lines().take(18).collect::<Vec<_>>().join("\n");
+    let trimmed = snippet.trim();
+    (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_string()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_bgra_png(width: u32, height: u32, bgra: &[u8], out_path: &Path) -> Option<()> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() != expected {
+        return None;
+    }
+    let mut rgba = bgra.to_vec();
+    let mut all_alpha_zero = true;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        if px[3] != 0 {
+            all_alpha_zero = false;
+        }
+    }
+    if all_alpha_zero {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    if let Some(parent) = out_path.parent() {
+        let _ = fdl_core::vfs::create_dir_all(parent);
+    }
+    let tmp = out_path.with_extension("png.tmp");
+    {
+        let file = fdl_core::vfs::File::create(&tmp).ok()?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    fdl_core::vfs::rename(&tmp, out_path).ok()?;
+    Some(())
+}
+
+#[cfg(target_os = "windows")]
+fn make_thumb_windows(p: &Path, dir: &Path) -> Option<PathBuf> {
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, HBITMAP, HDC, ReleaseDC,
+    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY,
+    };
+    use windows::core::PCWSTR;
+
+    struct ComGuard {
+        uninit: bool,
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.uninit {
+                unsafe { CoUninitialize(); }
+            }
+        }
+    }
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            unsafe { let _ = DeleteObject(self.0.into()); }
+        }
+    }
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe { let _ = ReleaseDC(None, self.0); }
+            }
+        }
+    }
+
+    if !p.fs_is_file() {
+        return None;
+    }
+    let abs = std::path::absolute(p).ok()?;
+    let plain = fdl_core::top_folders::plain(abs);
+    let wide: Vec<u16> = plain.to_string_lossy().replace('/', "\\").encode_utf16().chain(std::iter::once(0)).collect();
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = if hr.is_ok() {
+        ComGuard { uninit: true }
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComGuard { uninit: false }
+    } else {
+        return None;
+    };
+
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()? };
+    let hbitmap = unsafe {
+        factory.GetImage(SIZE { cx: 1200, cy: 1200 }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).ok()?
+    };
+    let _bmp = BitmapGuard(hbitmap);
+
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(hbitmap.into(), std::mem::size_of::<BITMAP>() as i32, Some((&mut bm as *mut BITMAP).cast()))
+    };
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight == 0 {
+        return None;
+    }
+    let width = bm.bmWidth as u32;
+    let height = bm.bmHeight.unsigned_abs();
+    let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if byte_len == 0 || byte_len > 32 * 1024 * 1024 {
+        return None;
+    }
+
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let _dc = DcGuard(hdc);
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; byte_len];
+    let lines = unsafe {
+        GetDIBits(hdc, hbitmap, 0, height, Some(bgra.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS)
+    };
+    if lines == 0 {
+        return None;
+    }
+
+    let out = dir.join("thumb.png");
+    encode_bgra_png(width, height, &bgra, &out)?;
+    Some(out)
+}
+
+#[cfg(target_os = "macos")]
 fn make_thumb(p: &Path) -> Option<PathBuf> {
     let dir = thumb_dir(p);
     let _ = fdl_core::vfs::create_dir_all(&dir);
@@ -282,6 +443,17 @@ fn make_thumb(p: &Path) -> Option<PathBuf> {
         .stderr(std::process::Stdio::null())
         .status();
     first_png(&dir)
+}
+
+#[cfg(target_os = "windows")]
+fn make_thumb(p: &Path) -> Option<PathBuf> {
+    let dir = thumb_dir(p);
+    make_thumb_windows(p, &dir)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn make_thumb(_p: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// Opens the file in Quick Look (scripted runs only log it).
@@ -493,23 +665,17 @@ impl R<'_> {
                 let video = k == Kind::Video;
                 let w = if video { container } else { container.min(PREVIEW_MAX_W) };
                 let iw = (w - 2.).max(0.);
-                // The web build has no Quick Look: a text attachment shows its first lines.
-                let text = (cfg!(target_family = "wasm") && matches!(k, Kind::Text | Kind::Code)).then(|| ed.file.text(p)).flatten();
-                let thumb = if text.is_some() { Thumb::Failed } else { ed.file.thumb(p, k) };
+                // Prefer an OS visual thumbnail first; fall back to the off-main-thread extracted text/table snippet.
+                let thumb = if cfg!(target_family = "wasm") && matches!(k, Kind::Text | Kind::Code) {
+                    Thumb::Failed
+                } else {
+                    ed.file.thumb(p, k)
+                };
+                let text = match &thumb {
+                    Thumb::Failed => if cfg!(target_family = "wasm") { ed.file.text(p) } else { ed.file.cached_text(p) },
+                    _ => None,
+                };
                 let content: AnyElement = match &thumb {
-                    _ if let Some(t) = text => div()
-                        .w(px(iw))
-                        .h(px(220.))
-                        .overflow_hidden()
-                        .px(px(16.))
-                        .py(px(12.))
-                        .bg(Theme::bg_body())
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(Theme::text())
-                        .when(k == Kind::Code, |d| d.font_family(crate::theme::MONO_FONT))
-                        .child(t)
-                        .into_any_element(),
                     Thumb::Ready(t) => {
                         let (tw, th) = ed.img.dims(t).unwrap_or((16., 9.));
                         let full = iw * th / tw.max(1.);
@@ -545,6 +711,19 @@ impl R<'_> {
                             })
                             .into_any_element()
                     }
+                    Thumb::Failed if let Some(t) = text => div()
+                        .w(px(iw))
+                        .h(px(220.))
+                        .overflow_hidden()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .bg(Theme::bg_body())
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(Theme::text())
+                        .when(matches!(k, Kind::Code | Kind::Excel), |d| d.font_family(crate::theme::MONO_FONT))
+                        .child(t)
+                        .into_any_element(),
                     t => div()
                         .w(px(iw))
                         .h(px(220.))
@@ -801,16 +980,23 @@ impl Editor {
 
     // ---- thumbnails
 
-    /// Makes queued Quick Look thumbnails off the main thread.
+    /// Makes queued thumbnails (and fallback text/table snippets) off the main thread.
     pub(super) fn start_thumbs(&mut self, cx: &mut Context<Self>) {
         let queued: Vec<PathBuf> = self.file.queue.borrow_mut().drain(..).collect();
         for p in queued {
             let q = p.clone();
-            let task = cx.background_executor().spawn(async move { make_thumb(&q) });
+            let task = cx.background_executor().spawn(async move {
+                let png = make_thumb(&q);
+                let snippet = if png.is_none() { extract_preview_snippet(&q) } else { None };
+                (png, snippet)
+            });
             cx.spawn(async move |this, cx| {
-                let t = task.await;
+                let (t, snippet) = task.await;
                 let _ = this.update(cx, |e, cx| {
-                    e.file.thumbs.borrow_mut().insert(p, t.map_or(Thumb::Failed, Thumb::Ready));
+                    e.file.thumbs.borrow_mut().insert(p.clone(), t.map_or(Thumb::Failed, Thumb::Ready));
+                    if let Some(s) = snippet {
+                        e.file.texts.borrow_mut().insert(p, Some(s));
+                    }
                     e.img.generation += 1;
                     cx.notify();
                 });
@@ -1138,7 +1324,7 @@ mod player {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, clock, format_size, kind_of, previewable};
+    use super::{Kind, clock, encode_bgra_png, format_size, kind_of, make_thumb, previewable};
 
     #[test]
     fn sizes_and_kinds() {
@@ -1151,5 +1337,31 @@ mod tests {
         assert!(!previewable("clip.ogg"));
         assert!(!previewable("archive.zip"));
         assert_eq!(clock(75.4), "01:15");
+    }
+
+    #[test]
+    fn encode_bgra_png_swaps_channels_fixes_zero_alpha_and_writes_valid_png() {
+        let dir = fdl_core::vfs::temp_dir().join(format!("pawmd-thumb-test-{}", fdl_core::vfs::process_id()));
+        let _ = fdl_core::vfs::create_dir_all(&dir);
+        let out = dir.join("sample.png");
+        // 2x1 BGRA with all alpha bytes == 0 -> should become RGBA with alpha 255.
+        let bgra = [0x10u8, 0x20, 0x30, 0x00, 0x40, 0x50, 0x60, 0x00];
+        assert!(encode_bgra_png(2, 1, &bgra, &out).is_some());
+
+        let file = fdl_core::vfs::File::open(&out).unwrap();
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (2, 1));
+        assert_eq!(reader.info().color_type, png::ColorType::Rgba);
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..info.buffer_size()], &[0x30, 0x20, 0x10, 0xFF, 0x60, 0x50, 0x40, 0xFF]);
+
+        // Missing or unthumbnailable plain binary file returns None cleanly.
+        assert!(make_thumb(&dir.join("missing.pdf")).is_none());
+        let bin_path = dir.join("opaque.bin");
+        let _ = fdl_core::vfs::write(&bin_path, b"\x00\x01\x02\x03");
+        assert!(make_thumb(&bin_path).is_none());
+        let _ = fdl_core::vfs::remove_dir_all(&dir);
     }
 }

@@ -52,6 +52,8 @@ pub const HELP: &str = "paw — read, search, edit and script a PawMD library
   paw import PATH… [--in FOLDER]       files, a folder of notes, 思源笔记
   paw settings [--trash-days N] [--history-limit N]   a top-level folder's settings
   paw assets [clean [NAME…]]           pictures and files no document uses
+  paw attachments [DOC] [--in FOLDER]  attached files in DOC or across the library
+  paw attachment [read] TARGET [--pages A-B] [--sheet S] [--max-chars N]   extract PDF/Office/CSV/text attachments
 
   paw folders [add PATH | remove NAME | rename NAME NEW | order NAME…]   the sidebar's top-level folders
   paw open DOC[#REF] | --folder F | --trash | --todos   show it in PawMD, at that block
@@ -416,6 +418,18 @@ Also shows where 快速笔记 go (the app's preference; set it in the app)."),
 
 清理未使用的图片和附件: the files in .assets no document uses, with sizes;
 clean moves them (or the ones named) out, as the app does."),
+    (&["attachments", "attachment"], "paw attachments [DOC] [--in FOLDER]
+paw attachment [read] TARGET [--pages START[-END]] [--sheet NAME_OR_INDEX] [--max-chars N]
+
+Lists file attachments in DOC (or across the library / --in FOLDER), or extracts
+bounded offline text, Markdown tables, slides, or PDF pages from .pdf, .docx,
+.xlsx, .pptx, .odt, .ods, .odp, .csv, .tsv, and plain text / source attachments.
+TARGET is DOC#REF, DOC (when DOC has a single attachment), or a library-relative
+file path. Path traversal outside open libraries is rejected.
+
+  paw attachments 周报
+  paw attachment 周报#2~k7f2 --sheet Metrics
+  paw attachment paper.pdf --pages 1-3 --max-chars 8000"),
     (&["info"], "paw info ITEM
 
 文档信息: path, id, kind, top-level folder, created and modified, pinned, the

@@ -5,6 +5,7 @@
 //! hint, and the exit status says which kind.
 
 mod app_control;
+mod attachments;
 mod blocks;
 mod boards;
 mod entries;
@@ -245,6 +246,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         | ("sticky", Some(s @ ("add" | "remove" | "new" | "append")))
         | ("todo", Some(s @ ("add" | "done" | "undone" | "delete" | "rm")))
         | ("template", Some(s @ ("list" | "ls" | "insert" | "save" | "delete" | "rm" | "remove")))
+        | ("attachment", Some(s @ ("read" | "cat")))
         | ("remind", Some(s @ ("set" | "clear" | "snooze"))) => { let s = s.to_string(); a.pos.remove(0); Some(s) }
         _ => None,
     };
@@ -481,6 +483,24 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             Some("clean") => { if a.pos.len() > 1 { v["names"] = json!(a.pos[1..]); } "assets_clean" }
             Some(x) => return Err(fail("usage", format!("unknown assets command {x:?}")).hint("paw assets [clean [NAME…]]")),
         },
+        ("attachments", _) => {
+            put(&mut v, "doc", a.pos.first().map(String::as_str));
+            put(&mut v, "folder", a.get("in"));
+            "attachments"
+        }
+        ("attachment", _) => {
+            v["target"] = json!(a.nth(0, "DOC[#REF] or a library file path")?);
+            let second = (a.pos.len() == 2).then(|| a.pos[1].clone());
+            put(&mut v, "at", a.get("at").map(str::to_string).or(second));
+            put(&mut v, "pages", a.get("pages"));
+            put(&mut v, "sheet", a.get("sheet"));
+            match num("max-chars") {
+                Some(0) => v["max_chars"] = json!(0),
+                Some(n) => v["max_chars"] = json!(n),
+                None => v["max_chars"] = json!(READ_CAP),
+            }
+            "attachment_read"
+        }
         ("untrash", _) => {
             a.nth(0, "a title or id from `paw trash`")?;
             return Ok((a.pos.iter().map(|n| ("untrash".to_string(), json!({ "name": n }))).collect(), true));

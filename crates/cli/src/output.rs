@@ -186,6 +186,29 @@ pub fn text(op: &str, v: &Value) -> String {
             o += &format!("{} unused file(s), {}\n", all.len(), size(all.iter().map(|x| x["size"].as_u64().unwrap_or(0)).sum()));
             for x in all { o += &format!("  {}  {}\n", s(x, "path"), size(x["size"].as_u64().unwrap_or(0))); }
         }
+        "attachments" => {
+            let all: Vec<&Value> = list(v, "attachments").collect();
+            o += &format!("{} attachment(s)\n", all.len());
+            for it in all {
+                let sz = it.get("size").and_then(Value::as_u64).map(size).unwrap_or_else(|| "missing".into());
+                o += &format!("{}#{}  [{}]  {}  ({sz})\n", s(it, "doc"), s(it, "ref").trim_start_matches('#'), s(it, "kind"), s(it, "name"));
+            }
+        }
+        "attachment_read" => {
+            let units = v.get("total_units").and_then(Value::as_u64).map(|u| format!(", {u} units")).unwrap_or_default();
+            o += &format!("{}  [{}]  {} bytes{units}\n", s(v, "name"), s(v, "kind"), s(v, "size"));
+            let body = s(v, "text");
+            if !body.is_empty() {
+                o += &body;
+                if !o.ends_with('\n') { o.push('\n'); }
+            }
+            if let Some(n) = v.get("notice").and_then(Value::as_str) {
+                o += &format!("notice: {n}\n");
+            }
+            if v.get("truncated").and_then(Value::as_bool) == Some(true) {
+                o += "…[truncated: narrow with --pages START-END / --sheet NAME, or pass --max-chars N]\n";
+            }
+        }
         "board_act" => o += &format!("{} {}{}\n", s(v, "action"), if v["changed"] == true { "done" } else { "changed nothing" }, v["added"].as_array().map(|l| format!(": {}", l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))).unwrap_or_default()),
         "board_set" => o += &format!("{} {}\n", if v["changed"] == true { "set" } else { "unchanged:" }, v["set"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
         "tidy_spacing" => o += &format!("added {} space(s) in {}\n", s(v, "spaces"), s(v, "path")),

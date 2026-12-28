@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{Input, execute};
 
-const INSTRUCTIONS: &str = "PawMD is a notes library of documents, boards, databases, todos and reminders. Read the guide first: call `paw` with args [\"skill\"]. Use `paw` for one step (outline, read, log, templates, template insert/save/delete, todos, todo add/done, remind set/snooze, insert…) and `paw_run` for loops or several steps. Append a daily journal note with [\"log\", \"experiment note\"]. List stickies with [\"stickies\", \"--json\"] and collect an existing note with [\"sticky\", \"add\", \"Work/Plan\"]. List tags with [\"tags\"] or filter search with [\"find\", \"budget\", \"--tag\", \"work\"].";
+const INSTRUCTIONS: &str = "PawMD is a notes library of documents, boards, databases, todos and reminders. Read the guide first: call `paw` with args [\"skill\"]. Use `paw` for one step (outline, read, attachments, attachment, log, templates, template insert/save/delete, todos, todo add/done, remind set/snooze, insert…) and `paw_run` for loops or several steps. Append a daily journal note with [\"log\", \"experiment note\"]. List or extract attached PDF/Office/CSV files with [\"attachments\", \"Work/Report\"] and [\"attachment\", \"Work/Report#2\"]. List stickies with [\"stickies\", \"--json\"] and collect an existing note with [\"sticky\", \"add\", \"Work/Plan\"]. List tags with [\"tags\"] or filter search with [\"find\", \"budget\", \"--tag\", \"work\"].";
 
 fn tools() -> Value {
     json!([

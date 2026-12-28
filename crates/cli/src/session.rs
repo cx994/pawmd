@@ -197,7 +197,7 @@ impl Session {
     /// top-level folder (its name, any case, or its key): (key, the rest).
     /// An absolute path on disk inside one is taken too. Two folders of
     /// that name: `ambiguous`, with how to tell them apart.
-    fn split_top(&self, spec: &str) -> R<Option<(String, String)>> {
+    pub(crate) fn split_top(&self, spec: &str) -> R<Option<(String, String)>> {
         let raw = spec.trim();
         // `--library DIR`: one folder, and paths start in it.
         if self.alone {
@@ -548,6 +548,8 @@ impl Session {
             "version_save" | "version_label" | "version_delete" | "version_copy" => self.version_op(op, a),
             "assets" => { let l = self.unused_assets()?; Ok(json!({ "unused": l.iter().map(|(k, n, size)| json!({ "path": self.full_path(k, &format!("{}/{n}", fdl_core::store::ASSETS)), "name": n, "size": size })).collect::<Vec<_>>() })) }
             "assets_clean" => self.assets_clean(a),
+            "attachments" => self.attachments(a),
+            "attachment_read" => self.attachment_read(a),
             "info" => self.doc_info(a),
             "props" => self.props(a),
             "convert" => self.convert(a),
@@ -667,7 +669,7 @@ impl Session {
         Ok(json!(list))
     }
 
-    fn scoped_docs(&self, a: &Value) -> R<impl Iterator<Item = &Entry>> {
+    pub(crate) fn scoped_docs(&self, a: &Value) -> R<impl Iterator<Item = &Entry>> {
         let (top, prefix) = match self.locate(arg(a, "folder"))? {
             Some((k, f)) => (Some(k), f.map(|f| format!("{}/", self.folder_rel(Some(&f))))),
             None => (None, None),

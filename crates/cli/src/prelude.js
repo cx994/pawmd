@@ -56,6 +56,8 @@ class Doc {
   pin(on = true) { this._call(on ? "pin" : "unpin"); }
   duplicate(title) { this._call("duplicate", { title }); }
   links() { return this._call("links"); }
+  attachments() { return this._call("attachments"); }
+  readAttachment(at, o = {}) { if (typeof at === "object" && at && !at.id && !at.ref) { o = at; at = o.at; } return this._call("attachment_read", { at: __anchor(at), pages: o.pages, sheet: o.sheet, max_chars: o.maxChars ?? o.max_chars }); }
   table(o = {}) { return this._call("table", { ...__t(o), view: o.view, where: o.where, any: o.any, sort: o.sort, group: o.group, fields: o.fields, stats: o.stats, as: o.as, limit: o.limit, offset: o.offset }); }
   addRows(rows, o = {}) { return this._call("table_add", { rows, at: __anchor(o.at), table: o.table }).added; }
   updateRows(rows, o = {}) { return this._call("table_update", { rows, at: __anchor(o.at), table: o.table }).updated; }
@@ -124,6 +126,8 @@ globalThis.lib = {
   info(path) { return __call("info", { doc: path }); },
   settings(s = {}) { return __call("settings", { folder: s.folder ?? s.in, trash_days: s.trashDays, history_limit: s.historyLimit }); },
   unusedAssets() { return __call("assets").unused; },
+  attachments(o = {}) { return __call("attachments", { doc: o.doc, folder: o.folder ?? o.in }); },
+  readAttachment(target, o = {}) { return __call("attachment_read", { target, at: __anchor(o.at), pages: o.pages, sheet: o.sheet, max_chars: o.maxChars ?? o.max_chars }); },
   todos(o = {}) { return __call("todos", { status: o.status, doc: o.doc, with_reminder: o.withReminder, limit: o.limit }).items; },
   addTodo(doc, text, o = {}) { return __call("todo_add", { doc, text, due: o.due, repeat: o.repeat, notify_before: o.notifyBefore ?? o.before, silent: o.silent }); },
   setTodoDone(doc, at, done = true) { return __call("todo_done", { doc, at: __anchor(at), done }); },
