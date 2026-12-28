@@ -18,6 +18,7 @@ mod output;
 mod session;
 mod table_schema;
 mod tables;
+mod templates;
 mod todos;
 mod usage;
 
@@ -146,7 +147,7 @@ fn cells(a: &Args) -> R<Option<Value>> {
 const WRITES: &[&str] = &["log", "sticky", "sticky_new", "sticky_append", "insert", "replace", "remove", "move", "set", "create", "mkdir", "rename", "mv", "trash", "pin", "unpin", "duplicate", "restore", "untrash", "import", "table_add", "table_update", "table_delete",
     "table_field_add", "table_field_change", "table_field_delete", "table_view_add", "table_view_set", "table_view_rename", "table_view_delete", "table_new", "table_rename", "table_remove", "table_import", "board_add", "board_remove", "guide_import",
     "trash_purge", "settings", "props", "convert", "replace_text", "tidy_spacing", "table_duplicate", "table_move", "table_field_duplicate", "board_act", "board_set", "version_save", "version_label", "version_delete", "version_copy", "assets_clean",
-    "todo_add", "todo_done", "todo_delete", "remind_set", "remind_snooze"];
+    "todo_add", "todo_done", "todo_delete", "remind_set", "remind_snooze", "template_insert", "template_save", "template_delete"];
 
 /// `--where` (repeatable), `--any`, `--view`: which rows of a 数据表.
 fn rows_where(v: &mut Value, a: &Args) {
@@ -243,6 +244,7 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
         | ("board", Some(s @ ("add" | "rm" | "remove" | "set" | "duplicate" | "front" | "back" | "forward" | "backward" | "group" | "ungroup" | "align" | "distribute" | "flip" | "lock" | "unlock")))
         | ("sticky", Some(s @ ("add" | "remove" | "new" | "append")))
         | ("todo", Some(s @ ("add" | "done" | "undone" | "delete" | "rm")))
+        | ("template", Some(s @ ("list" | "ls" | "insert" | "save" | "delete" | "rm" | "remove")))
         | ("remind", Some(s @ ("set" | "clear" | "snooze"))) => { let s = s.to_string(); a.pos.remove(0); Some(s) }
         _ => None,
     };
@@ -278,6 +280,35 @@ fn to_calls(cmd: &str, a: &mut Args, input: &mut Input) -> R<(Vec<(String, Value
             put(&mut v, "folder", a.get("in"));
             "log"
         }
+        ("templates", _) | ("template", Some("list" | "ls")) if a.pos.is_empty() => {
+            put(&mut v, "folder", a.get("in"));
+            "templates"
+        }
+        ("template", Some("insert")) => {
+            v["doc"] = json!(a.nth(0, "a document")?);
+            v["split"] = json!(true);
+            v["template"] = json!(a.nth(1, "a template name or id")?);
+            place(&mut v);
+            put(&mut v, "date", a.get("date"));
+            put(&mut v, "lang", a.get("lang"));
+            put(&mut v, "rev", a.get("expect-rev"));
+            "template_insert"
+        }
+        ("template", Some("save")) => {
+            v["name"] = json!(a.nth(0, "a template name")?);
+            put(&mut v, "md", input.value(a, "md")?);
+            put(&mut v, "from", a.get("from"));
+            if a.has("section") { v["section"] = json!(true); }
+            if a.has("replace") { v["replace"] = json!(true); }
+            put(&mut v, "folder", a.get("in"));
+            "template_save"
+        }
+        ("template", Some("delete" | "rm" | "remove")) => {
+            v["template"] = json!(a.nth(0, "a template name or id")?);
+            put(&mut v, "folder", a.get("in"));
+            "template_delete"
+        }
+        ("templates" | "template", _) => return Err(fail("usage", "see paw help templates")),
         ("stickies", _) if a.pos.is_empty() => { put(&mut v, "source", a.get("source")); "stickies" }
         ("sticky", Some(on @ ("add" | "remove"))) if !a.pos.is_empty() => {
             return Ok((a.pos.iter().map(|doc| ("sticky".into(), json!({ "doc": doc, "on": on == "add" }))).collect(), true));

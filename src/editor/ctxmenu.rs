@@ -313,6 +313,7 @@ impl Editor {
                     .child(fire_row(cx, "ctx-ins-divider", "divider", crate::settings::text("分隔线"), k::InsertDivider))
                     .child(fire_row(cx, "ctx-ins-slide", "columns-2", crate::settings::text("演示分页线"), k::InsertSlideBreak))
                     .child(fire_row(cx, "ctx-ins-html", "braces", crate::settings::text("嵌入 HTML"), k::InsertHtmlEmbed))
+                    .child(fire_row(cx, "ctx-ins-template", "file-text", crate::settings::tr("模板…", "Template…"), k::InsertTemplate))
                     .child(fire_row(cx, "ctx-ins-reminder", "reminder", crate::settings::text("提醒"), k::InsertReminder)),
             )),
             (CtxKind::Caret, Some(CtxSub::Turn)) => {

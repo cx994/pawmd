@@ -2615,6 +2615,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "分隔线" => "Divider",
         "演示分页线" => "Slide break",
         "嵌入 HTML" => "Embed HTML",
+        "模板" => "Template",
         "团队协作" => "Collaboration",
         "小应用" => "Widgets",
         "按钮" => "Button",

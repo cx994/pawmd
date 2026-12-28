@@ -31,7 +31,7 @@ pub use migrate::{MigrationState, ConsentReason, DeviceHint, MigrationReport, Re
 /// `.pawmd/.gitignore`, written once when a library is created so a vault already in git keeps local files out.
 fn internal_gitignore() -> String {
     const RULES: &[&str] = &[
-        ".lock", "index.json", "index.json.bak", "*.corrupt-*", "settings.json",
+        ".lock", "index.json", "index.json.bak", "*.corrupt-*", "settings.json", "templates.json",
         "history/", "history-trash/", "before-folders-*/", "trash/index.json", "trash/index.json.v5",
         "meta/*.json.single", "meta/*.tmp/", "moving/", "removed-assets/", "migration.json", "migration.json.rejected",
         "*.sqlite-journal", "*.tmp", ".DS_Store", "Thumbs.db",

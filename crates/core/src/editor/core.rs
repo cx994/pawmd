@@ -3893,6 +3893,132 @@ impl Core {
         self.fix_selection();
     }
 
+    /// Inserts parsed template blocks at the caret or selection end without deleting
+    /// existing text or selected blocks, wrapped in a single undo checkpoint.
+    pub fn insert_template_blocks(&mut self, blocks: Vec<Block>) -> Vec<BlockId> {
+        if blocks.is_empty() {
+            return vec![];
+        }
+        fn strip_tables(list: &mut Vec<Block>) {
+            list.retain(|b| !matches!(b.kind, BlockKind::Table(_)));
+            for b in list.iter_mut() {
+                strip_tables(&mut b.children);
+            }
+        }
+        let mut blocks: Vec<Block> = blocks.iter().map(Block::fresh_ids).collect();
+
+        // Resolve target placement before mutating or recording an undo checkpoint.
+        enum Placement {
+            AfterBlock(BlockId),
+            AtCaret(Pos),
+        }
+        let placement = if self.block_sel.is_some() {
+            let sel_ids = self.block_sel_ids();
+            if let Some(&last) = sel_ids.last() {
+                let mut anchor = last;
+                if let Some(parent) = self.parent_of(anchor)
+                    && matches!(parent.kind, BlockKind::Grid)
+                {
+                    anchor = parent.id;
+                }
+                Placement::AfterBlock(anchor)
+            } else {
+                Placement::AtCaret(self.ordered().1)
+            }
+        } else if let Some(cs) = self.cell_sel {
+            let anchor = self
+                .table(cs.table)
+                .and_then(|t| {
+                    let (r, c) = t.origin(cs.head.0, cs.head.1);
+                    t.rows.get(r).and_then(|row| row.get(c)).and_then(|cell| cell.blocks.last()).map(|b| b.id)
+                })
+                .unwrap_or_else(|| self.ordered().1.block);
+            Placement::AfterBlock(anchor)
+        } else {
+            Placement::AtCaret(self.ordered().1)
+        };
+
+        let target_block = match placement {
+            Placement::AfterBlock(id) => id,
+            Placement::AtCaret(p) => p.block,
+        };
+        if self.is_in_table(target_block) {
+            let before = blocks.len();
+            strip_tables(&mut blocks);
+            if blocks.len() < before {
+                self.notice = Some("当前位置不支持插入表格");
+            }
+            if blocks.is_empty() {
+                return vec![];
+            }
+        }
+
+        let ids: Vec<BlockId> = blocks.iter().map(|b| b.id).collect();
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.block_sel = None;
+        self.cell_sel = None;
+
+        match placement {
+            Placement::AfterBlock(anchor) => {
+                self.insert_all_after(anchor, blocks);
+            }
+            Placement::AtCaret(p) => {
+                if p.block == TITLE {
+                    self.insert_all_after(TITLE, blocks);
+                } else if self.is_code(p.block) || !self.block(p.block).is_some_and(|b| b.kind.has_text()) {
+                    self.insert_all_after(p.block, blocks);
+                } else {
+                    let cur = self.block(p.block).unwrap().clone();
+                    let empty_plain = matches!(cur.kind, BlockKind::Text) && cur.text.is_empty() && cur.children.is_empty();
+                    if empty_plain {
+                        self.insert_all_after(p.block, blocks);
+                        self.remove_subtree(p.block);
+                    } else {
+                        let len = self.len_of(p.block);
+                        let off = self
+                            .text_of(p.block)
+                            .map_or(0, |t| t.text.floor_char_boundary(p.offset.min(len)));
+                        if off == 0 {
+                            for b in blocks {
+                                self.insert_before(p.block, b);
+                            }
+                        } else if off >= len {
+                            self.insert_all_after(p.block, blocks);
+                        } else {
+                            let tail = self.text_mut(p.block).unwrap().split_off(off);
+                            let last_tpl = *ids.last().unwrap();
+                            self.insert_all_after(p.block, blocks);
+                            self.insert_after(last_tpl, Block::new(cur.kind.reset_for_split(), tail));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.normalize();
+        if let Some(&last) = ids.last() {
+            self.caret_to_end_of(last);
+            let caret_block = self.sel.head.block;
+            self.unfold_to(caret_block);
+        }
+        self.fix_selection();
+        ids
+    }
+
+    /// Validates, expands `{{date}}`/`{{month}}`/`{{time}}`/`{{datetime}}` variables,
+    /// parses Markdown blocks, and inserts them non-destructively in one undo step.
+    pub fn insert_template_markdown(&mut self, md: &str, now_secs: u64) -> Result<Vec<BlockId>, crate::templates::TemplateError> {
+        let clean = crate::templates::validate_body_shape(md)?;
+        let expanded = crate::templates::expand_template_vars(&clean, now_secs);
+        let off = crate::paste::Off { file: true, alt: self.markdown, ..Default::default() };
+        let blocks = crate::paste::markdown_to_blocks(&expanded, off);
+        if blocks.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(self.insert_template_blocks(blocks))
+    }
+
     /// Put the caret at the end of the last text unit inside block `id`
     /// (or on it when atomic). Found in the tree, folds or not: blocks pasted
     /// after a folded heading get their caret all the same (`reveal_caret` opens it).

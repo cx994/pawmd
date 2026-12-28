@@ -24,6 +24,7 @@ pub const HELP: &str = "paw — read, search, edit and script a PawMD library
 
   paw new TITLE [--in FOLDER | --child-of DOC] [--md TEXT|-] [--kind doc|md|board|table] [--open]
   paw log [TEXT…] [--date YYYY-MM-DD] [--in FOLDER] [--md TEXT|-] [--open]   monthly reverse-chronological journal
+  paw templates [--in FOLDER] | paw template insert|save|delete …   reusable note templates with secret guard
   paw mkdir NAME [--in FOLDER]
   paw insert DOC [--after|--before|--into|--end-of REF | --start | --end] --md TEXT|-
   paw replace DOC#REF [--section] --md TEXT|-
@@ -199,6 +200,21 @@ monthly journals match without a unique date heading.
   paw log \"跑完 ablation 实验，F1 提升 1.8% #科研\"
   paw log --date 2026-12-26 --md \"- 补记昨日结果\"
   paw log --open"),
+    (&["templates", "template"], "paw templates [--in FOLDER]
+paw template list [--in FOLDER]
+paw template insert DOC TEMPLATE [--after|--before|--into|--end-of REF | --start | --end] [--date YYYY-MM-DD] [--dry-run]
+paw template save NAME [--md TEXT|- | --from DOC[#REF] [--section]] [--in FOLDER] [--replace] [--dry-run]
+paw template delete|rm NAME_OR_ID [--in FOLDER] [--dry-run]
+
+Lists built-in and per-library custom templates (.pawmd/templates.json), inserts a
+template non-destructively with {{date}}/{{month}}/{{time}}/{{datetime}} expansion,
+or saves/deletes custom templates. Saving scans for API keys, tokens and private
+keys and blocks credential leaks (exit code 2, writing nothing).
+
+  paw templates
+  paw template insert 周报 \"实验记录\" --date 2026-12-28
+  paw template save \"每日清单\" --md \"## {{date}}\\n- [ ] 复盘\"
+  paw template delete \"每日清单\""),
     (&["insert", "add"], "paw insert DOC [--after|--before|--into|--end-of REF | --start | --end] --md TEXT|-
 
 New blocks from Markdown; at the end by default. DOC#REF alone means

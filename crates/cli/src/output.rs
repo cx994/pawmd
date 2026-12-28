@@ -215,6 +215,20 @@ pub fn text(op: &str, v: &Value) -> String {
             let anchor = if r.is_empty() { String::new() } else { format!("#{}", r.trim_start_matches('#')) };
             o += &format!("{verb} {}{anchor} ({})\n", s(v, "path"), s(v, "date"));
         }
+        "templates" => {
+            o += "built-in:\n";
+            for b in list(v, "builtin") {
+                o += &format!("  {:<20} {} / {}  — {}\n", s(b, "id"), s(b, "name_zh"), s(b, "name_en"), s(b, "desc_zh"));
+            }
+            let custom: Vec<&Value> = list(v, "custom").collect();
+            o += &format!("custom ({}):\n", custom.len());
+            for c in custom {
+                o += &format!("  {:<20} {}\n", s(c, "id"), s(c, "name"));
+            }
+        }
+        "template_insert" => o += &format!("inserted template {} into {}: {}\n", s(v, "name"), s(v, "path"), refs(&v["inserted"])),
+        "template_save" => o += &format!("{} template {} ({})\n", if v["replaced"] == true { "updated" } else { "saved" }, s(v, "name"), s(v, "id")),
+        "template_delete" => o += &format!("deleted template {} ({})\n", s(v, "name"), s(v, "id")),
         "replace" => o += &format!("replaced {} block(s) with {}\n", s(v, "replaced"), refs(&v["inserted"])),
         "remove" => o += &format!("removed {} block(s)\n", s(v, "removed")),
         "move" => o += &format!("moved to {}\n", refs(&v["moved"])),

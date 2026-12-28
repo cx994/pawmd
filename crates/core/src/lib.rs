@@ -42,6 +42,7 @@ pub mod stickies;
 pub mod store;
 pub mod table;
 pub mod tasks;
+pub mod templates;
 pub mod time;
 pub mod versions;
 pub mod vfs;

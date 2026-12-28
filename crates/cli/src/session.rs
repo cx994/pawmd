@@ -32,6 +32,8 @@ pub struct Session {
     pub(crate) docs: Vec<Open>,
     pub(crate) tables: Vec<crate::tables::OpenTable>,
     pub(crate) pending: Vec<Pending>,
+    /// Staged per-library custom template edits (`top -> (expected_before, next)`), written on commit.
+    pub(crate) pending_templates: std::collections::HashMap<String, (Vec<fdl_core::templates::CustomTemplate>, Vec<fdl_core::templates::CustomTemplate>)>,
     /// Pictures from outside the library new blocks show: copied into their
     /// top-level folder's assets at commit, before the documents that point at them are saved.
     pub(crate) assets: Vec<(PathBuf, PathBuf)>,
@@ -92,6 +94,8 @@ pub(crate) enum Pending {
     Props { id: String, width: Option<fdl_core::store::PageWidth>, reading: Option<bool>, refs: Option<bool>, outline: Option<bool>, info: Option<fdl_core::store::InfoRow> },
     /// 转换为 Markdown (`markdown`) / 转换为 PawMD 文档.
     Convert { id: String, markdown: bool },
+    /// Per-library custom templates (`.pawmd/templates.json`) saved or deleted.
+    Templates { top: String, action: &'static str, name: String },
 }
 
 /// What a `Pending::Version` does to a document's 版本历史.
@@ -184,7 +188,7 @@ impl Session {
         if tops.folders.is_empty() {
             return Err(fail("no_library", "PawMD has no folders open on this computer")).map_err(|f| f.hint("`paw folders add PATH` adds the folder your notes are in (as 添加文件夹 in PawMD does), or pass --library DIR"));
         }
-        let mut s = Session { tops, entries: vec![], all: vec![], docs: vec![], tables: vec![], pending: vec![], assets: vec![], sandbox: false, alone: library.is_some() };
+        let mut s = Session { tops, entries: vec![], all: vec![], docs: vec![], tables: vec![], pending: vec![], pending_templates: std::collections::HashMap::new(), assets: vec![], sandbox: false, alone: library.is_some() };
         s.refresh();
         Ok(s)
     }
@@ -446,14 +450,14 @@ impl Session {
         Ok(ids)
     }
 
-    fn refs(&self, i: usize, ids: &[BlockId]) -> Value {
+    pub(crate) fn refs(&self, i: usize, ids: &[BlockId]) -> Value {
         let doc = &self.docs[i].doc;
         json!(ids.iter().filter_map(|id| blocks::pin_of(doc, *id).map(|p| json!({ "ref": p, "id": blocks::id_of(*id) }))).collect::<Vec<_>>())
     }
 
     /// Where `insert` and `move` put blocks: `{after|before|into: anchor}`,
     /// `end_of` a heading's section, or `to: "start"|"end"`.
-    fn place(&self, i: usize, a: &Value) -> R<(Option<BlockId>, DropPlace)> {
+    pub(crate) fn place(&self, i: usize, a: &Value) -> R<(Option<BlockId>, DropPlace)> {
         let doc = &self.docs[i].doc;
         if let Some(anchor) = arg(a, "end_of") {
             let id = blocks::resolve(doc, anchor)?;
@@ -521,6 +525,10 @@ impl Session {
             "create" => self.create(a),
             "mkdir" => self.mkdir(a),
             "log" => self.log(a),
+            "templates" => self.templates_list(a),
+            "template_insert" => self.template_insert(a),
+            "template_save" => self.template_save(a),
+            "template_delete" => self.template_delete(a),
             "tags" => self.tags(a),
             "tagged" => self.tagged(a),
             "stickies" => self.stickies(a),
@@ -1453,6 +1461,17 @@ impl Session {
                     let path = self.entry_by_id(&id).map(|e| e.meta.rel.clone()).unwrap_or_default();
                     report.push(json!({ "path": path, "action": "restored version", "to": version }));
                 }
+                Pending::Templates { top, action, name } => {
+                    if let Some((before, next)) = self.pending_templates.remove(&top) {
+                        let dir = self.top_dir(&top);
+                        fdl_core::templates::save_custom_templates(&dir, &before, &next).map_err(|e| match e {
+                            fdl_core::templates::TemplateError::Conflict => fail("conflict", e.message(false)),
+                            fdl_core::templates::TemplateError::CorruptStorage(_) | fdl_core::templates::TemplateError::Io(_) => fail("io", e.message(false)),
+                            other => fail("bad_args", other.message(false)),
+                        })?;
+                    }
+                    report.push(json!({ "path": self.full_path(&top, ".pawmd/templates.json"), "action": action, "to": name }));
+                }
             }
         }
         Ok(json!(report))
@@ -1497,6 +1516,15 @@ impl Session {
             Pending::Props { id, .. } => json!({ "path": rel(id), "action": "would save settings" }),
             Pending::Convert { id, markdown } => json!({ "path": rel(id), "action": if *markdown { "would convert to Markdown" } else { "would convert to a PawMD document" } }),
             Pending::CleanAssets { top, names } => json!({ "path": self.full_path(top, fdl_core::store::ASSETS), "action": format!("would move {} unused file(s) out", names.len()), "changes": names }),
+            Pending::Templates { top, action, name } => {
+                let verb = match *action {
+                    "saved template" => "would save template",
+                    "updated template" => "would update template",
+                    "deleted template" => "would delete template",
+                    other => other,
+                };
+                json!({ "path": self.full_path(top, ".pawmd/templates.json"), "action": verb, "to": name })
+            }
         })
     }
 }

@@ -73,6 +73,7 @@ actions!(
         InsertDivider,
         InsertSlideBreak,
         InsertHtmlEmbed,
+        InsertTemplate,
         InsertLinkedImage,
         InsertFileLink,
         InsertTable,

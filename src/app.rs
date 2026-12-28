@@ -115,6 +115,8 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
             items: {
                 use crate::editor::keymap as k;
                 let items = vec![
+                    MenuItem::action(tr("模板…", "Template…"), k::InsertTemplate),
+                    MenuItem::separator(),
                     MenuItem::action(tr("链接", "Link"), k::Link),
                     MenuItem::action(tr("表格", "Table"), k::InsertTable),
                     MenuItem::action(tr("分隔线", "Divider"), k::InsertDivider),
@@ -1257,8 +1259,10 @@ impl Workspace {
         let modified = meta.as_ref().map_or_else(crate::time::now, |m| m.modified);
         let width = meta.as_ref().map(|m| m.width).unwrap_or_default();
         let pinned = meta.as_ref().is_some_and(|m| !m.catalogue_closed);
+        let library_root = self.store.top_of(id).and_then(|k| self.store.top_path(&k));
         let editor = cx.new(|cx| {
             let mut e = Editor::new(doc, modified, width, window, cx);
+            e.library_root = library_root;
             e.cat_pinned = pinned;
             e.markdown = meta.as_ref().is_some_and(|m| m.markdown);
             e.core.markdown = e.markdown;

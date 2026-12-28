@@ -388,7 +388,7 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
 fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(38) {
+    match rng.below(39) {
         0 => {
             c.delete_to_start();
             "delete_to_start".into()
@@ -766,6 +766,22 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             let day = format!("2026-12-{:02}", 1 + rng.below(28));
             let _ = c.ensure_journal_day(&day);
             format!("ensure_journal_day({day:?})")
+        }
+        37 => {
+            let n = 1 + rng.below(3);
+            let mut tpl = Vec::with_capacity(n);
+            for i in 0..n {
+                let b = match rng.below(5) {
+                    0 => Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain(format!("模板标题 {i}"))),
+                    1 => Block::new(BlockKind::Todo { done: false }, RichText::plain(format!("待办 {i}"))),
+                    2 => Block::new(BlockKind::Bullet, RichText::plain(format!("列表 {i}"))),
+                    3 => Block::new(BlockKind::Code { lang: "rust".into(), caption: None, wrap: false, show_code: false, max_rows: None }, RichText::plain("let x = 1;")),
+                    _ => Block::text(&format!("正文 {i}")),
+                };
+                tpl.push(b);
+            }
+            let inserted = c.insert_template_blocks(tpl);
+            format!("insert_template_blocks({} -> {})", n, inserted.len())
         }
         _ => {
             // Tab in a table's last cell, or ⌘⏎ to leave a code block: the caret goes to the start.

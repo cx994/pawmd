@@ -36,6 +36,7 @@ class Doc {
   block(at) { return this._call("read", { as: "json", at: __anchor(at) }).blocks[0]; }
   section(at) { return this._call("read", { as: "json", at: __anchor(at), section: true }).blocks; }
   insert(md, where) { return this._call("insert", { md, ...__where(where) }).inserted; }
+  insertTemplate(name, o = {}) { return this._call("template_insert", { template: name, ...(o.where ? __where(o.where) : {}), date: o.date, lang: o.lang }).inserted; }
   append(md) { return this.insert(md, "end"); }
   prepend(md) { return this.insert(md, "start"); }
   replace(at, md, o = {}) { return this._call("replace", { at: __anchor(at), md, section: o.section }).inserted; }
@@ -104,6 +105,9 @@ globalThis.lib = {
   doc(path, o = {}) { return new Doc(__call("load", { doc: path, rev: o.rev })); },
   create(title, o = {}) { const r = __call("create", { title, folder: o.folder ?? o.in, md: o.md, markdown: o.markdown, kind: o.kind, csv: o.csv, fields: o.fields }); return r.key ? new Doc(r) : r; },
   log(text, o = {}) { if (typeof text === "object" && text) { o = text; text = o.md; } return __call("log", { md: text, date: o.date, folder: o.folder ?? o.in }); },
+  templates(o = {}) { return __call("templates", { folder: o.folder ?? o.in }); },
+  saveTemplate(name, md, o = {}) { return __call("template_save", { name, md, from: o.from, section: o.section, replace: o.replace, folder: o.folder ?? o.in }); },
+  deleteTemplate(name, o = {}) { return __call("template_delete", { template: name, folder: o.folder ?? o.in }); },
   mkdir(name, o = {}) { return __call("mkdir", { name, folder: o.folder ?? o.in }); },
   check() { return __call("check"); },
   trash() { return __call("trash_list").items; },

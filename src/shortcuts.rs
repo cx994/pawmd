@@ -455,6 +455,7 @@ fn info(name: &str) -> Option<(usize, &'static str, &'static str)> {
         "InsertDivider" => (4, "分隔线", "Divider"),
         "InsertSlideBreak" => (4, "演示分页线", "Slide break"),
         "InsertHtmlEmbed" => (4, "嵌入 HTML", "Embed HTML"),
+        "InsertTemplate" => (4, "插入模板", "Insert template"),
         "InsertLinkedImage" => (4, "引用图片", "Linked image"),
         "InsertFileLink" => (4, "文件链接", "File link"),
         "InsertTable" => (4, "插入表格", "Insert table"),

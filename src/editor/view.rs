@@ -368,6 +368,9 @@ pub struct Editor {
     pub(super) file: super::file::FileUi,
     pub(super) html_embed: super::html_embed::HtmlEmbedUi,
     pub(super) paste_modal: Option<PasteFilesModal>,
+    pub(super) templates_modal: Option<super::templates_modal::TemplatesModal>,
+    /// Top-level library directory of the active note, for per-library custom templates.
+    pub library_root: Option<std::path::PathBuf>,
     /// Numbers of auto-numbered headings, refreshed each frame.
     pub(super) heading_orders: rustc_hash::FxHashMap<BlockId, String>,
     /// (rows, cols) under the pointer in the "+" panel's table / column size picker.
@@ -628,6 +631,8 @@ impl Editor {
             file: super::file::FileUi::new(),
             html_embed: super::html_embed::HtmlEmbedUi::new(),
             paste_modal: None,
+            templates_modal: None,
+            library_root: None,
             heading_orders: Default::default(),
             size_pick: (0, 0),
             modified,
@@ -1246,6 +1251,10 @@ impl Editor {
             }
             SlashKind::HtmlEmbed => {
                 self.open_insert_html_modal(window, cx);
+                return;
+            }
+            SlashKind::Template => {
+                self.open_templates_modal(window, cx);
                 return;
             }
             SlashKind::Countdown => {
@@ -2269,6 +2278,10 @@ impl Editor {
     }
 
     fn on_escape(&mut self, _: &k::Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.templates_modal.is_some() {
+            self.templates_modal_escape(window, cx);
+            return;
+        }
         if self.paste_modal.is_some() {
             self.close_paste_modal(window, cx);
             return;
@@ -2741,6 +2754,12 @@ impl Editor {
         }
     }
 
+    fn on_insert_template(&mut self, _: &k::InsertTemplate, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) {
+            self.open_templates_modal(window, cx);
+        }
+    }
+
     fn on_insert_linked_image(&mut self, _: &k::InsertLinkedImage, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard(window, cx) {
             self.core.clear_block_sel();
@@ -2902,6 +2921,7 @@ impl Editor {
             .on_action(guard(cx, Self::on_insert_divider))
             .on_action(guard(cx, Self::on_insert_slide_break))
             .on_action(guard(cx, Self::on_insert_html_embed))
+            .on_action(guard(cx, Self::on_insert_template))
             .on_action(guard(cx, Self::on_insert_linked_image))
             .on_action(guard(cx, Self::on_insert_file_link))
             .on_action(guard(cx, Self::on_insert_table))
@@ -3794,7 +3814,7 @@ impl Editor {
     }
 
     pub fn has_modal(&self) -> bool {
-        self.html_embed.has_modal() || self.paste_modal.is_some()
+        self.html_embed.has_modal() || self.paste_modal.is_some() || self.templates_modal.is_some()
     }
 
     fn open_paste_modal(&mut self, modal: PasteFilesModal, window: &mut Window, cx: &mut Context<Self>) {
