@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::block_ref;
-use crate::editor::core::{Core, DropPlace, EditKind, Pos, Selection};
+use crate::editor::core::{Core, DropPlace, EditKind, Pos};
 use crate::model::{Block, BlockId, BlockKind, Document, Inline, InlineKind, InlineReminder, RepeatRule, RichText, TodoReminderItem};
 use crate::store::{Entry, Store};
 use crate::tags;
@@ -646,46 +646,60 @@ fn reminder_offset_matching(block: &Block, target_expire: Option<i64>) -> Option
     first
 }
 
-/// Toggle a to-do block by pinned ref (`#3.1~k7f2`).
+/// Toggle a to-do block in-place on a live `Core`, preserving undo history and `BlockId`s.
 /// When `done == true` and the block carries a repeating reminder, the reminder
 /// advances to its next occurrence and the to-do remains unchecked (`done: false`).
-pub fn set_todo_done(doc: &mut Document, pin: &str, done: bool) -> Result<TodoMutateResult> {
-    let Some(id) = block_ref::locate(doc, pin) else {
+pub fn set_todo_done_in_core(core: &mut Core, pin: &str, done: bool) -> Result<TodoMutateResult> {
+    let Some(id) = block_ref::locate(&core.doc, pin) else {
         bail!("找不到块 {pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
     let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
     if !matches!(b.kind, BlockKind::Todo { .. }) {
         bail!("块 {pin} 不是待办任务");
     }
-    let mut advanced = None;
-    let final_done = if done
+    let advanced = if done
         && let Some((off, rem)) = first_reminder_offset(&b)
         && let Some(next) = rem.advance()
     {
-        core.set_reminder(Pos::new(id, off), &next);
-        advanced = Some(next);
-        false
+        Some((off, next))
     } else {
-        done
+        None
     };
-    if matches!(core.kind_of(id), Some(BlockKind::Todo { done: cur }) if *cur != final_done) {
+    let final_done = if advanced.is_some() { false } else { done };
+    let need_toggle = matches!(core.kind_of(id), Some(BlockKind::Todo { done: cur }) if *cur != final_done);
+    if advanced.is_some() || need_toggle {
         core.checkpoint(EditKind::Other);
-        if let Some(blk) = core.block_mut(id) {
+        core.break_coalescing();
+        if let Some((off, next)) = advanced {
+            let obj = crate::docxml::to_inline(InlineKind::Reminder(next));
+            if let Some(t) = core.text_mut(id) {
+                t.update_marks(off..off + crate::editor::core::EQUATION.len(), |m| m.inline = Some(obj.clone()));
+            }
+        }
+        if need_toggle && let Some(blk) = core.block_mut(id) {
             blk.kind = BlockKind::Todo { done: final_done };
         }
+        core.fix_selection();
     }
-    *doc = core.doc;
-    let new_ref = block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string());
-    Ok(TodoMutateResult { new_ref, done: final_done, advanced_reminder: advanced })
+    let new_ref = block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string());
+    Ok(TodoMutateResult { new_ref, done: final_done, advanced_reminder: advanced.map(|(_, r)| r) })
 }
 
-/// Set, replace, or remove (`None`) the inline reminder on the block located by `pin`.
-pub fn set_block_reminder(doc: &mut Document, pin: &str, reminder: Option<InlineReminder>) -> Result<String> {
-    let Some(id) = block_ref::locate(doc, pin) else {
+/// Toggle a to-do block by pinned ref (`#3.1~k7f2`).
+/// When `done == true` and the block carries a repeating reminder, the reminder
+/// advances to its next occurrence and the to-do remains unchecked (`done: false`).
+pub fn set_todo_done(doc: &mut Document, pin: &str, done: bool) -> Result<TodoMutateResult> {
+    let mut core = Core::new(doc.clone());
+    let res = set_todo_done_in_core(&mut core, pin, done)?;
+    *doc = core.doc;
+    Ok(res)
+}
+
+/// Set, replace, or remove (`None`) the inline reminder on `pin` in-place on a live `Core`.
+pub fn set_block_reminder_in_core(core: &mut Core, pin: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let Some(id) = block_ref::locate(&core.doc, pin) else {
         bail!("找不到块 {pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
     let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
     if matches!(b.kind, BlockKind::Code { .. }) {
         bail!("代码块不支持日期提醒");
@@ -696,33 +710,44 @@ pub fn set_block_reminder(doc: &mut Document, pin: &str, reminder: Option<Inline
         }
         (Some((off, _)), None) => {
             core.checkpoint(EditKind::Other);
+            core.break_coalescing();
             if let Some(t) = core.text_mut(id) {
                 let end = (off + '\u{fffc}'.len_utf8()).min(t.len());
                 t.replace(off..end, &RichText::default());
             }
+            core.fix_selection();
         }
         (None, Some(r)) => {
-            let end = b.text.len();
-            if !b.text.text.is_empty() && !b.text.text.ends_with(' ') {
-                core.sel = Selection::caret(Pos::new(id, end));
-                core.insert_text(" ");
+            core.checkpoint(EditKind::Other);
+            core.break_coalescing();
+            if let Some(t) = core.text_mut(id) {
+                if !t.text.is_empty() && !t.text.ends_with(' ') {
+                    t.push(" ", crate::model::Marks::default());
+                }
+                let mut marks = t.marks_at(t.len());
+                marks.inline = Some(crate::docxml::to_inline(InlineKind::Reminder(r)));
+                t.push(crate::editor::core::EQUATION, marks);
             }
-            let pos = core.block(id).map_or(end, |blk| blk.text.len());
-            core.sel = Selection::caret(Pos::new(id, pos));
-            core.insert_reminder(&r);
+            core.fix_selection();
         }
         (None, None) => {}
     }
-    *doc = core.doc;
-    Ok(block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string()))
+    Ok(block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string()))
 }
 
-/// Snooze the inline reminder on the block located by `pin` to `new_notify_ms` (unix ms).
-pub fn snooze_block_reminder(doc: &mut Document, pin: &str, new_notify_ms: i64) -> Result<(String, InlineReminder)> {
-    let Some(id) = block_ref::locate(doc, pin) else {
+/// Set, replace, or remove (`None`) the inline reminder on the block located by `pin`.
+pub fn set_block_reminder(doc: &mut Document, pin: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let mut core = Core::new(doc.clone());
+    let new_ref = set_block_reminder_in_core(&mut core, pin, reminder)?;
+    *doc = core.doc;
+    Ok(new_ref)
+}
+
+/// Snooze the inline reminder on `pin` in-place on a live `Core` to `new_notify_ms` (unix ms).
+pub fn snooze_block_reminder_in_core(core: &mut Core, pin: &str, new_notify_ms: i64) -> Result<(String, InlineReminder)> {
+    let Some(id) = block_ref::locate(&core.doc, pin) else {
         bail!("找不到块 {pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
     let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
     let Some((off, mut rem)) = first_reminder_offset(&b) else {
         bail!("块 {pin} 没有日期提醒");
@@ -730,9 +755,16 @@ pub fn snooze_block_reminder(doc: &mut Document, pin: &str, new_notify_ms: i64) 
     rem.notify = new_notify_ms;
     rem.should_notify = true;
     core.set_reminder(Pos::new(id, off), &rem);
-    *doc = core.doc;
-    let new_ref = block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string());
+    let new_ref = block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string());
     Ok((new_ref, rem))
+}
+
+/// Snooze the inline reminder on the block located by `pin` to `new_notify_ms` (unix ms).
+pub fn snooze_block_reminder(doc: &mut Document, pin: &str, new_notify_ms: i64) -> Result<(String, InlineReminder)> {
+    let mut core = Core::new(doc.clone());
+    let res = snooze_block_reminder_in_core(&mut core, pin, new_notify_ms)?;
+    *doc = core.doc;
+    Ok(res)
 }
 
 fn build_todo_block(text: &str, reminder: Option<InlineReminder>) -> Block {
@@ -750,33 +782,40 @@ fn build_todo_block(text: &str, reminder: Option<InlineReminder>) -> Block {
     Block::new(BlockKind::Todo { done: false }, rt)
 }
 
-/// Append a new unchecked to-do block with `text` (inline Markdown parsed) and optional `reminder`.
-/// Returns the new block's pinned ref.
-pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineReminder>) -> String {
-    let mut core = Core::new(doc.clone());
+/// Append a new unchecked to-do block in-place on a live `Core`.
+pub fn append_todo_in_core(core: &mut Core, text: &str, reminder: Option<InlineReminder>) -> String {
     let block = build_todo_block(text, reminder);
     let new_id = block.id;
     core.checkpoint(EditKind::Other);
+    core.break_coalescing();
     // Replace a single trailing empty paragraph if the whole document is blank.
     if matches!(core.doc.blocks.as_slice(), [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) {
         core.doc.blocks[0] = block;
     } else {
         core.doc.blocks.push(block);
     }
-    *doc = core.doc;
-    block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len()))
+    core.fix_selection();
+    block_ref::pin_of(&core.doc, new_id).unwrap_or_else(|| format!("#{}", core.doc.blocks.len()))
 }
 
-/// Append a new unchecked child to-do block under `parent_pin` through `editor::Core`.
-pub fn append_subtask(doc: &mut Document, parent_pin: &str, text: &str, reminder: Option<InlineReminder>) -> Result<String> {
+/// Append a new unchecked to-do block with `text` (inline Markdown parsed) and optional `reminder`.
+/// Returns the new block's pinned ref.
+pub fn append_todo(doc: &mut Document, text: &str, reminder: Option<InlineReminder>) -> String {
+    let mut core = Core::new(doc.clone());
+    let new_ref = append_todo_in_core(&mut core, text, reminder);
+    *doc = core.doc;
+    new_ref
+}
+
+/// Append a new unchecked child to-do block under `parent_pin` in-place on a live `Core`.
+pub fn append_subtask_in_core(core: &mut Core, parent_pin: &str, text: &str, reminder: Option<InlineReminder>) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         bail!("请输入子任务内容");
     }
-    let Some(parent_id) = block_ref::locate(doc, parent_pin) else {
+    let Some(parent_id) = block_ref::locate(&core.doc, parent_pin) else {
         bail!("找不到父任务 {parent_pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
     let Some(parent) = core.block(parent_id).cloned() else {
         bail!("找不到父任务 {parent_pin}");
     };
@@ -790,17 +829,24 @@ pub fn append_subtask(doc: &mut Document, parent_pin: &str, text: &str, reminder
     } else {
         core.insert_blocks_at(vec![child], parent_id, DropPlace::FirstChild);
     }
-    *doc = core.doc;
-    Ok(block_ref::pin_of(doc, new_id).unwrap_or_else(|| parent_pin.to_string()))
+    core.break_coalescing();
+    core.fix_selection();
+    Ok(block_ref::pin_of(&core.doc, new_id).unwrap_or_else(|| parent_pin.to_string()))
 }
 
-/// Add and/or remove inline `#tag` tokens on a to-do block while preserving
-/// rich formatting, inline links, formulas, reminders and nested children.
-pub fn set_todo_tags(doc: &mut Document, pin: &str, add: &[String], remove: &[String]) -> Result<String> {
-    let Some(id) = block_ref::locate(doc, pin) else {
+/// Append a new unchecked child to-do block under `parent_pin` through `editor::Core`.
+pub fn append_subtask(doc: &mut Document, parent_pin: &str, text: &str, reminder: Option<InlineReminder>) -> Result<String> {
+    let mut core = Core::new(doc.clone());
+    let new_ref = append_subtask_in_core(&mut core, parent_pin, text, reminder)?;
+    *doc = core.doc;
+    Ok(new_ref)
+}
+
+/// Add and/or remove inline `#tag` tokens on a to-do block in-place on a live `Core`.
+pub fn set_todo_tags_in_core(core: &mut Core, pin: &str, add: &[String], remove: &[String]) -> Result<String> {
+    let Some(id) = block_ref::locate(&core.doc, pin) else {
         bail!("找不到块 {pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
     let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
     if !matches!(b.kind, BlockKind::Todo { .. }) {
         bail!("块 {pin} 不是待办任务");
@@ -808,47 +854,65 @@ pub fn set_todo_tags(doc: &mut Document, pin: &str, add: &[String], remove: &[St
     let rm_keys: HashSet<String> = remove.iter().map(|s| tags::key(s.trim())).filter(|k| !k.is_empty()).collect();
     let add_keys: Vec<String> = add.iter().map(|s| tags::key(s.trim())).filter(|k| !k.is_empty() && !rm_keys.contains(k)).collect();
 
-    core.checkpoint(EditKind::Other);
-    if let Some(t) = core.text_mut(id) {
-        if !rm_keys.is_empty() {
-            let mut ranges: Vec<std::ops::Range<usize>> = tags::scan(t)
-                .into_iter()
-                .filter(|r| {
-                    let shown = t.text[r.clone()].trim_start_matches(tags::HASHES).trim_matches(['/', '-']);
-                    rm_keys.contains(&tags::key(shown))
-                })
-                .collect();
-            ranges.sort_by_key(|a| std::cmp::Reverse(a.start));
-            for r in ranges {
-                let start = if r.start > 0 && t.text.as_bytes()[r.start - 1] == b' ' { r.start - 1 } else { r.start };
-                let end = if start == r.start && r.end < t.text.len() && t.text.as_bytes()[r.end] == b' ' { r.end + 1 } else { r.end };
-                t.replace(start..end, &RichText::default());
-            }
-        }
-        let existing: HashSet<String> = tags::scan(t)
+    let mut rm_ranges: Vec<std::ops::Range<usize>> = if rm_keys.is_empty() {
+        Vec::new()
+    } else {
+        tags::scan(&b.text)
             .into_iter()
-            .map(|r| tags::key(t.text[r].trim_start_matches(tags::HASHES).trim_matches(['/', '-'])))
-            .collect();
-        let to_insert: Vec<&String> = add_keys.iter().filter(|k| !existing.contains(*k)).collect();
-        if !to_insert.is_empty() {
-            // Insert before trailing inline reminder(s) if any, so reminders stay at the end.
-            let insert_at = first_reminder_offset_rt(t).unwrap_or(t.len());
-            let mut snippet = String::new();
-            let need_lead = insert_at > 0 && !t.text[..insert_at].ends_with(' ');
-            if need_lead { snippet.push(' '); }
-            for (i, k) in to_insert.iter().enumerate() {
-                if i > 0 { snippet.push(' '); }
-                snippet.push('#');
-                snippet.push_str(k);
+            .filter(|r| {
+                let shown = b.text.text[r.clone()].trim_start_matches(tags::HASHES).trim_matches(['/', '-']);
+                rm_keys.contains(&tags::key(shown))
+            })
+            .collect()
+    };
+    let remaining_keys: HashSet<String> = tags::scan(&b.text)
+        .into_iter()
+        .map(|r| tags::key(b.text.text[r].trim_start_matches(tags::HASHES).trim_matches(['/', '-'])))
+        .filter(|k| !rm_keys.contains(k))
+        .collect();
+    let to_insert: Vec<&String> = add_keys.iter().filter(|k| !remaining_keys.contains(*k)).collect();
+
+    if !rm_ranges.is_empty() || !to_insert.is_empty() {
+        core.checkpoint(EditKind::Other);
+        core.break_coalescing();
+        if let Some(t) = core.text_mut(id) {
+            if !rm_ranges.is_empty() {
+                rm_ranges.sort_by_key(|a| std::cmp::Reverse(a.start));
+                for r in rm_ranges {
+                    let start = if r.start > 0 && t.text.as_bytes()[r.start - 1] == b' ' { r.start - 1 } else { r.start };
+                    let end = if start == r.start && r.end < t.text.len() && t.text.as_bytes()[r.end] == b' ' { r.end + 1 } else { r.end };
+                    t.replace(start..end, &RichText::default());
+                }
             }
-            if insert_at < t.len() && !t.text[insert_at..].starts_with(' ') {
-                snippet.push(' ');
+            if !to_insert.is_empty() {
+                // Insert before trailing inline reminder(s) if any, so reminders stay at the end.
+                let insert_at = first_reminder_offset_rt(t).unwrap_or(t.len());
+                let mut snippet = String::new();
+                let need_lead = insert_at > 0 && !t.text[..insert_at].ends_with(' ');
+                if need_lead { snippet.push(' '); }
+                for (i, k) in to_insert.iter().enumerate() {
+                    if i > 0 { snippet.push(' '); }
+                    snippet.push('#');
+                    snippet.push_str(k);
+                }
+                if insert_at < t.len() && !t.text[insert_at..].starts_with(' ') {
+                    snippet.push(' ');
+                }
+                t.replace(insert_at..insert_at, &RichText::plain(snippet));
             }
-            t.replace(insert_at..insert_at, &RichText::plain(snippet));
         }
+        core.fix_selection();
     }
+    Ok(block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string()))
+}
+
+/// Add and/or remove inline `#tag` tokens on a to-do block while preserving
+/// rich formatting, inline links, formulas, reminders and nested children.
+pub fn set_todo_tags(doc: &mut Document, pin: &str, add: &[String], remove: &[String]) -> Result<String> {
+    let mut core = Core::new(doc.clone());
+    let new_ref = set_todo_tags_in_core(&mut core, pin, add, remove)?;
     *doc = core.doc;
-    Ok(block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string()))
+    Ok(new_ref)
 }
 
 fn first_reminder_offset_rt(rt: &RichText) -> Option<usize> {
@@ -872,23 +936,32 @@ pub fn store_set_reminder(store: &mut Store, doc_id: &str, block_ref: &str, remi
 }
 
 /// Remove a specific inline reminder (matched by `target_expire`, or the first one if `None`)
-/// from the block located by `pin`.
-pub fn clear_block_reminder(doc: &mut Document, pin: &str, target_expire: Option<i64>) -> Result<String> {
-    let Some(id) = block_ref::locate(doc, pin) else {
+/// in-place on a live `Core`.
+pub fn clear_block_reminder_in_core(core: &mut Core, pin: &str, target_expire: Option<i64>) -> Result<String> {
+    let Some(id) = block_ref::locate(&core.doc, pin) else {
         bail!("找不到块 {pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
     let Some(b) = core.block(id).cloned() else { bail!("找不到块 {pin}") };
     if let Some((off, _)) = reminder_offset_matching(&b, target_expire) {
         core.checkpoint(EditKind::Other);
+        core.break_coalescing();
         if let Some(t) = core.text_mut(id) {
             let end = (off + '\u{fffc}'.len_utf8()).min(t.len());
             let start = if end == t.len() && off > 0 && t.text.as_bytes()[off - 1] == b' ' { off - 1 } else { off };
             t.replace(start..end, &RichText::default());
         }
+        core.fix_selection();
     }
+    Ok(block_ref::pin_of(&core.doc, id).unwrap_or_else(|| pin.to_string()))
+}
+
+/// Remove a specific inline reminder (matched by `target_expire`, or the first one if `None`)
+/// from the block located by `pin`.
+pub fn clear_block_reminder(doc: &mut Document, pin: &str, target_expire: Option<i64>) -> Result<String> {
+    let mut core = Core::new(doc.clone());
+    let new_ref = clear_block_reminder_in_core(&mut core, pin, target_expire)?;
     *doc = core.doc;
-    Ok(block_ref::pin_of(doc, id).unwrap_or_else(|| pin.to_string()))
+    Ok(new_ref)
 }
 
 /// Load `doc_id` from `store`, remove one reminder on `block_ref`, and save atomically.
@@ -907,46 +980,39 @@ pub fn store_snooze_reminder(store: &mut Store, doc_id: &str, block_ref: &str, n
     Ok(res)
 }
 
+/// Remove a block by pinned ref (`#3~k7f2`) in-place on a live `Core`, returning the removed block.
+pub fn delete_block_in_core(core: &mut Core, pin: &str) -> Result<Block> {
+    Ok(delete_block_with_origin_in_core(core, pin)?.block)
+}
+
 /// Remove a block by pinned ref (`#3~k7f2`), returning the removed block for optional undo.
 pub fn delete_block(doc: &mut Document, pin: &str) -> Result<Block> {
-    fn take(blocks: &mut Vec<Block>, id: BlockId) -> Option<Block> {
-        if let Some(pos) = blocks.iter().position(|b| b.id == id) {
-            return Some(blocks.remove(pos));
-        }
-        for b in blocks.iter_mut() {
-            if let Some(found) = take(&mut b.children, id) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    let Some(id) = block_ref::locate(doc, pin) else {
-        bail!("找不到块 {pin}：文档可能已被修改");
-    };
     let mut core = Core::new(doc.clone());
-    core.checkpoint(EditKind::Other);
-    let Some(removed) = take(&mut core.doc.blocks, id) else {
-        bail!("找不到块 {pin}");
-    };
-    if core.doc.blocks.is_empty() {
-        core.doc.blocks.push(Block::text(""));
-    }
+    let removed = delete_block_in_core(&mut core, pin)?;
     *doc = core.doc;
     Ok(removed)
 }
 
-/// Append a previously removed `Block` back into `doc` (used for in-card Undo).
-pub fn restore_block(doc: &mut Document, block: Block) -> String {
+/// Append a previously removed `Block` back into a live `Core`.
+pub fn restore_block_in_core(core: &mut Core, block: Block) -> String {
     let new_id = block.id;
-    let mut core = Core::new(doc.clone());
     core.checkpoint(EditKind::Other);
+    core.break_coalescing();
     if matches!(core.doc.blocks.as_slice(), [only] if only.kind == BlockKind::Text && only.text.is_empty() && only.children.is_empty()) {
         core.doc.blocks[0] = block;
     } else {
         core.doc.blocks.push(block);
     }
+    core.fix_selection();
+    block_ref::pin_of(&core.doc, new_id).unwrap_or_else(|| format!("#{}", core.doc.blocks.len()))
+}
+
+/// Append a previously removed `Block` back into `doc` (used for in-card Undo).
+pub fn restore_block(doc: &mut Document, block: Block) -> String {
+    let mut core = Core::new(doc.clone());
+    let new_ref = restore_block_in_core(&mut core, block);
     *doc = core.doc;
-    block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len()))
+    new_ref
 }
 
 /// Load `doc_id` from `store`, append a to-do block, and save atomically.
@@ -973,9 +1039,9 @@ pub fn store_restore_block(store: &mut Store, doc_id: &str, block: Block) -> Res
     Ok(new_ref)
 }
 
-/// Remove a block by pinned ref (`#3.1~k7f2`), recording its parent ref and sibling
-/// index so Undo can restore nested subtasks back to their original parent and slot.
-pub fn delete_block_with_origin(doc: &mut Document, pin: &str) -> Result<DeletedBlock> {
+/// Remove a block by pinned ref (`#3.1~k7f2`) in-place on a live `Core`, recording its
+/// parent ref and sibling index so Undo can restore nested subtasks to their original slot.
+pub fn delete_block_with_origin_in_core(core: &mut Core, pin: &str) -> Result<DeletedBlock> {
     fn take(blocks: &mut Vec<Block>, id: BlockId, parent: Option<BlockId>) -> Option<(Block, Option<BlockId>, usize)> {
         if let Some(pos) = blocks.iter().position(|b| b.id == id) {
             return Some((blocks.remove(pos), parent, pos));
@@ -988,26 +1054,43 @@ pub fn delete_block_with_origin(doc: &mut Document, pin: &str) -> Result<Deleted
         }
         None
     }
-    let Some(id) = block_ref::locate(doc, pin) else {
+    let Some(id) = block_ref::locate(&core.doc, pin) else {
         bail!("找不到块 {pin}：文档可能已被修改");
     };
-    let mut core = Core::new(doc.clone());
+    if core.block(id).is_none() {
+        bail!("找不到块 {pin}");
+    }
     core.checkpoint(EditKind::Other);
+    core.break_coalescing();
     let Some((removed, parent_id, index)) = take(&mut core.doc.blocks, id, None) else {
         bail!("找不到块 {pin}");
     };
     if core.doc.blocks.is_empty() {
         core.doc.blocks.push(Block::text(""));
     }
+    if let Some(bs) = core.block_sel && (core.block(bs.anchor).is_none() || core.block(bs.head).is_none()) {
+        core.block_sel = None;
+    }
+    if let Some(cs) = core.cell_sel && core.block(cs.table).is_none() {
+        core.cell_sel = None;
+    }
+    core.fix_selection();
     let parent_pin = parent_id.and_then(|pid| block_ref::pin_of(&core.doc, pid));
-    *doc = core.doc;
     Ok(DeletedBlock { block: removed, parent_pin, index })
 }
 
-/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot.
-pub fn restore_deleted_block(doc: &mut Document, deleted: DeletedBlock) -> Result<String> {
-    let new_id = deleted.block.id;
+/// Remove a block by pinned ref (`#3.1~k7f2`), recording its parent ref and sibling
+/// index so Undo can restore nested subtasks back to their original parent and slot.
+pub fn delete_block_with_origin(doc: &mut Document, pin: &str) -> Result<DeletedBlock> {
     let mut core = Core::new(doc.clone());
+    let removed = delete_block_with_origin_in_core(&mut core, pin)?;
+    *doc = core.doc;
+    Ok(removed)
+}
+
+/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot in a live `Core`.
+pub fn restore_deleted_block_in_core(core: &mut Core, deleted: DeletedBlock) -> Result<String> {
+    let new_id = deleted.block.id;
     if let Some(parent_pin) = deleted.parent_pin.as_deref() {
         let Some(parent_id) = block_ref::locate(&core.doc, parent_pin) else {
             bail!("原父任务 {parent_pin} 已不存在，无法原位恢复");
@@ -1030,8 +1113,17 @@ pub fn restore_deleted_block(doc: &mut Document, deleted: DeletedBlock) -> Resul
             core.doc.blocks.insert(at, deleted.block);
         }
     }
+    core.break_coalescing();
+    core.fix_selection();
+    Ok(block_ref::pin_of(&core.doc, new_id).unwrap_or_else(|| format!("#{}", core.doc.blocks.len())))
+}
+
+/// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot.
+pub fn restore_deleted_block(doc: &mut Document, deleted: DeletedBlock) -> Result<String> {
+    let mut core = Core::new(doc.clone());
+    let new_ref = restore_deleted_block_in_core(&mut core, deleted)?;
     *doc = core.doc;
-    Ok(block_ref::pin_of(doc, new_id).unwrap_or_else(|| format!("#{}", doc.blocks.len())))
+    Ok(new_ref)
 }
 
 /// Load `doc_id` from `store`, append a child to-do under `parent_pin`, and save atomically.
@@ -1401,5 +1493,63 @@ mod tests {
         assert_eq!(updated[0].context.own_tags, vec!["紧急"]);
         assert!(updated[0].reminder.is_some());
         assert_eq!(updated[1].context.effective_tags, vec!["紧急"]);
+    }
+
+    #[test]
+    fn in_core_mutations_preserve_prior_undo_stack_and_block_ids() {
+        let doc = crate::markdown::parse_file("正文段落\n\n- [ ] 待办一\n- [ ] 待办二\n", "计划", None);
+        let mut core = Core::new(doc);
+        let para_id = core.doc.blocks[0].id;
+        let todo1_id = core.doc.blocks[1].id;
+        let todo2_id = core.doc.blocks[2].id;
+
+        // Simulate user typing in the paragraph (pushes one typing undo step).
+        core.sel = crate::editor::core::Selection::caret(Pos::new(para_id, core.len_of(para_id)));
+        core.insert_text("补充内容");
+        core.break_coalescing();
+        assert_eq!(core.block(para_id).unwrap().text.text, "正文段落补充内容");
+
+        // 1) Toggle todo 1 done in-place.
+        let pin1 = block_ref::pin_of(&core.doc, todo1_id).unwrap();
+        let res = set_todo_done_in_core(&mut core, &pin1, true).unwrap();
+        assert!(res.done);
+        assert_eq!(core.doc.blocks[0].id, para_id);
+        assert_eq!(core.doc.blocks[1].id, todo1_id);
+        assert_eq!(core.doc.blocks[2].id, todo2_id);
+        assert_eq!(core.sel.head.block, para_id);
+
+        // 2) Append a subtask under todo 1 in-place.
+        let sub_ref = append_subtask_in_core(&mut core, &res.new_ref, "子任务 A", None).unwrap();
+        assert!(sub_ref.starts_with("#2.1~"), "{sub_ref}");
+        assert_eq!(core.doc.blocks[1].id, todo1_id);
+        assert_eq!(core.doc.blocks[1].children.len(), 1);
+
+        // 3) Delete todo 2 with origin in-place.
+        let pin2 = block_ref::pin_of(&core.doc, todo2_id).unwrap();
+        let removed = delete_block_with_origin_in_core(&mut core, &pin2).unwrap();
+        assert_eq!(removed.block.id, todo2_id);
+        assert_eq!(core.doc.blocks.len(), 2);
+
+        // Ctrl+Z #1: reverts deleting todo 2, restoring original BlockId.
+        assert!(core.undo());
+        assert_eq!(core.doc.blocks.len(), 3);
+        assert_eq!(core.doc.blocks[2].id, todo2_id);
+        assert_eq!(core.doc.blocks[1].children.len(), 1);
+
+        // Ctrl+Z #2: reverts appending subtask.
+        assert!(core.undo());
+        assert!(core.doc.blocks[1].children.is_empty());
+        assert_eq!(core.doc.blocks[1].kind, BlockKind::Todo { done: true });
+
+        // Ctrl+Z #3: reverts toggling todo 1 done.
+        assert!(core.undo());
+        assert_eq!(core.doc.blocks[1].kind, BlockKind::Todo { done: false });
+        assert_eq!(core.doc.blocks[1].id, todo1_id);
+        assert_eq!(core.block(para_id).unwrap().text.text, "正文段落补充内容");
+
+        // Ctrl+Z #4: reverts the user's prior typing step!
+        assert!(core.undo());
+        assert_eq!(core.block(para_id).unwrap().text.text, "正文段落");
+        assert_eq!(core.doc.blocks[0].id, para_id);
     }
 }

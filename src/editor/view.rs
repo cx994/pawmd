@@ -759,6 +759,26 @@ impl Editor {
         self.changed_with_scroll(ScrollIntent::PreserveViewport, window, cx);
     }
 
+    /// Refresh caches and view after an external in-place `Core` edit (such as a to-do
+    /// toggle from `View::Todos`, a capsule, or an alert) without wiping undo history,
+    /// replacing `BlockId`s, or jumping the viewport away from where the user was reading.
+    pub fn refresh_after_external_core_edit(&mut self, cx: &mut Context<Self>) {
+        self.core.dirty = false;
+        self.caret_row_end = None;
+        self.cat_generation = None;
+        self.cat_width.0 = None;
+        if self.read_only {
+            self.ro_doc = Some(self.core.doc.clone());
+        }
+        self.hide_link_card(cx);
+        self.refresh_find(false, cx);
+        self.autoscroll = false;
+        if matches!(self.reveal, Some((super::render::Reveal::Caret, _))) {
+            self.reveal = None;
+        }
+        cx.notify();
+    }
+
     fn changed_with_scroll(&mut self, intent: ScrollIntent, window: &mut Window, cx: &mut Context<Self>) {
         let reveal = intent == ScrollIntent::RevealCaret;
         // `$x$` typed delimiters first turns into an equation once the caret leaves it.
@@ -3422,6 +3442,18 @@ impl Editor {
     }
 
     pub fn scroll_to_block(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        if id != TITLE {
+            let was_dirty = self.core.dirty;
+            self.core.unfold_to(id);
+            if self.core.dirty {
+                if !was_dirty {
+                    self.core.dirty = false;
+                }
+                self.keep_read_only_fold();
+                cx.emit(EditorEvent::Changed);
+            }
+        }
+        self.restore_top = None;
         self.reveal = Some((super::render::Reveal::Block(id), 0));
         if let Some(u) = self.core.units().iter().find(|u| u.id == id) {
             self.core.sel = Selection::caret(Pos::new(u.id, 0));

@@ -323,6 +323,59 @@ impl SharedStore {
     pub fn update_listed(&self, id: &str, f: impl FnOnce(&mut Entry)) {
         if let Some(e) = self.0.borrow_mut().entries.iter_mut().flat_map(|r| r.1.iter_mut()).find(|e| e.id == id) { f(e); }
     }
+    /// Clone the currently cached `Entry` for `id` without touching disk.
+    pub fn listed_entry(&self, id: &str) -> Option<Entry> {
+        self.0.borrow().entries.iter().flat_map(|r| r.1.iter()).find(|e| e.id == id).cloned()
+    }
+    /// Mirror updated content fields from `fresh` onto any twin entries of `id` in nested top-level folders.
+    pub fn sync_listed_twins(&self, id: &str, fresh: &Entry) {
+        let twins = self.twin_ids(id);
+        if twins.is_empty() { return; }
+        let mut sh = self.0.borrow_mut();
+        for e in sh.entries.iter_mut().flat_map(|r| r.1.iter_mut()) {
+            if twins.iter().any(|t| t == &e.id) {
+                e.title = fresh.title.clone();
+                e.icon = fresh.icon.clone();
+                e.body = fresh.body.clone();
+                e.reminders = fresh.reminders.clone();
+                e.tasks = fresh.tasks.clone();
+                e.links = fresh.links.clone();
+                e.tags = fresh.tags.clone();
+                e.meta.modified = fresh.meta.modified;
+                e.meta.folds = fresh.meta.folds.clone();
+                e.meta.table_widths = fresh.meta.table_widths.clone();
+            }
+        }
+    }
+    /// Refresh one already-listed document's cached `Entry` (and any nested-folder twins)
+    /// via a single-file read without scanning any directory tree. Returns `None` if `id`
+    /// is not yet in the cached list (e.g. a newly created inbox document).
+    pub fn refresh_listed_entry(&self, id: &str) -> Option<Entry> {
+        let listed = self.0.borrow().entries.iter().any(|(_, v)| v.iter().any(|e| e.id == id));
+        if !listed { return None; }
+        let fresh = self.on(id, |s| s.refresh_entry(id)).flatten()?;
+        let twins = self.twin_ids(id);
+        self.saved(id);
+        let mut sh = self.0.borrow_mut();
+        for e in sh.entries.iter_mut().flat_map(|r| r.1.iter_mut()) {
+            if e.id == id || twins.iter().any(|t| t == &e.id) {
+                e.title = fresh.title.clone();
+                e.icon = fresh.icon.clone();
+                e.body = fresh.body.clone();
+                e.reminders = fresh.reminders.clone();
+                e.tasks = fresh.tasks.clone();
+                e.links = fresh.links.clone();
+                e.tags = fresh.tags.clone();
+                if e.id == id {
+                    e.meta.rel = fresh.meta.rel.clone();
+                }
+                e.meta.modified = fresh.meta.modified;
+                e.meta.folds = fresh.meta.folds.clone();
+                e.meta.table_widths = fresh.meta.table_widths.clone();
+            }
+        }
+        Some(fresh)
+    }
     /// The first listing goes off the main thread: until `end_loading`,
     /// `list` reads no document (one opened from the Finder still works).
     pub fn begin_loading(&self) { let mut sh = self.0.borrow_mut(); sh.loading = true; sh.listed_meanwhile = false; }
@@ -820,5 +873,28 @@ mod tests {
         let again = s.list();
         assert_eq!(again.iter().find(|e| e.top == ka && e.meta.rel == "notes.md").unwrap().id, open);
         assert_eq!(again.iter().find(|e| e.top == kb && e.meta.rel == "notes.md").unwrap().id, other);
+    }
+
+    #[test]
+    fn refresh_listed_entry_updates_single_doc_and_twins_without_full_list() {
+        let (mut s, o) = nested("todo.md", "- [ ] 原始任务\n");
+        let (outer, inner) = ids(&mut s, "todo.md");
+        // Mutate the file through the store (simulating closed-doc todo toggle).
+        let pin = s.listed_entry(&inner).unwrap().tasks[0].block_ref.clone();
+        s.with(Some(&inner), |st| fdl_core::tasks::store_set_todo_done(st, &inner, &pin, true)).unwrap();
+
+        let fresh = s.refresh_listed_entry(&inner).expect("existing doc refreshes incrementally");
+        assert!(fresh.tasks[0].done);
+        assert!(s.listed_entry(&inner).unwrap().tasks[0].done);
+        // Twin in outer folder gets updated tasks while keeping its own relative path.
+        let outer_entry = s.listed_entry(&outer).unwrap();
+        assert!(outer_entry.tasks[0].done);
+        assert_eq!(outer_entry.meta.rel, "inner/todo.md");
+
+        // Brand-new unlisted document returns None so callers fall back to full list().
+        let new_doc = Document { title: RichText::plain("收件箱"), ..Default::default() };
+        let new_id = s.create_markdown(&new_doc, "").unwrap();
+        assert!(s.refresh_listed_entry(&new_id).is_none());
+        let _ = fdl_core::vfs::remove_dir_all(o);
     }
 }

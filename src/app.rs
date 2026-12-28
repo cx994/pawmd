@@ -2024,6 +2024,96 @@ impl Workspace {
         !self.unsaved
     }
 
+    /// Whether this window holds `doc_id` open in a non-preview, editable document `Editor`.
+    pub(crate) fn can_mutate_live_editor(&self, doc_id: &str, cx: &App) -> bool {
+        if self.preview.is_some() { return false; }
+        let Some(cur) = self.current.as_deref() else { return false };
+        if !self.store.same_file(cur, doc_id) { return false; }
+        self.editor.as_ref().is_some_and(|ed| {
+            let e = ed.read(cx);
+            !e.board_file && !e.table_file
+        })
+    }
+
+    /// Apply a `Core`-level to-do mutation directly on this window's live `Editor` so
+    /// undo history and `BlockId`s stay intact, then flush atomically to disk.
+    pub(crate) fn mutate_live_editor<T>(
+        &mut self,
+        doc_id: &str,
+        f: impl FnOnce(&mut crate::editor::core::Core) -> anyhow::Result<T>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<(T, String)> {
+        anyhow::ensure!(self.can_mutate_live_editor(doc_id, cx), "文档未在可编辑窗口中打开");
+        if self.unsaved && !self.flush(cx) {
+            anyhow::bail!("{}", crate::settings::tr(
+                "主窗口的修改未能保存；请先处理保存错误。",
+                "Save the pending changes in the main window before editing this note.",
+            ));
+        }
+        let cur_id = self.current.clone().ok_or_else(|| anyhow::anyhow!("编辑器未就绪"))?;
+        let ed = self.editor.clone().ok_or_else(|| anyhow::anyhow!("编辑器未就绪"))?;
+        let (out, mutated) = ed.update(cx, |e, cx| -> anyhow::Result<(T, bool)> {
+            let gen_before = e.core.generation;
+            let out = f(&mut e.core)?;
+            let mutated = e.core.generation != gen_before;
+            if mutated {
+                e.refresh_after_external_core_edit(cx);
+            }
+            Ok((out, mutated))
+        })?;
+        if mutated {
+            self.unsaved = true;
+            if self.dirty_since.is_none() {
+                self.dirty_since = Some(Instant::now());
+            }
+            if !self.flush(cx) {
+                let err = match &self.status {
+                    SaveStatus::Failed(msg) => msg.clone(),
+                    _ => crate::settings::tr("保存失败", "Could not save").to_string(),
+                };
+                ed.update(cx, |e, cx| {
+                    e.core.undo();
+                    e.refresh_after_external_core_edit(cx);
+                });
+                self.unsaved = false;
+                self.dirty_since = None;
+                self.status = SaveStatus::Saved;
+                cx.notify();
+                anyhow::bail!("{err}");
+            }
+        }
+        Ok((out, cur_id))
+    }
+
+    /// Incrementally update one document's row (and any nested-folder twins) in `self.entries`
+    /// without running a full `store.list()`.
+    pub(crate) fn apply_refreshed_entry(&mut self, id: &str, twins: &[String], fresh: &crate::store::Entry) {
+        let mut matched = false;
+        for e in self.entries.edit().iter_mut() {
+            if e.id == id || twins.iter().any(|t| t == &e.id) {
+                e.title = fresh.title.clone();
+                e.icon = fresh.icon.clone();
+                e.body = fresh.body.clone();
+                e.reminders = fresh.reminders.clone();
+                e.tasks = fresh.tasks.clone();
+                e.links = fresh.links.clone();
+                e.tags = fresh.tags.clone();
+                if e.id == id {
+                    e.meta = self.store.as_row(id, fresh.meta.clone());
+                } else {
+                    e.meta.modified = fresh.meta.modified;
+                    e.meta.folds = fresh.meta.folds.clone();
+                    e.meta.table_widths = fresh.meta.table_widths.clone();
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            self.entries.set(self.store.listed_rows());
+        }
+        self.sort();
+    }
+
     /// Save the open document before something replaces it. When the save
     /// fails nothing is replaced: the 保存失败 dialog offers 重试 / 放弃修改
     /// and runs `then` after either.

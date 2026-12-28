@@ -435,29 +435,109 @@ fn tick(cx: &mut App) -> u64 {
     next_wake.map_or(60_000, |t| (t - now_ms).clamp(250, 60_000) as u64)
 }
 
-/// Refresh all open `Workspace`, sticky note, and alert windows after a store write.
-fn sync_after_mutation(doc_id: &str, cx: &mut App) {
+/// Mutate `doc_id` directly inside an open non-preview `Workspace`'s live `Editor` when
+/// available (preserving its `Ctrl+Z` undo stack and `BlockId`s, and flushing atomically),
+/// falling back to `Store` when no editable `Workspace` currently has `doc_id` open.
+fn mutate_doc<T>(
+    doc_id: &str,
+    cx: &mut App,
+    in_core: impl FnOnce(&mut crate::editor::core::Core) -> anyhow::Result<T>,
+    in_store: impl FnOnce(&mut crate::store::Store) -> anyhow::Result<T>,
+) -> anyhow::Result<(T, Option<(WindowId, String)>)> {
+    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        anyhow::bail!("文档库尚未打开");
+    };
+    let live_ws = cx.windows().into_iter().filter_map(|h| h.downcast::<crate::app::Workspace>()).find(|ws| {
+        ws.update(cx, |w, _, cx| w.can_mutate_live_editor(doc_id, cx)).unwrap_or(false)
+    });
+    if let Some(ws) = live_ws {
+        let mut in_core = Some(in_core);
+        let outcome = ws.update(cx, |w, _, cx| {
+            let f = in_core.take().expect("called once");
+            w.mutate_live_editor(doc_id, f, cx)
+        })?;
+        let (res, cur_id) = outcome?;
+        return Ok((res, Some((ws.window_id(), cur_id))));
+    }
+    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
+    let res = store.with(Some(doc_id), in_store)?;
+    Ok((res, None))
+}
+
+/// Sync a `Workspace`'s open editor (or version-preview backing core) when another surface
+/// wrote `doc_id` to disk.
+fn reload_workspace_doc(w: &mut crate::app::Workspace, doc_id: &str, cx: &mut Context<crate::app::Workspace>) {
+    if w.current.as_deref().is_some_and(|c| w.store.same_file(c, doc_id))
+        && let Ok(doc) = w.store.load(doc_id)
+    {
+        let core = crate::editor::core::Core::new(doc);
+        if let Some(p) = &mut w.preview {
+            p.core = core;
+        } else {
+            if let Some(ed) = &w.editor {
+                ed.update(cx, |e, cx| e.receive_document(&core, cx));
+            }
+            w.unsaved = false;
+            w.status = crate::app::SaveStatus::Saved;
+        }
+    }
+}
+
+/// Refresh open `Workspace` entries/editors, sticky notes, and alert windows after a mutation.
+/// Uses an incremental single-document entry update whenever `doc_id` is already listed,
+/// falling back to `store.list()` only for newly created documents (e.g. a brand-new inbox).
+fn sync_after_mutation(doc_id: &str, live: Option<(WindowId, String)>, cx: &mut App) {
     if let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() {
-        let entries = store.list();
-        for handle in cx.windows() {
-            if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
-                let entries = entries.clone();
-                let doc_id = doc_id.to_string();
-                let _ = ws.update(cx, |w, _, cx| {
-                    w.entries.set(entries);
-                    w.sort();
-                    if w.current.as_deref().is_some_and(|c| w.store.same_file(c, &doc_id))
-                        && let Ok(doc) = w.store.load(&doc_id)
-                    {
-                        let core = crate::editor::core::Core::new(doc);
-                        if let Some(ed) = &w.editor {
-                            ed.update(cx, |e, cx| e.receive_document(&core, cx));
-                        }
-                        w.unsaved = false;
-                        w.status = crate::app::SaveStatus::Saved;
+        let (skip_ws, target_id, fresh) = match live {
+            Some((wid, cur_id)) => {
+                let fresh = store.listed_entry(&cur_id);
+                if let Some(ref f) = fresh {
+                    store.sync_listed_twins(&cur_id, f);
+                }
+                (Some(wid), cur_id, fresh)
+            }
+            None => {
+                let fresh = store.refresh_listed_entry(doc_id);
+                (None, doc_id.to_string(), fresh)
+            }
+        };
+        if let Some(fresh) = fresh {
+            let twins = store.twin_ids(&target_id);
+            for handle in cx.windows() {
+                if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
+                    let is_live = skip_ws == Some(handle.window_id());
+                    if is_live && twins.is_empty() {
+                        continue;
                     }
-                    cx.notify();
-                });
+                    let target_id = target_id.clone();
+                    let twins = twins.clone();
+                    let fresh = fresh.clone();
+                    let doc_id = doc_id.to_string();
+                    let _ = ws.update(cx, |w, _, cx| {
+                        w.apply_refreshed_entry(&target_id, &twins, &fresh);
+                        if !is_live {
+                            reload_workspace_doc(w, &doc_id, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        } else {
+            let entries = store.list();
+            for handle in cx.windows() {
+                if let Some(ws) = handle.downcast::<crate::app::Workspace>() {
+                    let is_live = skip_ws == Some(handle.window_id());
+                    let entries = entries.clone();
+                    let doc_id = doc_id.to_string();
+                    let _ = ws.update(cx, |w, _, cx| {
+                        w.entries.set(entries);
+                        w.sort();
+                        if !is_live {
+                            reload_workspace_doc(w, &doc_id, cx);
+                        }
+                        cx.notify();
+                    });
+                }
             }
         }
     }
@@ -468,11 +548,12 @@ fn sync_after_mutation(doc_id: &str, cx: &mut App) {
 
 /// Complete (or toggle) a to-do item and write back to its `.md`/`.xml` file.
 pub fn toggle_todo(doc_id: &str, block_ref: &str, done: bool, cx: &mut App) -> anyhow::Result<tasks::TodoMutateResult> {
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let res = store.with(Some(doc_id), |s| tasks::store_set_todo_done(s, doc_id, block_ref, done))?;
+    let (res, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::set_todo_done_in_core(core, block_ref, done),
+        |s| tasks::store_set_todo_done(s, doc_id, block_ref, done),
+    )?;
     if done {
         let now_ms = crate::time::now_ms() as i64;
         if cx.has_global::<ReminderService>() {
@@ -489,7 +570,7 @@ pub fn toggle_todo(doc_id: &str, block_ref: &str, done: bool, cx: &mut App) -> a
             save_state(&svc.state);
         }
     }
-    sync_after_mutation(doc_id, cx);
+    sync_after_mutation(doc_id, live, cx);
     Ok(res)
 }
 
@@ -655,14 +736,18 @@ pub fn clear_reminder_with_feedback(
 
 /// Snooze a reminder to `target_ms` (unix ms), writing back to both state and document.
 pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+    if !cx.has_global::<crate::shared_store::SharedStore>() {
         anyhow::bail!("文档库尚未打开");
+    }
+    let (new_ref, live) = match mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::snooze_block_reminder_in_core(core, block_ref, target_ms).map(|(r, _)| r),
+        |s| tasks::store_snooze_reminder(s, doc_id, block_ref, target_ms).map(|(r, _)| r),
+    ) {
+        Ok((r, live)) => (r, live),
+        Err(_) => (block_ref.to_string(), None),
     };
-    let new_ref = store
-        .with(Some(doc_id), |s| tasks::store_snooze_reminder(s, doc_id, block_ref, target_ms))
-        .map(|(r, _)| r)
-        .unwrap_or_else(|_| block_ref.to_string());
     let now_ms = crate::time::now_ms() as i64;
     if cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
@@ -677,33 +762,35 @@ pub fn snooze_item(doc_id: &str, block_ref: &str, target_ms: i64, cx: &mut App) 
         svc.pending.retain(|a| !a.key.starts_with(&prefix));
         save_state(&svc.state);
     }
-    sync_after_mutation(doc_id, cx);
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 
 /// Set or replace a reminder on `(doc_id, block_ref)`.
 pub fn set_item_reminder(doc_id: &str, block_ref: &str, reminder: Option<InlineReminder>, cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_set_reminder(s, doc_id, block_ref, reminder))?;
+    let (new_ref, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::set_block_reminder_in_core(core, block_ref, reminder),
+        |s| tasks::store_set_reminder(s, doc_id, block_ref, reminder),
+    )?;
     if cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
         svc.state.snoozed_until.remove(&item_key(doc_id, block_ref));
         save_state(&svc.state);
     }
-    sync_after_mutation(doc_id, cx);
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 
 /// Remove a specific reminder (matched by `target_expire`, or the first one) on `(doc_id, block_ref)`.
 pub fn clear_item_reminder(doc_id: &str, block_ref: &str, target_expire: Option<i64>, cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_clear_reminder(s, doc_id, block_ref, target_expire))?;
+    let (new_ref, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::clear_block_reminder_in_core(core, block_ref, target_expire),
+        |s| tasks::store_clear_reminder(s, doc_id, block_ref, target_expire),
+    )?;
     if cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
         let ikey = item_key(doc_id, block_ref);
@@ -714,7 +801,7 @@ pub fn clear_item_reminder(doc_id: &str, block_ref: &str, target_expire: Option<
         svc.pending.retain(|a| !a.key.starts_with(&prefix));
         save_state(&svc.state);
     }
-    sync_after_mutation(doc_id, cx);
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 
@@ -833,22 +920,24 @@ pub fn append_subtask(doc_id: &str, parent_ref: &str, raw_text: &str, cx: &mut A
     if raw_text.is_empty() { anyhow::bail!("请输入子任务内容"); }
     let now_ms = crate::time::now_ms() as i64;
     let (clean, rem) = tasks::extract_natural_reminder(raw_text, now_ms);
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_append_subtask(s, doc_id, parent_ref, &clean, rem))?;
-    sync_after_mutation(doc_id, cx);
+    let (new_ref, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::append_subtask_in_core(core, parent_ref, &clean, rem),
+        |s| tasks::store_append_subtask(s, doc_id, parent_ref, &clean, rem),
+    )?;
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 
 /// Update inline `#tag`s on `(doc_id, block_ref)` and migrate reminder state keys to the new fingerprint.
 pub fn set_todo_tags(doc_id: &str, block_ref: &str, add: &[String], remove: &[String], cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_set_todo_tags(s, doc_id, block_ref, add, remove))?;
+    let (new_ref, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::set_todo_tags_in_core(core, block_ref, add, remove),
+        |s| tasks::store_set_todo_tags(s, doc_id, block_ref, add, remove),
+    )?;
     if new_ref != block_ref && cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
         let old_item = item_key(doc_id, block_ref);
@@ -876,17 +965,18 @@ pub fn set_todo_tags(doc_id: &str, block_ref: &str, add: &[String], remove: &[St
         }
         save_state(&svc.state);
     }
-    sync_after_mutation(doc_id, cx);
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 
 /// Delete a to-do block with its structural origin so Undo restores subtasks to their original parent.
 pub fn delete_todo_with_origin(doc_id: &str, block_ref: &str, cx: &mut App) -> anyhow::Result<tasks::DeletedBlock> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let removed = store.with(Some(doc_id), |s| tasks::store_delete_block_with_origin(s, doc_id, block_ref))?;
+    let (removed, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| tasks::delete_block_with_origin_in_core(core, block_ref),
+        |s| tasks::store_delete_block_with_origin(s, doc_id, block_ref),
+    )?;
     let now_ms = crate::time::now_ms() as i64;
     if cx.has_global::<ReminderService>() {
         let svc = cx.global_mut::<ReminderService>();
@@ -901,18 +991,20 @@ pub fn delete_todo_with_origin(doc_id: &str, block_ref: &str, cx: &mut App) -> a
         svc.pending.retain(|a| !a.key.starts_with(&prefix));
         save_state(&svc.state);
     }
-    sync_after_mutation(doc_id, cx);
+    sync_after_mutation(doc_id, live, cx);
     Ok(removed)
 }
 
 /// Restore a previously deleted `DeletedBlock` back to its original parent and sibling slot.
 pub fn restore_deleted_todo(doc_id: &str, deleted: tasks::DeletedBlock, cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_restore_deleted_block(s, doc_id, deleted))?;
-    sync_after_mutation(doc_id, cx);
+    let deleted_copy = deleted.clone();
+    let (new_ref, live) = mutate_doc(
+        doc_id,
+        cx,
+        move |core| tasks::restore_deleted_block_in_core(core, deleted),
+        move |s| tasks::store_restore_deleted_block(s, doc_id, deleted_copy),
+    )?;
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 
@@ -964,12 +1056,13 @@ pub fn append_todo_to_doc(doc_id: &str, text: &str, cx: &mut App) -> anyhow::Res
 }
 
 fn append_todo(doc_id: &str, text: &str, reminder: Option<InlineReminder>, cx: &mut App) -> anyhow::Result<String> {
-    crate::sticky_store::flush_open_workspace(doc_id, cx)?;
-    let Some(store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        anyhow::bail!("文档库尚未打开");
-    };
-    let new_ref = store.with(Some(doc_id), |s| tasks::store_append_todo(s, doc_id, text, reminder))?;
-    sync_after_mutation(doc_id, cx);
+    let (new_ref, live) = mutate_doc(
+        doc_id,
+        cx,
+        |core| Ok(tasks::append_todo_in_core(core, text, reminder)),
+        |s| tasks::store_append_todo(s, doc_id, text, reminder),
+    )?;
+    sync_after_mutation(doc_id, live, cx);
     Ok(new_ref)
 }
 

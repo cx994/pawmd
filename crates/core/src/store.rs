@@ -3549,6 +3549,50 @@ impl Store {
         out
     }
 
+    /// Re-read and refresh a single document's `Entry` (updating `self.parsed`) without
+    /// scanning any library folder tree. Returns `None` for folders or missing files.
+    pub fn refresh_entry(&mut self, id: &str) -> Option<Entry> {
+        let m = self.index.get(id)?.clone();
+        if m.folder.is_some() { return None; }
+        let p = self.path(id);
+        if !p.fs_exists() { return None; }
+        let md = crate::vfs::metadata(&p).ok();
+        let stamp = md.as_ref().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let parsed = match self.parsed.get(id).filter(|c| stamp == Some((c.0, c.1))) {
+            Some(c) => c.2.clone(),
+            None if crate::vfs::is_dataless(&p) => Parsed { title: stem_of(base_name(&m.rel)).to_string(), ..Default::default() },
+            None => {
+                #[cfg(test)]
+                DOC_READS.with(|n| n.set(n.get() + 1));
+                let table = table_file(&p);
+                let text = if table { String::new() } else { crate::vfs::read_to_string(&p).ok()? };
+                let doc = if table { Document::default() } else { self.parse_doc(id, &text).unwrap_or_default() };
+                let body = if table {
+                    crate::table::block_text(&self.top_dir, &crate::table::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default()))
+                } else {
+                    doc.plain_text()
+                };
+                let parsed = Parsed {
+                    title: doc.title.text.clone(),
+                    icon: doc.icon.clone(),
+                    body: body.into(),
+                    reminders: doc.reminders(),
+                    tasks: doc.tasks_and_reminders(),
+                    links: doc.doc_links(),
+                    files: self.file_refs(id, &doc),
+                    tags: self.parsed_tags(id, &doc, &text),
+                };
+                if let Some((t, len)) = stamp {
+                    self.parsed.insert(id.to_string(), (t, len, parsed.clone()));
+                }
+                parsed
+            }
+        };
+        let Parsed { mut title, icon, body, reminders, tasks, links, tags, .. } = parsed;
+        if m.named_by_file() { title = self.markdown_title(id); }
+        Some(Entry { id: id.to_string(), meta: m, title, icon, body, reminders, tasks, links, tags, note: None, top: String::new() })
+    }
+
     /// Takes over what `from` (a `tree_writer` of this library that listed it
     /// off the main thread) read: the index as merged, the 回收站 and what each
     /// document's file holds. Safe whatever was written meanwhile: whether

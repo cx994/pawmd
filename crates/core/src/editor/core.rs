@@ -4508,6 +4508,33 @@ mod tests {
     }
 
     #[test]
+    fn unfold_to_reveals_nested_todo_under_folded_heading_and_parent() {
+        let mut h2 = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("Section"));
+        h2.folded = true;
+        let child = Block::new(BlockKind::Todo { done: false }, RichText::plain("Leaf todo"));
+        let child_id = child.id;
+        let mut parent = Block::new(BlockKind::Todo { done: false }, RichText::plain("Parent todo")).with_children(vec![child]);
+        parent.folded = true;
+        let mut c = Core::new(Document { title: RichText::plain("T"), blocks: vec![h2, parent], ..Default::default() });
+        c.dirty = false;
+
+        assert!(c.is_hidden(child_id));
+        assert!(!c.units().iter().any(|u| u.id == child_id));
+
+        c.unfold_to(child_id);
+        assert!(c.dirty);
+        assert!(!c.is_hidden(child_id));
+        assert!(!c.doc.blocks[0].folded);
+        assert!(!c.doc.blocks[1].folded);
+        assert!(c.units().iter().any(|u| u.id == child_id));
+
+        // Second call when already visible is a no-op on dirty.
+        c.dirty = false;
+        c.unfold_to(child_id);
+        assert!(!c.dirty);
+    }
+
+    #[test]
     fn folding_moves_hidden_caret_and_enter_skips_section() {
         let mut c = doc("<title>T</title><h1>A</h1><p>a1</p><h2>B</h2><p>b1</p><h1>C</h1>");
         let (a, b1) = (id(&c, 1), id(&c, 4));
