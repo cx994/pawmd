@@ -392,7 +392,7 @@ pub fn justify_offered(core: &Core, id: BlockId) -> bool {
 }
 
 pub fn code_block(lang: &str) -> BlockKind {
-    BlockKind::Code { lang: lang.to_string(), caption: None, wrap: false, show_code: false }
+    BlockKind::Code { lang: lang.to_string(), caption: None, wrap: false, show_code: false, max_rows: None }
 }
 
 pub fn callout(emoji: Option<&str>) -> BlockKind {

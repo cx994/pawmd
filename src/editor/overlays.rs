@@ -342,6 +342,7 @@ impl Editor {
             Some(Menu::Link { block, range, only_link }) => self.link_panel(block, range, only_link, window, cx),
             Some(Menu::Equation { block, offset }) => self.equation_editor(block, offset, window, cx),
             Some(Menu::Lang { block, selected }) => self.lang_menu(block, selected, cx),
+            Some(Menu::CodeMaxRows { block }) => self.code_rows_menu(block, cx),
             Some(Menu::Emoji { target, selected }) => self.emoji_picker(target, selected, window, cx),
             Some(Menu::CoverEdit) => self.cover_menu(cx),
             Some(Menu::CoverPick { upload }) => self.cover_panel(upload, window, cx),
@@ -1213,6 +1214,46 @@ impl Editor {
         let btn = btn.unwrap_or_else(|| Bounds::new(point(b.right() - px(267.), b.top() + px(6.)), size(px(80.), px(24.))));
         let h = 2. * PAD + 38. + (langs.len().max(1) as f32 * ROW_H).min(288.);
         let (pos, corner) = crate::design::hang(btn, crate::design::Align::Start, Some(h));
+        Some(at(self.rel(pos), corner, el))
+    }
+
+    fn code_rows_menu(&self, block: BlockId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = self.block_rect(block)?;
+        let current = match self.core.kind_of(block) {
+            Some(BlockKind::Code { max_rows, .. }) => crate::model::normalize_code_max_rows(*max_rows),
+            _ => return None,
+        };
+        const PRESETS: &[Option<u8>] = &[None, Some(8), Some(15), Some(25)];
+        let mut opts: Vec<Option<u8>> = PRESETS.to_vec();
+        if let Some(n) = current && !opts.contains(&Some(n)) {
+            opts.push(Some(n));
+        }
+        let mut el = Popover::new("code-rows-menu")
+            .menu()
+            .w(px(140.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (i, opt) in opts.iter().copied().enumerate() {
+            let label = match opt {
+                None => crate::settings::tr("不限高", "Unlimited").to_string(),
+                Some(n) => crate::localized_format!("{} 行", "{} rows", n),
+            };
+            el = el.child(
+                MenuItem::new(("code-rows-opt", i))
+                    .label(label)
+                    .checked(current == opt)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, _, window, cx| {
+                            cx.stop_propagation();
+                            e.set_code_max_rows(block, opt, window, cx);
+                        }),
+                    ),
+            );
+        }
+        let btn = self.code_rows_btns.borrow().get(&block).copied()
+            .unwrap_or_else(|| Bounds::new(point(b.right() - px(160.), b.top() + px(6.)), size(px(64.), px(24.))));
+        let h = 2. * PAD + opts.len() as f32 * ROW_H;
+        let (pos, corner) = crate::design::hang(btn, crate::design::Align::End, Some(h));
         Some(at(self.rel(pos), corner, el))
     }
 

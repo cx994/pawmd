@@ -286,6 +286,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                     caption: e.attr("caption").map(str::to_string),
                     wrap: e.attr("wrap") == Some("true"),
                     show_code: e.attr("view") == Some("code"),
+                    max_rows: crate::model::normalize_code_max_rows(e.attr("max-rows").and_then(|v| v.parse::<u8>().ok())),
                 },
                 RichText::plain(text),
             )
@@ -904,7 +905,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             s.push_str("</checkbox>\n");
         }
         BlockKind::Bullet | BlockKind::Ordered { .. } => unreachable!("handled by write_blocks"),
-        BlockKind::Code { lang, caption, wrap, show_code } => {
+        BlockKind::Code { lang, caption, wrap, show_code, max_rows } => {
             s.push_str(&format!("<pre lang=\"{}\"", esc_attr(&crate::lang::to_token(lang))));
             if let Some(c) = caption {
                 s.push_str(&format!(" caption=\"{}\"", esc_attr(c)));
@@ -914,6 +915,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             if *show_code {
                 s.push_str(" view=\"code\"");
+            }
+            if let Some(rows) = crate::model::normalize_code_max_rows(*max_rows) {
+                s.push_str(&format!(" max-rows=\"{rows}\""));
             }
             s.push_str(fo);
             s.push_str("><code>");
@@ -1571,6 +1575,32 @@ mod tests {
         for s in ["被折叠的段落", "尾随空格 \n", "\n \n", "fn main() {\n    println!(\"<hi> & 'q'\");\n\n}", "a = 1\nb = 2", "\\frac{1}{2}", "空项下的段落", "画板 <&>"] {
             assert!(text.contains(s), "{s:?} missing from {text:?}");
         }
+    }
+
+    #[test]
+    fn code_max_rows_round_trips_and_normalizes() {
+        let mut d = Document {
+            blocks: vec![
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: None }, RichText::plain("fn a() {}")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: Some(8) }, RichText::plain("fn b() {}")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: Some(35) }, RichText::plain("fn c() {}")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: Some(0) }, RichText::plain("fn d() {}")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: Some(99) }, RichText::plain("fn e() {}")),
+            ],
+            ..Default::default()
+        };
+        let xml = serialize(&d);
+        assert!(xml.contains("<pre lang=\"rust\"><code>fn a() {}</code></pre>"), "{xml}");
+        assert!(xml.contains("<pre lang=\"rust\" max-rows=\"8\"><code>fn b() {}</code></pre>"), "{xml}");
+        assert!(xml.contains("<pre lang=\"rust\" max-rows=\"35\"><code>fn c() {}</code></pre>"), "{xml}");
+        assert!(xml.contains("<pre lang=\"rust\"><code>fn d() {}</code></pre>"), "{xml}");
+        assert!(xml.contains("<pre lang=\"rust\"><code>fn e() {}</code></pre>"), "{xml}");
+
+        let back = parse(&format!("{xml}<pre lang=\"rust\" max-rows=\"0\"><code>z</code></pre><pre lang=\"rust\" max-rows=\"36\"><code>w</code></pre>")).unwrap();
+        let caps: Vec<Option<u8>> = back.blocks.iter().map(|b| match b.kind { BlockKind::Code { max_rows, .. } => max_rows, _ => panic!() }).collect();
+        assert_eq!(caps, [None, Some(8), Some(35), None, None, None, None]);
+        d.blocks.truncate(3);
+        assert_eq!(serialize(&parse(&serialize(&d)).unwrap()), serialize(&d));
     }
 
     /// Older versions indented the blocks inside a cell; that layout is not content.

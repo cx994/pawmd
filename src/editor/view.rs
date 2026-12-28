@@ -136,6 +136,7 @@ pub enum Menu {
     /// Toolbar 更多.
     TbMore,
     Lang { block: BlockId, selected: usize },
+    CodeMaxRows { block: BlockId },
     CalloutColor { block: BlockId, section: usize },
     /// Emoji picker; `selected` is the highlighted search result.
     Emoji { target: super::emoji_picker::EmojiTarget, selected: usize },
@@ -198,6 +199,8 @@ pub struct Editor {
     pub slash_bar: std::rc::Rc<crate::design::ScrollBar>,
     /// Sideways scroll of each unwrapped code block, and its scrollbar.
     pub code_hscroll: RefCell<HashMap<BlockId, (ScrollHandle, Rc<super::scrollbar::Scrollbar>)>>,
+    /// Vertical scroll of each height-capped code block, and its scrollbar.
+    pub code_vscroll: RefCell<HashMap<BlockId, (ScrollHandle, Rc<crate::design::ScrollBar>)>>,
     pub mention_scroll: ScrollHandle,
     pub links: super::links::Links,
     pub mention: Option<super::links::Mention>,
@@ -352,6 +355,8 @@ pub struct Editor {
     pub(super) caption_editing: Option<BlockId>,
     /// Code blocks' language buttons, window bounds as last drawn: the language menu hangs from them.
     pub(super) lang_btns: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
+    /// Code blocks' max-rows buttons, window bounds as last drawn: the height-cap menu hangs from them.
+    pub(super) code_rows_btns: Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>,
     pub(super) img: super::image::ImageUi,
     pub(super) cd: super::countdown::CdUi,
     pub(super) boards: super::board::BoardUi,
@@ -521,6 +526,7 @@ impl Editor {
             slash_scroll: ScrollHandle::new(),
             slash_bar: std::rc::Rc::new(crate::design::ScrollBar::rounded(crate::design::geo().menu_r)),
             code_hscroll: Default::default(),
+            code_vscroll: Default::default(),
             mention_scroll: ScrollHandle::new(),
             links: Default::default(),
             mention: None,
@@ -617,6 +623,7 @@ impl Editor {
             captions: HashMap::new(),
             caption_editing: None,
             lang_btns: Rc::default(),
+            code_rows_btns: Rc::default(),
             img: super::image::ImageUi::new(window.window_handle(), cx),
             file: super::file::FileUi::new(),
             html_embed: super::html_embed::HtmlEmbedUi::new(),
@@ -1456,6 +1463,35 @@ impl Editor {
         cx.notify();
     }
 
+    pub fn toggle_code_rows_menu(&mut self, block: BlockId, cx: &mut Context<Self>) {
+        if self.read_only { return; }
+        self.menu = if matches!(self.menu, Some(Menu::CodeMaxRows { block: b }) if b == block) {
+            None
+        } else {
+            Some(Menu::CodeMaxRows { block })
+        };
+        cx.notify();
+    }
+
+    pub fn set_code_max_rows(&mut self, block: BlockId, rows: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only { return; }
+        let rows = crate::model::normalize_code_max_rows(rows);
+        let unchanged = matches!(self.core.kind_of(block), Some(BlockKind::Code { max_rows, .. }) if *max_rows == rows);
+        if !unchanged {
+            self.core.checkpoint(core::EditKind::Other);
+            if let Some(b) = self.core.block_mut(block)
+                && let BlockKind::Code { max_rows, .. } = &mut b.kind
+            {
+                *max_rows = rows;
+            }
+            if rows.is_none() {
+                self.code_vscroll.borrow_mut().remove(&block);
+            }
+        }
+        self.menu = None;
+        self.changed_preserving_viewport(window, cx);
+    }
+
     /// Text color / background from the color panel (None = default).
     pub fn apply_color(&mut self, text: Option<Option<ColorName>>, bg: Option<Option<ColorName>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.markdown { return; }
@@ -2168,6 +2204,12 @@ impl Editor {
 
     fn on_toggle_todo(&mut self, _: &k::ToggleTodo, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
+            return;
+        }
+        if self.core.exit_code_block() {
+            self.caret_row_end = None;
+            self.goal_x = None;
+            self.changed(window, cx);
             return;
         }
         for id in self.core.selected_blocks() {

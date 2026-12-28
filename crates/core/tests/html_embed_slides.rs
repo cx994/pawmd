@@ -30,7 +30,7 @@ fn docxml_and_markdown_roundtrip_html_embed_and_slide_break() {
         Block::new(BlockKind::SlideBreak, RichText::default()),
         Block::new(BlockKind::HtmlEmbed(whole.clone()), RichText::default()),
         Block::new(
-            BlockKind::Code { lang: "html".into(), caption: None, wrap: false, show_code: false },
+            BlockKind::Code { lang: "html".into(), caption: None, wrap: false, show_code: false, max_rows: None },
             RichText::plain("<!-- paw:slide -->\n<!-- paw:html selector=\"#x\" -->\n[x.html](x.html)"),
         ),
     ];

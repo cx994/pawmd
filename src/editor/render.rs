@@ -127,7 +127,7 @@ fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>, h: &mu
     b.folded.hash(h);
     match &b.kind {
         BlockKind::Heading { level, .. } => (level, orders.get(&b.id)).hash(h),
-        BlockKind::Code { wrap, show_code, .. } => (wrap, show_code).hash(h),
+        BlockKind::Code { wrap, show_code, max_rows, .. } => (wrap, show_code, max_rows).hash(h),
         BlockKind::Image { src, width, height, caption, crop, .. } => {
             (src, width.map(f32::to_bits), height.map(f32::to_bits), caption.as_ref().map(String::len), crop.map(|c| c.map(f32::to_bits))).hash(h)
         }
@@ -317,6 +317,44 @@ impl R<'_> {
             .into_any_element()
     }
 
+    /// Wraps a code block's body row in a vertically scrollable box when `cap_rows` is set.
+    fn code_vscroll_wrap(&self, id: BlockId, cap_rows: Option<u8>, line_h: f32, bottom_pad: f32, corner_r: f32, body: Div) -> AnyElement {
+        let Some(rows) = cap_rows else {
+            return body.into_any_element();
+        };
+        let (vscroll, vbar) = self
+            .ed
+            .code_vscroll
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| (ScrollHandle::new(), Rc::new(crate::design::ScrollBar::corners(0., corner_r))))
+            .clone();
+        let cap_h = f32::from(rows) * line_h + bottom_pad;
+        let vscroll_ev = vscroll.clone();
+        div()
+            .relative()
+            .w_full()
+            .on_scroll(move |ev: &ScrollEvent, _, cx| {
+                if vscroll_ev.max_offset().y > px(0.) {
+                    let delta = ev.delta.pixel_delta(px(20.));
+                    if delta.y.abs() >= delta.x.abs() {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .child(
+                div()
+                    .id(("code-vscroll", id.0))
+                    .w_full()
+                    .max_h(px(cap_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&vscroll)
+                    .child(body),
+            )
+            .child(vbar.render(&vscroll))
+            .into_any_element()
+    }
+
     fn caret_in_empty(&self, b: &Block) -> bool {
         let s = self.ed.core.sel;
         self.focused && !self.ed.core.in_block_mode() && s.is_collapsed() && s.head.block == b.id && b.text.is_empty()
@@ -395,7 +433,7 @@ impl R<'_> {
         let content: AnyElement = match &b.kind {
             BlockKind::Text | BlockKind::Heading { .. } => self.text_block(b, env, cx),
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => self.list_item(b, siblings, idx, env, cx),
-            BlockKind::Code { lang, wrap, .. } => self.code_block(b, lang, *wrap, cx),
+            BlockKind::Code { lang, wrap, max_rows, .. } => self.code_block(b, lang, *wrap, *max_rows, cx),
             // The focus decoration: a 4pt bar at the column edge, the text
             // 12pt after it and unchanged.
             BlockKind::Quote => {
@@ -794,8 +832,8 @@ impl R<'_> {
             .into_any_element()
     }
 
-    fn code_block(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<Editor>) -> AnyElement {
-        if crate::settings::feishu() { return self.code_block_feishu(b, lang, wrap, cx); }
+    fn code_block(&self, b: &Block, lang: &str, wrap: bool, max_rows: Option<u8>, cx: &mut Context<Editor>) -> AnyElement {
+        if crate::settings::feishu() { return self.code_block_feishu(b, lang, wrap, max_rows, cx); }
 
         let id = b.id;
         let g = SharedString::from(format!("code-{}", id.0));
@@ -843,6 +881,12 @@ impl R<'_> {
         // Header: fold triangle, caption at x 29, then the toolbar (22 tall,
         // right-aligned), revealed on hover / while editing.
         let editing = self.focused && self.ed.core.sel.head.block == id;
+        let rows_menu_open = matches!(self.ed.menu, Some(Menu::CodeMaxRows { block }) if block == id);
+        let cap_rows = crate::model::normalize_code_max_rows(max_rows);
+        let rows_label: SharedString = match cap_rows {
+            Some(rows) => crate::localized_format!("{} 行", "{} rows", rows).into(),
+            None => crate::settings::tr("限高", "Max rows").into(),
+        };
         let folded = b.folded;
         let show_code = matches!(b.kind, BlockKind::Code { show_code: true, .. });
         let mermaid = !folded && lang == crate::mermaid::LANG;
@@ -1018,7 +1062,7 @@ impl R<'_> {
                             .flex_none()
                             .items_center()
                             .gap(px(17.))
-                            .when(!editing, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
+                            .when(!editing && !rows_menu_open, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
                             .child(lang_btn)
                             .when(!folded, |d| {
                                 d.child(
@@ -1037,6 +1081,24 @@ impl R<'_> {
                                                     *wrap = !*wrap;
                                                 }
                                                 e.changed_preserving_viewport(window, cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    header_btn("code-rows")
+                                        .when(cap_rows.is_some(), |d| d.text_color(Theme::text()))
+                                        .child(icon("chevrons-up-down", 14., Theme::icon()))
+                                        .child(rows_label.clone())
+                                        .child(sep(-3.))
+                                        .child({
+                                            let m = self.ed.code_rows_btns.clone();
+                                            canvas(move |b, _, _| { m.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().inset_0()
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |e, _, _, cx| {
+                                                cx.stop_propagation();
+                                                e.toggle_code_rows_menu(id, cx);
                                             }),
                                         ),
                                 )
@@ -1070,39 +1132,41 @@ impl R<'_> {
             .child(fold_btn)
             .when(folded, |d| d.child(div().h(px(36.))))
             .when(!folded && (diagram.is_none() || reveal || code_too), |d| {
+                let body = div()
+                    .pb(px(12.))
+                    .pr(px(16.))
+                    .flex()
+                    .when(gutter_w == 0., |d| d.pl(px(16.)))
+                    .when(gutter_w > 0., |d| d.child(
+                        // Numbers right-aligned in the gutter, code 10pt past its hairline.
+                        div()
+                            .flex_none()
+                            .w(px(gutter_w))
+                            .pr(px(9.))
+                            .mr(px(10.))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(12.))
+                            .line_height(px(code_line))
+                            .text_color(Theme::code_line_number())
+                            .children(
+                                rows_per_line
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, n)| div().h(px(code_line * *n as f32)).child(format!("{}", i + 1))),
+                            ),
+                    ))
+                    .child(self.code_column(id, wrap, el, 12.));
                 d.child(
                     div()
                         .relative()
                         .pt(px(36.))
-                        .pb(px(12.))
-                        .pr(px(16.))
-                        .flex()
                         .when(!menu_on && gutter_w > 0. && diagram.is_some(), |d| {
                             d.child(div().absolute().top_0().bottom_0().left_0().w(px(gutter_w)).rounded_tl(px(radius)).bg(Theme::code_gutter()).border_r_1().border_color(Theme::code_gutter_line()))
                         })
-                        .when(gutter_w == 0., |d| d.pl(px(16.)))
-                        .when(gutter_w > 0., |d| d.child(
-                            // Numbers right-aligned in the gutter, code 10pt past its hairline.
-                            div()
-                                .flex_none()
-                                .w(px(gutter_w))
-                                .pr(px(9.))
-                                .mr(px(10.))
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(12.))
-                                .line_height(px(code_line))
-                                .text_color(Theme::code_line_number())
-                                .children(
-                                    rows_per_line
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, n)| div().h(px(code_line * *n as f32)).child(format!("{}", i + 1))),
-                                ),
-                        ))
-                        .child(self.code_column(id, wrap, el, 12.)),
+                        .child(self.code_vscroll_wrap(id, cap_rows, code_line, 12., radius, body)),
                 )
             })
             .children(diagram)
@@ -1657,7 +1721,7 @@ impl Editor {
             Reveal::Find(p) => (p.block, caret_rect(p)),
             Reveal::Block(id) | Reveal::Keep(id, ..) => (id, self.block_bounds.borrow().get(&id).copied()),
         };
-        let Some(t) = target else {
+        let Some(mut t) = target else {
             if tries < 3
                 && let Some(ix) = self.item_of(block)
             {
@@ -1670,6 +1734,30 @@ impl Editor {
             }
             return;
         };
+        // Height-capped code scrolls vertically to keep the caret (or find hit) in view,
+        // before the outer list measures where that line sits on the page.
+        if !matches!(req, Reveal::Block(_) | Reveal::Keep(..))
+            && matches!(self.core.kind_of(block), Some(BlockKind::Code { max_rows: Some(_), .. }))
+            && let Some((vscroll, _)) = self.code_vscroll.borrow().get(&block)
+        {
+            let (b, off, max_y) = (vscroll.bounds(), vscroll.offset(), vscroll.max_offset().y);
+            if b.size.height > px(0.) {
+                let pad = px(8.);
+                let dy = if t.top() < b.top() + pad {
+                    b.top() + pad - t.top()
+                } else if t.bottom() > b.bottom() - pad {
+                    b.bottom() - pad - t.bottom()
+                } else {
+                    px(0.)
+                };
+                let y = (off.y + dy).clamp(-max_y, px(0.));
+                if dy != px(0.) && y != off.y {
+                    vscroll.set_offset(point(off.x, y));
+                    window.request_animation_frame();
+                }
+                t.origin.y = (t.origin.y + (y - off.y)).clamp(b.top(), (b.bottom() - t.size.height).max(b.top()));
+            }
+        }
         let margin = px(40.);
         // 打字机模式: a caret (not a selection, nor a word being composed) keeps
         // its line in the middle; a line taller than the page reveals as usual.
@@ -2274,7 +2362,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
         let content: AnyElement = match &b.kind {
             BlockKind::Text | BlockKind::Heading { .. } => self.text_block(b, env, cx),
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => self.list_item(b, siblings, idx, env, cx),
-            BlockKind::Code { lang, wrap, .. } => self.code_block(b, lang, *wrap, cx),
+            BlockKind::Code { lang, wrap, max_rows, .. } => self.code_block(b, lang, *wrap, *max_rows, cx),
             BlockKind::Quote => {
                 let st = theme::style();
                 let (indent, bar) = (st.num("quote.indent"), st.num("quote.bar"));
@@ -2590,7 +2678,7 @@ fn list_item_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env: Env, 
 }
 
 impl R<'_> {
-fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<Editor>) -> AnyElement {
+fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, max_rows: Option<u8>, cx: &mut Context<Editor>) -> AnyElement {
         let st = theme::style();
         let id = b.id;
         let g = SharedString::from(format!("code-{}", id.0));
@@ -2635,6 +2723,12 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
         // Header: fold triangle, caption at x 29, then the toolbar (22 tall,
         // right-aligned), revealed on hover / while editing.
         let editing = self.focused && self.ed.core.sel.head.block == id;
+        let rows_menu_open = matches!(self.ed.menu, Some(Menu::CodeMaxRows { block }) if block == id);
+        let cap_rows = crate::model::normalize_code_max_rows(max_rows);
+        let rows_label: SharedString = match cap_rows {
+            Some(rows) => crate::localized_format!("{} 行", "{} rows", rows).into(),
+            None => crate::settings::tr("限高", "Max rows").into(),
+        };
         let folded = b.folded;
         let show_code = matches!(b.kind, BlockKind::Code { show_code: true, .. });
         let mermaid = !folded && lang == crate::mermaid::LANG;
@@ -2793,7 +2887,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                             .flex_none()
                             .items_center()
                             .gap(px(17.))
-                            .when(!editing, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
+                            .when(!editing && !rows_menu_open, |d| d.opacity(0.).group_hover(g.clone(), |s| s.opacity(1.)))
                             .child(lang_btn)
                             .when(!folded, |d| {
                                 d.child(
@@ -2812,6 +2906,24 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                                                     *wrap = !*wrap;
                                                 }
                                                 e.changed_preserving_viewport(window, cx);
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    header_btn("code-rows")
+                                        .when(cap_rows.is_some(), |d| d.text_color(Theme::text()))
+                                        .child(icon("chevrons-up-down", 16., Theme::icon()))
+                                        .child(rows_label.clone())
+                                        .child(sep(-9.))
+                                        .child({
+                                            let m = self.ed.code_rows_btns.clone();
+                                            canvas(move |b, _, _| { m.borrow_mut().insert(id, b); }, |_, _, _, _| {}).absolute().inset_0()
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |e, _, _, cx| {
+                                                cx.stop_propagation();
+                                                e.toggle_code_rows_menu(id, cx);
                                             }),
                                         ),
                                 )
@@ -2845,35 +2957,38 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
             .child(fold_btn)
             .when(folded, |d| d.child(div().h(px(38.))))
             .when(!folded && (diagram.is_none() || reveal || code_too), |d| {
+                let body = div()
+                    .pb(px(26.))
+                    .pr(px(20.))
+                    .flex()
+                    // Without line numbers the text keeps the right edge's 20px inset.
+                    .when(!st.flag("pre.numbers"), |d| d.pl(px(20.)))
+                    .when(st.flag("pre.numbers"), |d| d.child(
+                        // Number box spans x 0..36 of the outer block, text starts at 60.
+                        div()
+                            .flex_none()
+                            .w(px(35.))
+                            .mr(px(24.))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .font_family(theme::mono_font())
+                            .text_size(px(14.))
+                            .line_height(px(line))
+                            .text_color(st.color("pre.number-color").unwrap_or_else(Theme::text_caption))
+                            .children(
+                                rows_per_line
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, n)| div().h(px(line * *n as f32)).child(format!("{}", i + 1))),
+                            ),
+                    ))
+                    .child(self.code_column(id, wrap, el, 14.));
                 d.child(
                     div()
+                        .relative()
                         .pt(px(40.))
-                        .pb(px(26.))
-                        .pr(px(20.))
-                        .flex()
-                        // Without line numbers the text keeps the right edge's 20px inset.
-                        .when(!st.flag("pre.numbers"), |d| d.pl(px(20.)))
-                        .when(st.flag("pre.numbers"), |d| d.child(
-                            // Number box spans x 0..36 of the outer block, text starts at 60.
-                            div()
-                                .flex_none()
-                                .w(px(35.))
-                                .mr(px(24.))
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .font_family(theme::mono_font())
-                                .text_size(px(14.))
-                                .line_height(px(line))
-                                .text_color(st.color("pre.number-color").unwrap_or_else(Theme::text_caption))
-                                .children(
-                                    rows_per_line
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, n)| div().h(px(line * *n as f32)).child(format!("{}", i + 1))),
-                                ),
-                        ))
-                        .child(self.code_column(id, wrap, el, 14.)),
+                        .child(self.code_vscroll_wrap(id, cap_rows, line, 26., st.num("pre.radius"), body)),
                 )
             })
             .children(diagram)

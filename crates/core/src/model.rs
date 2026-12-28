@@ -1026,6 +1026,14 @@ impl CellRange {
     }
 }
 
+/// Maximum allowed value for `BlockKind::Code::max_rows`.
+pub const CODE_MAX_ROWS_LIMIT: u8 = 35;
+
+/// Normalize a code block row cap: `1..=35` stays `Some(n)`, `0` or `> 35` becomes `None`.
+pub fn normalize_code_max_rows(v: Option<u8>) -> Option<u8> {
+    v.filter(|&n| (1..=CODE_MAX_ROWS_LIMIT).contains(&n))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockKind {
     Text,
@@ -1035,7 +1043,8 @@ pub enum BlockKind {
     Todo { done: bool },
     /// `show_code`: a Mermaid block shows its source instead of the diagram
     /// (`view="code"`; the diagram is the default, see src/mermaid.rs).
-    Code { lang: String, caption: Option<String>, wrap: bool, show_code: bool },
+    /// `max_rows`: optional height cap in displayed rows (`1..=35`; `None` = unlimited).
+    Code { lang: String, caption: Option<String>, wrap: bool, show_code: bool, max_rows: Option<u8> },
     Quote,
     Callout {
         emoji: String,

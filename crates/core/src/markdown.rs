@@ -390,12 +390,16 @@ impl Writer<'_> {
             BlockKind::Bullet => nested(self, format!("- {text}")),
             BlockKind::Ordered { .. } => nested(self, format!("{seq}. {text}")),
             BlockKind::Todo { done } => nested(self, format!("- [{}] {text}", if *done { "x" } else { " " })),
-            BlockKind::Code { lang, .. } => {
+            BlockKind::Code { lang, max_rows, .. } => {
                 // A label we know no language by (`dataview`) is written as it was read.
                 let lang = if lang.eq_ignore_ascii_case("plain text") { String::new() }
                     else if crate::lang::LANGS.iter().any(|(n, ..)| n == lang) { lang.to_lowercase().replace(' ', "") } else { lang.clone() };
                 let fence = if b.text.text.contains("```") { "````" } else { "```" };
-                format!("{fence}{lang}\n{}\n{fence}", b.text.text)
+                let fenced = format!("{fence}{lang}\n{}\n{fence}", b.text.text);
+                match crate::model::normalize_code_max_rows(*max_rows) {
+                    Some(rows) => format!("<!-- paw:code rows=\"{rows}\" -->\n{fenced}"),
+                    None => fenced,
+                }
             }
             BlockKind::Quote => { self.depth += 1; let s = indent(&self.blocks(&b.children), "> "); self.depth -= 1; s }
             // Read from `> [!tip]+ 标题`: written so again, a bold first paragraph its title.
@@ -2410,7 +2414,7 @@ mod tests {
                     .with_children(vec![Block::new(BlockKind::Bullet, RichText::plain("sub"))]),
                 Block::new(BlockKind::Ordered { seq: None }, RichText::plain("two")),
                 Block::new(BlockKind::Todo { done: true }, RichText::plain("done")),
-                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false }, RichText::plain("fn main() {}")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: None }, RichText::plain("fn main() {}")),
                 Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text("q")]),
                 Block::new(BlockKind::Divider, RichText::default()),
             ],
@@ -3188,7 +3192,7 @@ mod tests {
         let md = write_file(&doc, "", None);
         assert_eq!(md, "`` ` ``\n\n``` ``x ``` and ````a```b````\n\n`` x` ``\n");
         assert_eq!(crate::docxml::serialize(&parse_file(&md, "", None)), crate::docxml::serialize(&doc));
-        assert_eq!(parse_file("```rust\nx\n```\n", "", None).blocks[0].kind, BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false });
+        assert_eq!(parse_file("```rust\nx\n```\n", "", None).blocks[0].kind, BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: None });
     }
 
     /// Found by the format fuzzer: spaces around a table cell's words were lost on reading.
@@ -3752,6 +3756,29 @@ mod tests {
         assert_eq!(store.load(&xml_id).unwrap().links(), vec![url.clone()]);
         assert_eq!(store.load(&md_id).unwrap().links(), vec![url]);
         let _ = crate::vfs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_max_rows_round_trips_and_keeps_plain_fences() {
+        use super::*;
+        let d = Document {
+            blocks: vec![
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: None }, RichText::plain("let a = 1;")),
+                Block::new(BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, max_rows: Some(8) }, RichText::plain("let b = 2;\nlet c = 3;")),
+            ],
+            ..Default::default()
+        };
+        assert!(losses(&d).is_empty(), "max_rows must not be reported as lost: {:?}", losses(&d));
+        let md = write_file(&d, "", None);
+        assert_eq!(md, "```rust\nlet a = 1;\n```\n\n<!-- paw:code rows=\"8\" -->\n```rust\nlet b = 2;\nlet c = 3;\n```\n");
+        let back = parse_file(&md, "t", None);
+        assert_eq!(back.blocks.len(), 2);
+        assert!(matches!(back.blocks[0].kind, BlockKind::Code { max_rows: None, .. }));
+        assert!(matches!(back.blocks[1].kind, BlockKind::Code { max_rows: Some(8), .. }));
+        assert_eq!(back.blocks[1].text.text, "let b = 2;\nlet c = 3;");
+        // Unchanged-block preservation keeps formatting and spacing intact.
+        let preserved = write_file_with(&back, "", &Options { original: Some(&md), ..Default::default() }).text;
+        assert_eq!(preserved, md);
     }
 
     #[test]

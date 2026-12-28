@@ -585,7 +585,7 @@ fn code(pre: &Handle) -> Block {
     let text = text.replace("\r\n", "\n");
     let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
     let lang = code_lang(pre).map_or(crate::lang::from_token(""), |l| crate::lang::resolve(&l).to_string());
-    Block::new(BlockKind::Code { lang, caption: None, wrap: false, show_code: false }, RichText::plain(text))
+    Block::new(BlockKind::Code { lang, caption: None, wrap: false, show_code: false, max_rows: None }, RichText::plain(text))
 }
 
 /// Language from `language-x` / `lang-x` / `highlight-source-x` classes or a
@@ -1073,10 +1073,16 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             last_list = false;
             continue;
         }
+        // Optional `<!-- paw:code rows="N" -->` immediately before a fenced code block.
+        let (code_start, max_rows) = match (!off.code_divider).then(|| paw_code_marker(body)).flatten() {
+            Some(rows) if lines.get(i + 1).is_some_and(|l| fence(l).is_some()) => (i + 1, rows),
+            _ => (i, None),
+        };
         // Fenced code (closed or running to the end).
-        if let Some((fc, n, info)) = fence(line).filter(|_| !off.code_divider) {
+        if let Some((fc, n, info)) = fence(lines[code_start]).filter(|_| !off.code_divider) {
+            let fence_ind = indent_of(lines[code_start]);
             let mut code = vec![];
-            let mut j = i + 1;
+            let mut j = code_start + 1;
             while j < lines.len() {
                 if let Some((c2, n2, rest)) = fence(lines[j])
                     && c2 == fc
@@ -1085,14 +1091,14 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
                 {
                     break;
                 }
-                code.push(dedent(lines[j], ind));
+                code.push(dedent(lines[j], fence_ind));
                 j += 1;
             }
             // A file's fence keeps its label as written when it names no language we know
             // (`dataview`, `query`, a plugin's): guessing one would rewrite it on the next save.
             let word = info.split_whitespace().next().unwrap_or("");
             let lang = if off.file { crate::lang::from_token(word) } else { crate::lang::resolve(word).to_string() };
-            out.push(Block::new(BlockKind::Code { lang, caption: None, wrap: false, show_code: false }, RichText::plain(code.join("\n"))));
+            out.push(Block::new(BlockKind::Code { lang, caption: None, wrap: false, show_code: false, max_rows }, RichText::plain(code.join("\n"))));
             i = j + 1;
             last_list = false;
             continue;
@@ -1248,6 +1254,32 @@ fn image_line(s: &str) -> Option<(&str, &str)> {
     let src = inner.split_once([' ', '\t']).map_or(inner, |(a, _)| a);
     let src = src.trim_start_matches('<').trim_end_matches('>');
     (!src.is_empty() && !inner.contains(')')).then_some((alt, src))
+}
+
+/// Optional code block height-cap marker immediately before a fenced code block:
+/// `<!-- paw:code rows="8" -->` (`1..=35`; out-of-range normalizes to `None`).
+fn paw_code_marker(head: &str) -> Option<Option<u8>> {
+    let tail = head.strip_prefix("<!-- paw:code")?.strip_suffix("-->")?;
+    if !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut rows = None;
+    let mut seen_attr = false;
+    let mut s = tail.trim();
+    while !s.is_empty() {
+        let eq = s.find('=')?;
+        let key = s[..eq].trim();
+        let after_eq = s[eq + 1..].trim_start();
+        let val_rest = after_eq.strip_prefix('"')?;
+        let close = val_rest.find('"')?;
+        let val = &val_rest[..close];
+        if key == "rows" {
+            seen_attr = true;
+            rows = crate::model::normalize_code_max_rows(val.parse::<u8>().ok());
+        }
+        s = val_rest[close + 1..].trim_start();
+    }
+    seen_attr.then_some(rows)
 }
 
 /// Explicit HTML embed marker followed by a standalone Markdown link:
@@ -2388,6 +2420,20 @@ mod tests {
         assert!(x.contains("<b>粗</b>和<em>斜</em>，<a href=\"https://example.com/a\">链接</a>与<code>npm i</code>"), "{x}");
         assert!(x.contains("<li>乙\n    <ul>\n      <li>丙</li>"), "{x}");
         assert!(x.contains("let x = 1;"), "{x}");
+    }
+
+    #[test]
+    fn markdown_code_max_rows_marker() {
+        let md = "<!-- paw:code rows=\"8\" -->\n```rust\nlet x = 1;\n```\n\n<!-- paw:code rows=\"0\" -->\n```rust\nlet y = 2;\n```\n\n<!-- paw:code rows=\"40\" -->\n```rust\nlet z = 3;\n```\n\n<!-- paw:code rows=\"8\" -->\nnot a fence\n";
+        let blocks = super::markdown_to_blocks(md, super::Off { file: true, ..Default::default() });
+        assert_eq!(blocks.len(), 5, "{blocks:?}");
+        assert!(matches!(blocks[0].kind, crate::model::BlockKind::Code { max_rows: Some(8), .. }));
+        assert_eq!(blocks[0].text.text, "let x = 1;");
+        assert!(matches!(blocks[1].kind, crate::model::BlockKind::Code { max_rows: None, .. }));
+        assert!(matches!(blocks[2].kind, crate::model::BlockKind::Code { max_rows: None, .. }));
+        assert_eq!(blocks[3].kind, crate::model::BlockKind::Text);
+        assert_eq!(blocks[3].text.text, "<!-- paw:code rows=\"8\" -->");
+        assert_eq!(blocks[4].text.text, "not a fence");
     }
 
     #[test]

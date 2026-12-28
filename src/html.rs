@@ -292,8 +292,15 @@ impl Writer<'_> {
                 }
                 out.push_str("</div></div>");
             }
-            BlockKind::Code { lang, caption, .. } => {
-                out.push_str("<pre>");
+            BlockKind::Code { lang, caption, max_rows, .. } => {
+                if let Some(rows) = crate::model::normalize_code_max_rows(*max_rows) {
+                    let line = self.opts.style.num("pre.line").max(1.);
+                    let extra = if lang != "Plain Text" { 24. } else { 0. };
+                    let max_h = f32::from(rows) * line + 24. + extra;
+                    let _ = write!(out, "<pre style=\"max-height:{max_h:.0}px;overflow-y:auto\">");
+                } else {
+                    out.push_str("<pre>");
+                }
                 if lang != "Plain Text" {
                     let _ = write!(out, "<div class=\"lang\">{}</div>", esc(lang));
                 }

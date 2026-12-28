@@ -1810,7 +1810,7 @@ impl PresentationView {
                             ))
                         }),
                 ),
-            BlockKind::Code { lang, caption, .. } => {
+            BlockKind::Code { lang, caption, max_rows, .. } => {
                 let id = b.id;
                 let line_count = b.text.text.lines().count().max(1);
                 let lang_label = if lang.trim().is_empty() { "Code".to_string() } else { lang.clone() };
@@ -1881,16 +1881,23 @@ impl PresentationView {
                     if pos < b.text.text.len() {
                         code_runs.push(TextRun { len: b.text.text.len() - pos, font: font(theme::MONO_FONT), color: Theme::text_code(), background_color: None, underline: None, strikethrough: None });
                     }
+                    let default_max = (avail_h * 0.65 * z).max(200.);
+                    let line_h = 23. * z;
+                    let pad = 16. * z;
+                    let max_h = match crate::model::normalize_code_max_rows(*max_rows) {
+                        Some(rows) => (f32::from(rows) * line_h + pad * 2.).min(default_max),
+                        None => default_max,
+                    };
                     card = card.child(
                         div()
                             .id(("pres-code", id.0))
                             .w_full()
-                            .max_h(px((avail_h * 0.65 * z).max(200.)))
-                            .p(px(16. * z))
+                            .max_h(px(max_h))
+                            .p(px(pad))
                             .overflow_scroll()
                             .font_family(theme::MONO_FONT)
                             .text_size(px(15. * z))
-                            .line_height(px(23. * z))
+                            .line_height(px(line_h))
                             .child(if b.text.text.is_empty() { StyledText::new(" ") } else { StyledText::new(b.text.text.clone()).with_runs(code_runs) }),
                     );
                 }

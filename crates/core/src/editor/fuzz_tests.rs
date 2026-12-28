@@ -111,14 +111,14 @@ fn random_selection(c: &mut Core, rng: &mut Rng) {
 fn random_kind(rng: &mut Rng) -> BlockKind {
     match rng.below(9) {
         7 => BlockKind::Callout { emoji: "💡".into(), bg: Some(ColorName("light-orange".into())), border: Some(ColorName("orange".into())), text_color: None, md: None },
-        8 => BlockKind::Code { lang: "mermaid".into(), caption: None, wrap: true, show_code: false },
+        8 => BlockKind::Code { lang: "mermaid".into(), caption: None, wrap: true, show_code: false, max_rows: Some(12) },
         0 => BlockKind::Text,
         1 => BlockKind::Heading { level: 1 + rng.below(9) as u8, seq_auto: false },
         2 => BlockKind::Bullet,
         3 => BlockKind::Ordered { seq: None },
         4 => BlockKind::Todo { done: false },
         5 => BlockKind::Quote,
-        _ => BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false, show_code: false },
+        _ => BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false, show_code: false, max_rows: None },
     }
 }
 
@@ -388,7 +388,7 @@ fn objects(c: &Core, f: impl Fn(&InlineKind) -> bool) -> Vec<Pos> {
 fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(36) {
+    match rng.below(37) {
         0 => {
             c.delete_to_start();
             "delete_to_start".into()
@@ -678,17 +678,18 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
             format!("image props({id:?}, {which})")
         }
         27 => {
-            // A code block's language, name (caption.rs) and wrapping.
+            // A code block's language, name (caption.rs), wrapping and max_rows.
             let cs = visible(c, |b| matches!(b.kind, BlockKind::Code { .. }));
             let Some(&id) = cs.get(rng.below(cs.len().max(1))) else { return "code props(none)".into() };
             c.checkpoint(EditKind::Other);
-            let which = rng.below(4);
-            if let Some(BlockKind::Code { lang, caption, wrap, show_code }) = c.block_mut(id).map(|b| &mut b.kind) {
+            let which = rng.below(5);
+            if let Some(BlockKind::Code { lang, caption, wrap, show_code, max_rows }) = c.block_mut(id).map(|b| &mut b.kind) {
                 match which {
                     0 => *lang = ["mermaid", "rust", "plaintext", "cpp"][(*wrap as usize + lang.len()) % 4].into(),
                     1 => *caption = Some("名 & <x>".into()),
                     2 => *wrap = !*wrap,
-                    _ => *show_code = !*show_code,
+                    3 => *show_code = !*show_code,
+                    _ => *max_rows = rng.chance(60).then(|| (1 + rng.below(35)) as u8),
                 }
             }
             format!("code props({id:?}, {which})")
@@ -750,6 +751,16 @@ fn more_step(c: &mut Core, rng: &mut Rng, base: &mut Core) -> String {
                 _ => h.label = rng.chance(50).then(|| "Region & <1>".to_string()),
             }
             format!("set_html_embed({id:?}) = {}", c.set_html_embed(id, h))
+        }
+        35 => {
+            if !c.is_code(c.sel.head.block) {
+                let cs = visible(c, |b| matches!(b.kind, BlockKind::Code { .. }) && !b.folded);
+                if let Some(&id) = cs.get(rng.below(cs.len().max(1))) {
+                    (c.block_sel, c.cell_sel) = (None, None);
+                    c.sel = Selection::caret(Pos::new(id, 0));
+                }
+            }
+            format!("exit_code_block = {}", c.exit_code_block())
         }
         _ => {
             // Tab in a table's last cell, or ⌘⏎ to leave a code block: the caret goes to the start.

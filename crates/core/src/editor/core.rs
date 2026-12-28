@@ -2443,6 +2443,34 @@ impl Core {
         nid
     }
 
+    /// Mod-Enter inside a code block: move the caret into an immediately
+    /// following empty paragraph sibling if one exists, otherwise insert a
+    /// fresh empty paragraph below the code block (undoable) and move there.
+    pub fn exit_code_block(&mut self) -> bool {
+        if self.in_block_mode() || self.cell_sel.is_some() {
+            return false;
+        }
+        let id = self.sel.head.block;
+        if self.sel.anchor.block != id || !self.is_code(id) {
+            return false;
+        }
+        let Some(p) = self.path(id) else { return false };
+        let reuse = siblings_at(&self.doc.blocks, &p).and_then(|(list, i)| {
+            let next = list.get(i + 1)?;
+            (next.kind == BlockKind::Text && next.text.is_empty() && next.children.is_empty()).then_some(next.id)
+        });
+        if let Some(next_id) = reuse {
+            self.sel = Selection::caret(Pos::new(next_id, 0));
+        } else {
+            self.checkpoint(EditKind::Other);
+            let b = Block::text("");
+            let new_id = b.id;
+            self.insert_after(id, b);
+            self.sel = Selection::caret(Pos::new(new_id, 0));
+        }
+        true
+    }
+
     pub fn delete_block(&mut self, id: BlockId) {
         self.checkpoint(EditKind::Other);
         let us = self.units();
@@ -3241,7 +3269,7 @@ impl Core {
         let in_callout = self.parent_kind_is(id, |k| matches!(k, BlockKind::Callout { .. }));
         let code = |lang: &str| -> Option<BlockKind> {
             (!lang.contains(char::is_whitespace) && !in_callout)
-                .then(|| BlockKind::Code { lang: crate::lang::resolve(lang).into(), caption: None, wrap: false, show_code: false })
+                .then(|| BlockKind::Code { lang: crate::lang::resolve(lang).into(), caption: None, wrap: false, show_code: false, max_rows: None })
         };
         if enter {
             return prefix.strip_prefix("```").and_then(code);
@@ -4311,7 +4339,7 @@ mod tests {
     fn code_keeps_equations_as_source_and_never_holds_children() {
         let mut c = doc("<title>T</title><p>e <latex>x^2</latex><ul><li>kid</li></ul></p><p>b <b>bold</b></p>");
         let p = id(&c, 1);
-        c.turn_into(&[p], BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false, show_code: false });
+        c.turn_into(&[p], BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false, show_code: false, max_rows: None });
         assert!(xml(&c).starts_with("<title>T</title>\n<pre lang=\"plaintext\"><code>e x^2</code></pre>\n<ul>"), "{}", xml(&c));
         // Deleting into code merges the tail as plain text, its children after the code block.
         let mut c = doc("<title>T</title><pre lang=\"plaintext\"><code>c</code></pre><p>b <b>bold</b><ul><li>kid</li></ul></p>");
@@ -5547,6 +5575,49 @@ mod tests {
         let mut all_blank = doc("<title>T</title><p></p><p></p><p></p>");
         assert_eq!(all_blank.remove_empty_lines(), 2);
         assert_eq!(all_blank.doc.blocks.len(), 1);
+    }
+
+    #[test]
+    fn exit_code_block_inserts_or_reuses_empty_paragraph_and_undoes() {
+        // Case 1: last block is code -> inserts a new empty paragraph below and supports undo.
+        let mut c = doc("<title>T</title><pre lang=\"rust\"><code>let x = 1;</code></pre>");
+        let code_id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(code_id, 5));
+        assert!(c.exit_code_block());
+        assert_eq!(c.doc.blocks.len(), 2);
+        assert_eq!(c.doc.blocks[1].kind, BlockKind::Text);
+        assert!(c.doc.blocks[1].text.is_empty());
+        assert_eq!(c.sel, Selection::caret(Pos::new(c.doc.blocks[1].id, 0)));
+        assert!(c.undo());
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.sel.head.block, code_id);
+
+        // Case 2: next sibling is already an empty paragraph -> reuses it without mutating doc.
+        let mut c2 = doc("<title>T</title><pre lang=\"rust\"><code>let x = 1;</code></pre><p></p>");
+        let code2 = c2.doc.blocks[0].id;
+        let empty_next = c2.doc.blocks[1].id;
+        let gen_before = c2.generation;
+        c2.dirty = false;
+        c2.sel = Selection::caret(Pos::new(code2, 3));
+        assert!(c2.exit_code_block());
+        assert_eq!(c2.doc.blocks.len(), 2);
+        assert_eq!(c2.sel, Selection::caret(Pos::new(empty_next, 0)));
+        assert_eq!(c2.generation, gen_before);
+        assert!(!c2.dirty);
+
+        // Case 3: next sibling is non-empty -> inserts a fresh empty paragraph in between.
+        let mut c3 = doc("<title>T</title><pre lang=\"rust\"><code>let x = 1;</code></pre><p>after</p>");
+        let code3 = c3.doc.blocks[0].id;
+        c3.sel = Selection::caret(Pos::new(code3, 0));
+        assert!(c3.exit_code_block());
+        assert_eq!(c3.doc.blocks.len(), 3);
+        assert_eq!(c3.doc.blocks[1].kind, BlockKind::Text);
+        assert!(c3.doc.blocks[1].text.is_empty());
+        assert_eq!(c3.doc.blocks[2].text.text, "after");
+        assert_eq!(c3.sel, Selection::caret(Pos::new(c3.doc.blocks[1].id, 0)));
+
+        // Case 4: outside code block -> returns false.
+        assert!(!c3.exit_code_block());
     }
 
     #[test]

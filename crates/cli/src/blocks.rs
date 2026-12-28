@@ -33,7 +33,7 @@ pub fn parse_kind(s: &str) -> Option<BlockKind> {
         "ordered" => BlockKind::Ordered { seq: None },
         "todo" => BlockKind::Todo { done: false },
         "quote" => BlockKind::Quote,
-        "code" => BlockKind::Code { lang: String::new(), caption: None, wrap: false, show_code: false },
+        "code" => BlockKind::Code { lang: String::new(), caption: None, wrap: false, show_code: false, max_rows: None },
         h if h.len() == 2 && h.starts_with('h') => match h[1..].parse::<u8>() { Ok(l @ 1..=9) => BlockKind::Heading { level: l, seq_auto: false }, _ => return None },
         _ => return None,
     })
@@ -61,7 +61,10 @@ pub fn block_json(it: &Item) -> Value {
     match &b.kind {
         BlockKind::Heading { level, seq_auto } => { v["level"] = json!(level); v["seq_auto"] = json!(seq_auto); }
         BlockKind::Todo { done } => { v["done"] = json!(done); }
-        BlockKind::Code { lang, .. } if !lang.is_empty() => { v["lang"] = json!(lang); }
+        BlockKind::Code { lang, max_rows, .. } => {
+            if !lang.is_empty() { v["lang"] = json!(lang); }
+            if let Some(rows) = fdl_core::model::normalize_code_max_rows(*max_rows) { v["max_rows"] = json!(rows); }
+        }
         BlockKind::Image { src, .. } => { v["src"] = json!(src); }
         BlockKind::DataTable(t) => { v["src"] = json!(t.src); }
         BlockKind::HtmlEmbed(h) => {
